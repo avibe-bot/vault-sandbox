@@ -48,12 +48,25 @@ export function assertRevealBinding(request: RevealRequest): void {
     throw new RpcError("invalid_reveal_binding", "reveal approval does not bind this envelope")
   }
 }
+const REVEAL_REQUEST_KEYS = new Set(["material", "context", "fieldType"])
+const REVEAL_MATERIAL_KEYS = new Set(["name", "envelope"])
+const REVEAL_ENVELOPE_KEYS = new Set(["ciphertext", "nonce", "wrap_meta"])
+
+function assertAllowedKeys(record: Record<string, unknown>, allowed: Set<string>, label: string): void {
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) throw new RpcError("invalid_payload", `${label} has unknown fields`)
+  }
+}
+
 export function parseRevealRequest(payload: unknown): RevealRequest {
   // Own one immutable copy before any asynchronous consent/decryption boundary.
   assertCanonicalJson(payload)
   const source = object(structuredClone(payload))
+  assertAllowedKeys(source, REVEAL_REQUEST_KEYS, "reveal request")
   const material = object(source.material)
+  assertAllowedKeys(material, REVEAL_MATERIAL_KEYS, "reveal material")
   const envelope = object(material.envelope)
+  assertAllowedKeys(envelope, REVEAL_ENVELOPE_KEYS, "reveal envelope")
   let fieldType: RevealFieldType | undefined
   if (source.fieldType !== undefined) {
     if (source.fieldType !== "secret" && source.fieldType !== "totp") {

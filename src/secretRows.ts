@@ -31,6 +31,7 @@ export function presentSecretRows(input: { name: string; rows: SecretRow[]; abor
   return runExclusiveOperation(async (signal) => {
     const totpSpecs: TotpSpec[] = []
     const timers: Array<ReturnType<typeof setInterval>> = []
+    const totpCleanups: Array<() => void> = []
     try {
       if (signal.aborted) throw abortReason(signal)
       if (input.abortSignal?.aborted) throw abortReason(input.abortSignal)
@@ -101,31 +102,88 @@ export function presentSecretRows(input: { name: string; rows: SecretRow[]; abor
             timerEl.className = "secret-row-totp-timer"
             box.append(codeEl, timerEl)
 
-            let lastCode = ""
-            let lastRemaining = -1
-            const refreshCode = (): Promise<void> => {
-              if (settled) return Promise.resolve()
+            type CachedTotpWindow = { counter: number; code: string; expiresAtUnix: number }
+            let currentWindow: CachedTotpWindow | null = null
+            let nextWindow: CachedTotpWindow | null = null
+            let pendingCounter: number | null = null
+            let pendingNextCounter: number | null = null
+            let lastRenderedCode = ""
+            let lastRenderedRemaining = -1
+
+            totpCleanups.push(() => {
+              currentWindow = null
+              nextWindow = null
+              pendingCounter = null
+              pendingNextCounter = null
+            })
+
+            const resolveSyncCode = (nowSecs: number): CachedTotpWindow | null => {
+              const counter = Math.floor(nowSecs / spec.period)
+              if (currentWindow && currentWindow.counter === counter && nowSecs < currentWindow.expiresAtUnix) {
+                return currentWindow
+              }
+              if (nextWindow && nextWindow.counter === counter && nowSecs < nextWindow.expiresAtUnix) {
+                currentWindow = nextWindow
+                nextWindow = null
+                return currentWindow
+              }
+              return null
+            }
+
+            const renderWindow = (win: CachedTotpWindow, nowSecs: number): void => {
+              if (settled) return
+              if (win.code !== lastRenderedCode) {
+                lastRenderedCode = win.code
+                codeEl.textContent = formatTotpCode(win.code)
+              }
+              const remaining = Math.max(1, win.expiresAtUnix - nowSecs)
+              if (remaining !== lastRenderedRemaining) {
+                lastRenderedRemaining = remaining
+                timerEl.textContent = t("plaintext.totpCountdown", { seconds: remaining })
+                if (remaining <= 5) timerEl.classList.add("secret-row-totp-timer-urgent")
+                else timerEl.classList.remove("secret-row-totp-timer-urgent")
+              }
+              const nextCounter = win.counter + 1
+              if (!nextWindow && pendingNextCounter !== nextCounter) {
+                pendingNextCounter = nextCounter
+                void generateTotpAt(spec, win.expiresAtUnix).then(
+                  (next) => {
+                    if (settled) return
+                    nextWindow = { counter: nextCounter, code: next.code, expiresAtUnix: next.expiresAtUnix }
+                  },
+                  () => {
+                    if (pendingNextCounter === nextCounter) pendingNextCounter = null
+                  },
+                )
+              }
+            }
+
+            const refreshCode = (): void => {
+              if (settled) return
               const nowSecs = Math.floor(Date.now() / 1000)
-              return generateTotpAt(spec, nowSecs).then((live) => {
+              const active = resolveSyncCode(nowSecs)
+              if (active) {
+                renderWindow(active, nowSecs)
+                return
+              }
+              const counter = Math.floor(nowSecs / spec.period)
+              if (pendingCounter === counter) return
+              pendingCounter = counter
+              void generateTotpAt(spec, nowSecs).then((live) => {
                 if (settled) return
-                if (live.code !== lastCode) {
-                  lastCode = live.code
-                  codeEl.textContent = formatTotpCode(live.code)
-                }
-                if (live.remainingSeconds !== lastRemaining) {
-                  lastRemaining = live.remainingSeconds
-                  timerEl.textContent = t("plaintext.totpCountdown", { seconds: live.remainingSeconds })
-                  if (live.remainingSeconds <= 5) timerEl.classList.add("secret-row-totp-timer-urgent")
-                  else timerEl.classList.remove("secret-row-totp-timer-urgent")
-                }
+                currentWindow = { counter, code: live.code, expiresAtUnix: live.expiresAtUnix }
+                nextWindow = null
+                pendingNextCounter = null
+                renderWindow(currentWindow, Math.floor(Date.now() / 1000))
               }, () => {
                 if (settled) return
+                if (pendingCounter === counter) pendingCounter = null
                 codeEl.textContent = ""
                 timerEl.textContent = t("plaintext.totpInvalid")
               })
             }
-            void refreshCode()
-            timers.push(setInterval(() => { void refreshCode() }, 500))
+            refreshCode()
+            timers.push(setInterval(refreshCode, 500))
 
             let prepared = !row.prepareCopy
             copyButtons.push({ node: copy, reset: () => {
@@ -138,25 +196,36 @@ export function presentSecretRows(input: { name: string; rows: SecretRow[]; abor
               copy.disabled = true
               const controller = new AbortController()
               controllers.add(controller)
-              const attempt = row.prepareCopy && !prepared
-                ? row.prepareCopy(controller.signal).then(() => {
-                    if (controller.signal.aborted || settled) return
-                    prepared = true
-                    say(single ? "plaintext.copyReady" : i18nText("plaintext.copyReadyRow", { label: name }))
-                  })
-                : generateTotpAt(spec, Math.floor(Date.now() / 1000))
+              const finishCopy = (): void => {
+                if (controller.signal.aborted || settled) return
+                if (row.prepareCopy) prepared = false
+                for (const other of copyButtons) other.reset()
+                setElementText(copy, "plaintext.copied")
+                copy.setAttribute("aria-label", t("plaintext.copiedRow", { label: name }))
+                say(null)
+              }
+              let attempt: Promise<void>
+              if (row.prepareCopy && !prepared) {
+                attempt = row.prepareCopy(controller.signal).then(() => {
+                  if (controller.signal.aborted || settled) return
+                  prepared = true
+                  say(single ? "plaintext.copyReady" : i18nText("plaintext.copyReadyRow", { label: name }))
+                })
+              } else {
+                // Copy cached current-window code synchronously inside the click handler so
+                // Safari/WebKit preserves transient user activation for navigator.clipboard.writeText.
+                const active = resolveSyncCode(Math.floor(Date.now() / 1000))
+                if (active) {
+                  attempt = write(active.code).then(finishCopy)
+                } else {
+                  attempt = generateTotpAt(spec, Math.floor(Date.now() / 1000))
                     .then((live) => {
                       if (controller.signal.aborted || settled) return
                       return write(live.code)
                     })
-                    .then(() => {
-                      if (controller.signal.aborted || settled) return
-                      if (row.prepareCopy) prepared = false
-                      for (const other of copyButtons) other.reset()
-                      setElementText(copy, "plaintext.copied")
-                      copy.setAttribute("aria-label", t("plaintext.copiedRow", { label: name }))
-                      say(null)
-                    })
+                    .then(finishCopy)
+                }
+              }
               void attempt.then(
                 () => undefined,
                 () => { if (!controller.signal.aborted && !settled) say("plaintext.copyFailed") },
@@ -271,6 +340,7 @@ export function presentSecretRows(input: { name: string; rows: SecretRow[]; abor
       })
     } finally {
       for (const timer of timers) clearInterval(timer)
+      for (const cleanup of totpCleanups) cleanup()
       for (const spec of totpSpecs) disposeTotpSpec(spec)
       for (const row of input.rows) row.value.fill(0)
       hideCard()

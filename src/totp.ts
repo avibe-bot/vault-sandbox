@@ -28,8 +28,6 @@ export const MAX_TOTP_PERIOD_SECS = 300
 export const MAX_TOTP_SECRET_BYTES = 512
 export const MAX_TOTP_INPUT_BYTES = 4096
 
-const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
-
 function parseAlgorithm(raw: string): TotpAlgorithm {
   const upper = raw.trim().toUpperCase()
   if (upper === "SHA1" || upper === "SHA-1") return "SHA-1"
@@ -38,45 +36,54 @@ function parseAlgorithm(raw: string): TotpAlgorithm {
   throw new Error("unsupported TOTP algorithm")
 }
 
+function decodeBase32Char(code: number): number {
+  // Strict ASCII RFC 4648 Base32 (no Unicode case-folding like "ß" -> "SS").
+  if (code >= 0x41 && code <= 0x5a) return code - 0x41 // A-Z
+  if (code >= 0x61 && code <= 0x7a) return code - 0x61 // a-z
+  if (code >= 0x32 && code <= 0x37) return code - 0x32 + 26 // 2-7
+  return -1
+}
+
 export function decodeBase32(raw: string): Uint8Array {
-  let cleaned = ""
+  const values: number[] = []
   let seenPadding = false
-  for (let i = 0; i < raw.length; i += 1) {
-    const ch = raw[i]
-    if (ch === " " || ch === "-" || ch === "\t" || ch === "\r" || ch === "\n") continue
-    if (ch === "=") {
-      seenPadding = true
-      continue
-    }
-    if (seenPadding) throw new Error("invalid Base32 padding")
-    cleaned += ch.toUpperCase()
-  }
-  if (cleaned.length === 0) throw new Error("TOTP Base32 secret is empty")
-
-  const out = new Uint8Array(Math.floor((cleaned.length * 5) / 8))
-  let outLen = 0
-  let buffer = 0
-  let bits = 0
-
-  for (let i = 0; i < cleaned.length; i += 1) {
-    const val = BASE32_ALPHABET.indexOf(cleaned[i])
-    if (val < 0) {
-      out.fill(0)
-      throw new Error("invalid Base32 character in TOTP secret")
-    }
-    buffer = (buffer << 5) | val
-    bits += 5
-    if (bits >= 8) {
-      bits -= 8
-      if (outLen >= MAX_TOTP_SECRET_BYTES) {
-        out.fill(0)
-        throw new Error("TOTP secret exceeds maximum length")
+  try {
+    for (let i = 0; i < raw.length; i += 1) {
+      const code = raw.charCodeAt(i)
+      if (code === 0x20 || code === 0x2d || code === 0x09 || code === 0x0d || code === 0x0a) continue
+      if (code === 0x3d) { // '='
+        seenPadding = true
+        continue
       }
-      out[outLen++] = (buffer >>> bits) & 0xff
+      if (seenPadding) throw new Error("invalid Base32 padding")
+      const val = decodeBase32Char(code)
+      if (val < 0) throw new Error("invalid Base32 character in TOTP secret")
+      values.push(val)
     }
+    if (values.length === 0) throw new Error("TOTP Base32 secret is empty")
+    const rem = values.length % 8
+    if (rem === 1 || rem === 3 || rem === 6) throw new Error("invalid Base32 length")
+    const expectedBytes = Math.floor((values.length * 5) / 8)
+    if (expectedBytes === 0) throw new Error("TOTP Base32 secret decoded to zero bytes")
+    if (expectedBytes > MAX_TOTP_SECRET_BYTES) throw new Error("TOTP secret exceeds maximum length")
+
+    const out = new Uint8Array(expectedBytes)
+    let outLen = 0
+    let buffer = 0
+    let bits = 0
+
+    for (let i = 0; i < values.length; i += 1) {
+      buffer = (buffer << 5) | values[i]
+      bits += 5
+      if (bits >= 8) {
+        bits -= 8
+        out[outLen++] = (buffer >>> bits) & 0xff
+      }
+    }
+    return out.subarray(0, outLen)
+  } finally {
+    values.fill(0)
   }
-  if (outLen === 0) throw new Error("TOTP Base32 secret decoded to zero bytes")
-  return out.subarray(0, outLen)
 }
 
 /** Parse either an `otpauth://totp/...` URI or a raw RFC 4648 Base32 secret. */
@@ -147,7 +154,11 @@ export function formatTotpCode(code: string): string {
 
 /** Compute the RFC 6238 TOTP code at the given Unix timestamp (seconds). */
 export async function generateTotpAt(spec: TotpSpec, unixSeconds: number): Promise<TotpCode> {
-  const counter = BigInt(Math.floor(unixSeconds / spec.period))
+  if (!Number.isFinite(unixSeconds) || unixSeconds < 0) {
+    throw new Error("TOTP timestamp must be a non-negative finite number")
+  }
+  const wholeSeconds = Math.floor(unixSeconds)
+  const counter = BigInt(Math.floor(wholeSeconds / spec.period))
   const counterBuf = new ArrayBuffer(8)
   new DataView(counterBuf).setBigUint64(0, counter, false)
 
@@ -172,12 +183,12 @@ export async function generateTotpAt(spec: TotpSpec, unixSeconds: number): Promi
       (macBytes[offset + 3] & 0xff)
     const modulus = 10 ** spec.digits
     const code = String((binary >>> 0) % modulus).padStart(spec.digits, "0")
-    const remainingSeconds = spec.period - (Math.floor(unixSeconds) % spec.period)
+    const remainingSeconds = spec.period - (wholeSeconds % spec.period)
     return {
       code,
       period: spec.period,
       remainingSeconds,
-      expiresAtUnix: Math.floor(unixSeconds) + remainingSeconds,
+      expiresAtUnix: wholeSeconds + remainingSeconds,
     }
   } finally {
     keyBytes.fill(0)

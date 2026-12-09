@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { disposeTotpSpec, formatTotpCode, generateTotpAt, parseTotpSpec, type TotpSpec } from "./totp"
+import { decodeBase32, disposeTotpSpec, formatTotpCode, generateTotpAt, MAX_TOTP_SECRET_BYTES, parseTotpSpec, type TotpSpec } from "./totp"
 
 const enc = (s: string) => new TextEncoder().encode(s)
 
@@ -42,7 +42,7 @@ describe("vault-sandbox WebCrypto TOTP (RFC 6238)", () => {
     expect(formatTotpCode("89005924")).toBe("8900 5924")
   })
 
-  it("rejects hotp URIs and invalid inputs without echoing secrets", () => {
+  it("rejects hotp URIs and invalid inputs without echoing secrets", async () => {
     const sentinel = "JBSWY3DPEHPK3PXP"
     expect(() => parseTotpSpec(`otpauth://hotp/Test?secret=${sentinel}`)).toThrow(/only otpauth:\/\/totp/)
     expect(() => parseTotpSpec("")).toThrow()
@@ -50,5 +50,20 @@ describe("vault-sandbox WebCrypto TOTP (RFC 6238)", () => {
     expect(() => parseTotpSpec(`otpauth://totp/Test?secret=${sentinel}&algorithm=MD5`)).toThrow()
     expect(() => parseTotpSpec(`otpauth://totp/Test?secret=${sentinel}&digits=7`)).toThrow()
     expect(() => parseTotpSpec(`otpauth://totp/Test?secret=${sentinel}&period=0`)).toThrow()
+    // Reject Unicode case-folding lookalikes (must be strict ASCII Base32).
+    for (const nonAscii of ["ßßßß", "ﬁﬁﬁﬁ", "ſAAA", "KAAA"]) {
+      expect(() => decodeBase32(nonAscii)).toThrow(/invalid Base32/)
+    }
+    // Reject impossible RFC 4648 Base32 unpadded lengths (mod 8 in {1, 3, 6}).
+    for (const badLen of ["A", "ABC", "ABCDEF", "AAAAAAAAA", "AAAAAAAAAAA"]) {
+      expect(() => decodeBase32(badLen)).toThrow(/invalid Base32 length/)
+    }
+    // Reject oversized decoded secrets before allocation.
+    expect(() => decodeBase32("A".repeat(Math.ceil(((MAX_TOTP_SECRET_BYTES + 1) * 8) / 5) + 8))).toThrow(/exceeds maximum length/)
+    // Reject non-finite or negative timestamps.
+    const spec = parseTotpSpec(sentinel)
+    await expect(generateTotpAt(spec, -1)).rejects.toThrow(/non-negative finite/)
+    await expect(generateTotpAt(spec, Number.NaN)).rejects.toThrow(/non-negative finite/)
+    await expect(generateTotpAt(spec, Number.POSITIVE_INFINITY)).rejects.toThrow(/non-negative finite/)
   })
 })
