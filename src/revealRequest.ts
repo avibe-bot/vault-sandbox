@@ -49,7 +49,7 @@ export function assertRevealBinding(request: RevealRequest): void {
   }
 }
 const REVEAL_REQUEST_KEYS = new Set(["material", "context", "fieldType"])
-const REVEAL_MATERIAL_KEYS = new Set(["name", "envelope"])
+const REVEAL_MATERIAL_KEYS = new Set(["name", "envelope", "kind"])
 const REVEAL_ENVELOPE_KEYS = new Set(["ciphertext", "nonce", "wrap_meta"])
 
 function assertAllowedKeys(record: Record<string, unknown>, allowed: Set<string>, label: string): void {
@@ -65,6 +65,9 @@ export function parseRevealRequest(payload: unknown): RevealRequest {
   assertAllowedKeys(source, REVEAL_REQUEST_KEYS, "reveal request")
   const material = object(source.material)
   assertAllowedKeys(material, REVEAL_MATERIAL_KEYS, "reveal material")
+  if (material.kind !== undefined && material.kind !== null && material.kind !== "static") {
+    throw new RpcError("invalid_payload", "reveal material kind must be static")
+  }
   const envelope = object(material.envelope)
   assertAllowedKeys(envelope, REVEAL_ENVELOPE_KEYS, "reveal envelope")
   let fieldType: RevealFieldType | undefined
