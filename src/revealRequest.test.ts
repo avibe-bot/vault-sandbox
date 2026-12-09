@@ -64,4 +64,12 @@ describe("reveal exact envelope binding", () => {
     expect(() => { captured.material.envelope.ciphertext = "late" }).toThrow()
     expect(Object.isFrozen(captured.context.release!.envelopeHash)).toBe(true)
   })
+
+  it("accepts optional fieldType secret|totp and rejects unknown values", () => {
+    const fTotp = { ...fixture(), fieldType: "totp" as const }
+    expect(parseRevealRequest(fTotp).fieldType).toBe("totp")
+    const fSecret = { ...fixture(), fieldType: "secret" as const }
+    expect(parseRevealRequest(fSecret).fieldType).toBe("secret")
+    expect(() => parseRevealRequest({ ...fixture(), fieldType: "keypair" })).toThrow(/fieldType/)
+  })
 })

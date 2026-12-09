@@ -420,6 +420,36 @@ body.embedded.confirming .page {
   color: var(--muted);
   letter-spacing: 2px;
 }
+.secret-row-totp {
+  grid-area: value;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--edge);
+  background: var(--surface-2);
+}
+.secret-row-totp-code {
+  font: 700 22px/1.1 var(--font-mono);
+  letter-spacing: 0.14em;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.secret-row-totp-timer {
+  font: 600 12px/1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.secret-row-totp-timer-urgent {
+  color: var(--warn-ink, var(--ink));
+}
+.secret-row-totp-invalid {
+  font: 500 12.5px/1.4 var(--font-sans);
+  color: var(--danger-ink, var(--muted));
+}
 .setup-status.secret-status:empty {
   margin: 0;
   min-height: 0;

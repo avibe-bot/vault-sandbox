@@ -93,7 +93,7 @@ import {
   type PolicyDowngradeContext,
 } from "./signingPolicyDowngrade"
 import { policyAuthorizationCard } from "./signingPolicyUi"
-import { assertRevealBinding, parseRevealBatch, REVEAL_MAX_FIELDS } from "./revealRequest"
+import { assertRevealBinding, parseRevealBatch, REVEAL_MAX_FIELDS, type RevealFieldType } from "./revealRequest"
 import { presentSecretRows } from "./secretRows"
 import {
   HD_OPERATION_MS, hdRemainingMs, parseHdAuthorizationRequest, parseHdAuthorizationResult, parseHdSealRequest,
@@ -156,6 +156,8 @@ type DisplayRow = {
   /** The field name; absent for an unlabelled default field. */
   label?: string
   value: string
+  /** Optional display hint (`"totp"` renders a live RFC 6238 code instead of raw seed). */
+  fieldType?: RevealFieldType
   /** Strict mode: this row's Copy first needs a passkey over this challenge. */
   copyChallenge?: Uint8Array
 }
@@ -520,12 +522,16 @@ function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizationReques
       rows: record.rows.map((value) => {
         const row = requiredRecord(value, "row")
         for (const key of Object.keys(row)) {
-          if (!["label", "value", "copyChallenge"].includes(key)) throw new RpcError("invalid_payload", "display row has unknown fields")
+          if (!["label", "value", "fieldType", "copyChallenge"].includes(key)) throw new RpcError("invalid_payload", "display row has unknown fields")
         }
         if (typeof row.value !== "string") throw new RpcError("invalid_payload", "display value must be a string")
+        if (row.fieldType !== undefined && row.fieldType !== "secret" && row.fieldType !== "totp") {
+          throw new RpcError("invalid_payload", "display fieldType must be secret or totp")
+        }
         return {
           ...(row.label !== undefined ? { label: requiredString(row.label, "row.label") } : {}),
           value: row.value,
+          ...(row.fieldType !== undefined ? { fieldType: row.fieldType } : {}),
           ...(row.copyChallenge !== undefined ? { copyChallenge: base64ToBytes(requiredString(row.copyChallenge, "row.copyChallenge")) } : {}),
         }
       }),
@@ -1607,6 +1613,7 @@ async function handleReveal(payload: unknown, rpcContext: RpcRequestContext) {
             rows.push({
               ...(label !== undefined ? { label } : {}),
               value: new TextDecoder().decode(plaintexts[index]),
+              ...(record.item.fieldType !== undefined ? { fieldType: record.item.fieldType } : {}),
               ...(strict ? { copyChallenge: await sha256Bytes(`reveal-copy:${record.item.context.requestId}:${record.item.material.name}`) } : {}),
             })
           }
@@ -2129,6 +2136,7 @@ function authorizationTopLevelView(): void {
           return {
             label: row.label,
             value: new TextEncoder().encode(row.value),
+            ...(row.fieldType !== undefined ? { fieldType: row.fieldType } : {}),
             ...(copyChallenge ? {
               prepareCopy: async (signal: AbortSignal) => {
                 await confirmPasskeyUvWithAbort({ wrapMeta: request.wrapMeta, challenge: copyChallenge, abortSignals: [signal, controller.signal] })

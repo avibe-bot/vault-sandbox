@@ -356,7 +356,7 @@ describe("F4 reveal binding at the real RPC boundary", () => {
     ["two secrets", async (r: Awaited<ReturnType<typeof runtime>>) => ({ items: [await r.signedItem("PUBLIC_A.user", "a"), await r.signedItem("PUBLIC_B.user", "b")] })],
     ["a repeated field", async (r: Awaited<ReturnType<typeof runtime>>) => { const item = await r.signedItem("PUBLIC_A.user", "a"); return { items: [item, item] } }],
     ["no items", async () => ({ items: [] })],
-    ["more than 32 fields", async (r: Awaited<ReturnType<typeof runtime>>) => { const item = await r.signedItem("PUBLIC_A.user", "a"); return { items: Array.from({ length: 33 }, () => item) } }],
+    ["more than 128 fields", async (r: Awaited<ReturnType<typeof runtime>>) => { const item = await r.signedItem("PUBLIC_A.user", "a"); return { items: Array.from({ length: 129 }, () => item) } }],
     ["an unknown field", async (r: Awaited<ReturnType<typeof runtime>>) => ({ items: [await r.signedItem("PUBLIC_A.user", "a")], extra: true })],
     ["a malformed default label", async (r: Awaited<ReturnType<typeof runtime>>) => ({ items: [await r.signedItem("PUBLIC_A", "a")], defaultFieldLabel: "Bad Label" })],
     ["fields signed for different requests", async (r: Awaited<ReturnType<typeof runtime>>) => ({ items: [

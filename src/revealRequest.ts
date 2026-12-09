@@ -5,9 +5,13 @@ import { RpcError } from "./rpc"
 import { assertSignedOperationContextPreview, parseSignedOperationContext, stableJson, type SignedOperationContext } from "./operationContext"
 import type { ProtectedRecordEnvelope } from "./vaultCrypto"
 
+export type RevealFieldType = "secret" | "totp"
+
 export type RevealRequest = {
   material: { name: string; envelope: ProtectedRecordEnvelope }
   context: SignedOperationContext
+  /** Optional display hint (`"totp"` renders a live RFC 6238 code instead of the raw seed). */
+  fieldType?: RevealFieldType
 }
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new RpcError("invalid_payload", "reveal material must be an object")
@@ -50,17 +54,25 @@ export function parseRevealRequest(payload: unknown): RevealRequest {
   const source = object(structuredClone(payload))
   const material = object(source.material)
   const envelope = object(material.envelope)
+  let fieldType: RevealFieldType | undefined
+  if (source.fieldType !== undefined) {
+    if (source.fieldType !== "secret" && source.fieldType !== "totp") {
+      throw new RpcError("invalid_payload", "reveal fieldType must be secret or totp")
+    }
+    fieldType = source.fieldType
+  }
   const request = freeze({
     material: { name: text(material.name), envelope: {
       ciphertext: text(envelope.ciphertext), nonce: text(envelope.nonce), wrap_meta: text(envelope.wrap_meta),
     } },
     context: parseSignedOperationContext(source.context),
+    ...(fieldType !== undefined ? { fieldType } : {}),
   })
   assertRevealBinding(request)
   return request
 }
 
-export const REVEAL_MAX_FIELDS = 32
+export const REVEAL_MAX_FIELDS = 128
 const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 const FIELD_NAME = /^[a-z][a-z0-9_]{0,63}$/
 
