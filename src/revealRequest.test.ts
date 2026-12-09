@@ -64,4 +64,19 @@ describe("reveal exact envelope binding", () => {
     expect(() => { captured.material.envelope.ciphertext = "late" }).toThrow()
     expect(Object.isFrozen(captured.context.release!.envelopeHash)).toBe(true)
   })
+
+  it("accepts optional fieldType secret|totp and rejects unknown values or unknown keys", () => {
+    const fTotp = { ...fixture(), fieldType: "totp" as const }
+    expect(parseRevealRequest(fTotp).fieldType).toBe("totp")
+    const fSecret = { ...fixture(), fieldType: "secret" as const }
+    expect(parseRevealRequest(fSecret).fieldType).toBe("secret")
+    expect(() => parseRevealRequest({ ...fixture(), fieldType: "keypair" })).toThrow(/fieldType/)
+    // Unknown keys such as snake_case field_type must fail closed instead of dropping to raw secret display.
+    expect(() => parseRevealRequest({ ...fixture(), field_type: "totp" })).toThrow(/unknown fields/)
+    expect(() => parseRevealRequest({ ...fixture(), extra: true })).toThrow(/unknown fields/)
+    const fMat = fixture()
+    expect(() => parseRevealRequest({ ...fMat, material: { ...fMat.material, extra: true } })).toThrow(/unknown fields/)
+    const fEnv = fixture()
+    expect(() => parseRevealRequest({ ...fEnv, material: { ...fEnv.material, envelope: { ...fEnv.material.envelope, extra: true } } })).toThrow(/unknown fields/)
+  })
 })

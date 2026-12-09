@@ -13,7 +13,7 @@ const reannouncers = new Set<ReturnType<typeof setInterval>>()
 const origin = "https://sandbox.avibe.bot"
 const parentOrigin = "https://app.avibe.bot"
 const vector = vectors.cases[0]
-type DisplayedRow = { label?: string; value: string; copyChallenge?: string }
+type DisplayedRow = { label?: string; value: string; fieldType?: "secret" | "totp"; copyChallenge?: string }
 // What the approving window received to show. The frame itself never shows a value.
 const presented: Array<{ name: string; rows: DisplayedRow[] }> = []
 const ceremonies: Array<{ passkey?: string; keepOpen?: true; kind?: string }> = []
@@ -356,7 +356,7 @@ describe("F4 reveal binding at the real RPC boundary", () => {
     ["two secrets", async (r: Awaited<ReturnType<typeof runtime>>) => ({ items: [await r.signedItem("PUBLIC_A.user", "a"), await r.signedItem("PUBLIC_B.user", "b")] })],
     ["a repeated field", async (r: Awaited<ReturnType<typeof runtime>>) => { const item = await r.signedItem("PUBLIC_A.user", "a"); return { items: [item, item] } }],
     ["no items", async () => ({ items: [] })],
-    ["more than 32 fields", async (r: Awaited<ReturnType<typeof runtime>>) => { const item = await r.signedItem("PUBLIC_A.user", "a"); return { items: Array.from({ length: 33 }, () => item) } }],
+    ["more than 128 fields", async (r: Awaited<ReturnType<typeof runtime>>) => { const item = await r.signedItem("PUBLIC_A.user", "a"); return { items: Array.from({ length: 129 }, () => item) } }],
     ["an unknown field", async (r: Awaited<ReturnType<typeof runtime>>) => ({ items: [await r.signedItem("PUBLIC_A.user", "a")], extra: true })],
     ["a malformed default label", async (r: Awaited<ReturnType<typeof runtime>>) => ({ items: [await r.signedItem("PUBLIC_A", "a")], defaultFieldLabel: "Bad Label" })],
     ["fields signed for different requests", async (r: Awaited<ReturnType<typeof runtime>>) => ({ items: [
@@ -402,6 +402,29 @@ describe("F4 reveal binding at the real RPC boundary", () => {
       expect(presented).toHaveLength(0)
       expect(r.nav.credentials.get).not.toHaveBeenCalled()
     } finally { r.cleanup() }
+  })
+
+  it("propagates fieldType totp end-to-end through reveal RPC to protected-display and refuses unknown snake_case field_type", async () => {
+    const r = await runtime()
+    try {
+      r.unlock()
+      const seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+      const totpItem = { ...(await r.signedItem("PUBLIC_LOGIN.totp", seed, "public-reveal-totp")), fieldType: "totp" as const }
+      const passItem = await r.signedItem("PUBLIC_LOGIN.password", "s3cret", "public-reveal-totp")
+      const reply = await r.rpc("reveal", { items: [passItem, totpItem] })
+      expect(reply).toMatchObject({ ok: true, result: { completed: true } })
+      expect(presented).toHaveLength(1)
+      expect(presented[0].rows).toEqual([
+        { label: "password", value: "s3cret" },
+        { label: "totp", value: seed, fieldType: "totp" },
+      ])
+
+      const badItem = { ...(await r.signedItem("PUBLIC_LOGIN.totp", seed, "public-reveal-bad")), field_type: "totp" }
+      const badReply = await r.rpc("reveal", badItem)
+      expect(badReply).toMatchObject({ ok: false, error: { code: "invalid_payload" } })
+    } finally {
+      r.cleanup()
+    }
   })
 
   it.each(["ciphertext", "nonce", "wrap_meta"] as const)("refuses a caller-mutated %s before authorization", async (field) => {

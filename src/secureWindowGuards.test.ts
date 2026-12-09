@@ -200,7 +200,7 @@ describe("PR50 kept-open window: who can reach it", () => {
     vi.useFakeTimers()
     await approveKeepOpen(w)
     w.send(w.frameA, { type: "authorization-request", request: w.display([{ value: "public-extra" }], { extra: true }) })
-    w.send(w.frameA, { type: "authorization-request", request: w.display(Array.from({ length: 33 }, () => ({ value: "public-many" }))) })
+    w.send(w.frameA, { type: "authorization-request", request: w.display(Array.from({ length: 129 }, () => ({ value: "public-many" }))) })
     w.send(w.frameA, { type: "authorization-request", request: w.display([{ value: 7 }]) })
     await vi.advanceTimersByTimeAsync(300)
     expect(w.of(w.frameA.inbox, "authorization-error")).toHaveLength(3)
