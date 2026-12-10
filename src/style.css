@@ -422,33 +422,36 @@ body.embedded.confirming .page {
 }
 .secret-row-totp {
   grid-area: value;
+  min-width: 0;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--edge);
-  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--card) 86%, var(--background));
 }
 .secret-row-totp-code {
-  font: 700 22px/1.1 var(--font-mono);
-  letter-spacing: 0.14em;
+  font: 700 clamp(16px, 4.4vw, 20px)/1.1 var(--font-mono);
+  letter-spacing: 0.06em;
   font-variant-numeric: tabular-nums;
-  color: var(--ink);
+  color: var(--foreground);
+  white-space: nowrap;
 }
 .secret-row-totp-timer {
   font: 600 12px/1 var(--font-mono);
   font-variant-numeric: tabular-nums;
   color: var(--muted);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .secret-row-totp-timer-urgent {
-  color: var(--warn-ink, var(--ink));
+  color: var(--destructive);
 }
 .secret-row-totp-invalid {
   font: 500 12.5px/1.4 var(--font-sans);
-  color: var(--danger-ink, var(--muted));
+  color: var(--destructive);
 }
 .setup-status.secret-status:empty {
   margin: 0;
