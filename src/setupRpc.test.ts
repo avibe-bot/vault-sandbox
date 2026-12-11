@@ -26,7 +26,7 @@ function setupPayload(id: unknown = instanceId) {
 }
 type Reply = { id: string; ok: boolean; error?: { code: string; message: string } }
 
-async function runtime(mode: "iframe" | "direct" | "popup", popupRequest = setupPayload()) {
+async function runtime(mode: "iframe" | "direct" | "popup", popupRequest = setupPayload(), mac = false) {
   vi.resetModules()
   const events = new EventTarget()
   const listeners = new Map<string, (reply: Reply) => void>()
@@ -34,7 +34,11 @@ async function runtime(mode: "iframe" | "direct" | "popup", popupRequest = setup
   const opener = { postMessage: vi.fn() }
   const create = vi.fn().mockRejectedValue(stop)
   const get = vi.fn().mockRejectedValue(new Error("PRF must not run"))
-  const nav = { credentials: { create, get }, userAgent: "iPhone", platform: "iPhone", maxTouchPoints: 1 }
+  const nav = {
+    credentials: { create, get },
+    ...(mac ? { userAgent: "Macintosh", platform: "MacIntel", maxTouchPoints: 0 }
+      : { userAgent: "iPhone", platform: "iPhone", maxTouchPoints: 1 }),
+  }
   const hash = mode === "popup" ? `#mode=setup&id=public-setup-id&req=${encode(popupRequest)}` : "#mode=test"
   const location = { origin, hostname: "sandbox.avibe.bot", href: `${origin}/index.html${hash}`, hash, search: "" }
   const top = {}
@@ -142,4 +146,43 @@ it("iframe ancestor-error fallback transports exact options and unchanged scope 
   expect(r.open).toHaveBeenCalledOnce()
   expect(r.get).not.toHaveBeenCalled()
   expect(r.newVmk).not.toHaveBeenCalled()
+})
+
+it("registers in the top-level window and finishes setup with PRF in the Desktop frame", async () => {
+  const request = { ...setupPayload(), registrationSurface: "top-level" }
+  const r = await runtime("iframe", request, true)
+  r.newVmk.mockRestore()
+  const rawId = Uint8Array.of(1, 2, 3)
+  const registration = { challenge_id: "public-challenge-id", credential: { id: "AQID" } }
+  r.get.mockResolvedValue({
+    rawId: rawId.buffer,
+    getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(32).fill(7).buffer } } }),
+  })
+  const popup = { closed: false, focus: vi.fn(), close: vi.fn() }
+  r.open.mockReturnValue(popup)
+  const reply = r.rpc("setup", request)
+  await vi.waitFor(() => expect(r.card.querySelector("button")).not.toBeNull())
+  const action = r.card.querySelector("button")!
+  action.click()
+  expect(r.create).not.toHaveBeenCalled()
+  expect(r.open).toHaveBeenCalledOnce()
+  const url = new URL(r.open.mock.calls[0][0])
+  expect(url.origin).toBe(origin)
+  const params = new URLSearchParams(url.hash.slice(1))
+  expect(params.get("mode")).toBe("setup")
+  r.dispatch(popup, {
+    type: "setup-created", build: r.BUILD, id: params.get("id"),
+    result: { credentialId: "AQID", authzRegistration: registration },
+  })
+  await vi.waitFor(() => expect(action.textContent).toBe("Finish setup"))
+  expect(r.get).not.toHaveBeenCalled()
+  action.click()
+  expect(await reply).toMatchObject({ ok: true, result: { credentialId: "AQID", authzRegistration: registration } })
+  expect(r.get).toHaveBeenCalledOnce()
+  expect(r.get.mock.calls[0][0].publicKey).toMatchObject({
+    rpId: "sandbox.avibe.bot",
+    allowCredentials: [{ type: "public-key", id: rawId.buffer }],
+    userVerification: "required",
+    extensions: { prf: { eval: { first: expect.any(ArrayBuffer) } } },
+  })
 })
