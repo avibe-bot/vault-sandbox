@@ -155,6 +155,14 @@ RP ID directly.
 
 ## Registration identity compatibility
 
+An embedded `setup` request may specify `registrationSurface: "top-level"`.
+Avibe sends this only when its macOS Desktop shell advertises support for native
+sandbox windows. The sandbox opens its existing same-build setup window from the
+user's click. Registration runs there and the sandbox frame obtains PRF after
+the user selects Finish setup. Omitting the field keeps the browser and iOS
+registration paths. Registration options, the RP, the existing window pairing
+checks and the PRF assertion are the same for both paths.
+
 Server-supplied creation options use the existing v2 `authzCreationOptions`
 object, either the daemon response with a `webauthn` object or direct creation
 options. Supplied options and their `user` must be objects, not arrays or scalar

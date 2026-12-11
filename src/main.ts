@@ -109,6 +109,7 @@ type SetupRequest = {
   vaultUserHandle: string
   displayName: string
   existingProtectedVault: boolean
+  registrationSurface?: "top-level"
   authzCreationOptions?: unknown
   rootMetadata?: VaultRootMetadata
   policy?: VaultSessionPolicy
@@ -299,10 +300,15 @@ function setupRequest(payload: unknown): SetupRequest {
   if (existingProtectedVault && record.rootMetadata !== undefined) {
     throw new RpcError("invalid_payload", "vault root metadata cannot be replaced during setup")
   }
+  const registrationSurface = record.registrationSurface
+  if (registrationSurface !== undefined && registrationSurface !== "top-level") {
+    throw new RpcError("invalid_payload", "invalid setup registration surface")
+  }
   return {
     vaultUserHandle: requiredString(record.vaultUserHandle, "vaultUserHandle"),
     displayName: requiredString(record.displayName, "displayName"),
     existingProtectedVault,
+    ...(registrationSurface === "top-level" ? { registrationSurface } : {}),
     authzCreationOptions: record.authzCreationOptions,
     ...(record.rootMetadata !== undefined ? { rootMetadata: record.rootMetadata as VaultRootMetadata } : {}),
     ...(record.policy !== undefined ? { policy: parseVaultSessionPolicy(record.policy) } : {}),
@@ -1311,7 +1317,9 @@ function requestInteractiveCredentialSetup(request: SetupRequest, currentRpId: s
       let settled = false
       let phase: "create" | "finish" = "create"
       let createdCredential: TopLevelSetupResult | null = null
-      let preferPopupCreate = false
+      // Desktop WebKit rejects iframe registration before showing the system sheet.
+      // Open the existing setup window on the click, then obtain PRF here as usual.
+      let preferPopupCreate = request.registrationSurface === "top-level"
 
       const settle = (callback: () => void): void => {
         if (settled) return
