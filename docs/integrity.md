@@ -115,14 +115,16 @@ to rebuild yesterday's release.
    ```sh
    node scripts/promote.mjs proof --pin /path/to/released/vault_sandbox_release.json
    ```
-   It verifies every currently served production path is byte-identical on the
-   staged deployment, the new candidate path matches its reviewed `build-manifest.json`
-   and SRI hashes with no redirects, frozen legacy root and AASA are unchanged,
-   and every supplied released Avibe pin still resolves. Any mismatch stops the
-   rollout.
+   It verifies the checkout is not behind `main`, every currently served
+   production path is byte-identical on the staged deployment, the new
+   candidate path matches its reviewed `build-manifest.json`, SRI hashes, and
+   required CSP/CORS/Cache-Control headers with no redirects, frozen legacy
+   root and AASA are unchanged, and every supplied released Avibe pin still
+   resolves. Any mismatch stops the rollout.
 4. Promotion is a separate owner-approved step for that verified deployment
    (the owner can approve with his Passkey anywhere, any time; confirm no
-   Bitcoin/signing request is pending first — `request` enforces both checks
+   Bitcoin/signing request is pending first — `request` enforces proof,
+   deployment-ID correlation, `main` freshness, and zero pending requests
    before raising the single protected Vault fetch using operator env vars from
    the private runbook):
    ```sh
@@ -134,9 +136,9 @@ to rebuild yesterday's release.
    node scripts/promote.mjs readback --pin /path/to/released/vault_sandbox_release.json
    ```
    It confirms the new path, every earlier retained build, the frozen legacy
-   root, AASA, and released pins return HTTP 200 with exact bytes, SRI, and no
-   redirect. A live check proves equality to the reviewed pin; it never creates
-   one.
+   root, AASA, and released pins return HTTP 200 with exact bytes, SRI,
+   CSP/CORS/Cache-Control headers, and no redirect. A live check proves
+   equality to the reviewed pin; it never creates one.
 6. Only then notify the Avibe PR that pins the promoted build and merge/ship
    the Avibe package containing that exact pin. Shipping it early fails closed
    and temporarily makes protected Vault unavailable.

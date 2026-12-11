@@ -31,6 +31,7 @@ jobs:
       STAGED_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.staged_url || github.event.deployment_status.environment_url }}
     steps:
       - name: Validate deployment inputs
+        shell: bash
         run: |
           if ! [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]]; then
             echo "Invalid TARGET_SHA: $TARGET_SHA" >&2
@@ -44,14 +45,22 @@ jobs:
         with:
           ref: ${{ env.TARGET_SHA }}
           fetch-depth: 0
+      - name: Fetch origin/main for freshness check
+        shell: bash
+        run: git fetch origin main:refs/remotes/origin/main
       - uses: actions/setup-node@v4
         with:
           node-version: 22.23.4
           cache: npm
       - run: npm ci --ignore-scripts
       - name: Run read-only pre-promotion proof
+        shell: bash
         run: |
-          node scripts/promote.mjs proof --staged "$STAGED_URL" --sha "$TARGET_SHA" | tee proof.txt
+          set +e
+          node scripts/promote.mjs proof --staged "$STAGED_URL" --sha "$TARGET_SHA" > proof.txt 2>&1
+          rc=$?
+          set -e
+          cat proof.txt
           {
             echo "### Vault Sandbox Pre-Promotion Proof"
             echo ""
@@ -59,3 +68,4 @@ jobs:
             cat proof.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
