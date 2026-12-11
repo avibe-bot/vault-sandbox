@@ -109,18 +109,37 @@ to rebuild yesterday's release.
    production domain keeps serving the current deployment until promotion. A PR
    Preview is allowed for review; neither a Preview nor a merge authorizes
    promotion.
-3. Before promotion, find the staged deployment built from the merged commit and
-   verify its served bytes against the reviewed retained build: manifest plus
-   every resource hash, at exact paths, with no redirect. Any mismatch stops the
+3. Before promotion, run the read-only pre-promotion proof against the staged
+   deployment built from the merged commit (`staged-proof.yml` also runs this
+   automatically on each successful Production deployment):
+   ```sh
+   node scripts/promote.mjs proof --pin /path/to/released/vault_sandbox_release.json
+   ```
+   It verifies every currently served production path is byte-identical on the
+   staged deployment, the new candidate path matches its reviewed `build-manifest.json`
+   and SRI hashes with no redirects, frozen legacy root and AASA are unchanged,
+   and every supplied released Avibe pin still resolves. Any mismatch stops the
    rollout.
-4. Promotion is a separate owner-approved step for that verified deployment.
-5. After promotion, check that the stable production origin serves the promoted
-   deployment: every pinned resource and manifest at exact URLs with correct
-   bytes, SRI/CSP/CORS and no redirect, equal to the pin; also verify retained A
-   and legacy root. A live check proves equality to the reviewed pin; it never
-   creates one.
-6. Only then merge/ship the Avibe package containing that exact pin. Shipping it
-   early fails closed and temporarily makes protected Vault unavailable.
+4. Promotion is a separate owner-approved step for that verified deployment
+   (the owner can approve with his Passkey anywhere, any time; confirm no
+   Bitcoin/signing request is pending first — `request` enforces both checks
+   before raising the single protected Vault fetch using operator env vars from
+   the private runbook):
+   ```sh
+   node scripts/promote.mjs request --pin /path/to/released/vault_sandbox_release.json
+   ```
+5. After his approval, run the post-promotion read-back against the stable
+   production origin:
+   ```sh
+   node scripts/promote.mjs readback --pin /path/to/released/vault_sandbox_release.json
+   ```
+   It confirms the new path, every earlier retained build, the frozen legacy
+   root, AASA, and released pins return HTTP 200 with exact bytes, SRI, and no
+   redirect. A live check proves equality to the reviewed pin; it never creates
+   one.
+6. Only then notify the Avibe PR that pins the promoted build and merge/ship
+   the Avibe package containing that exact pin. Shipping it early fails closed
+   and temporarily makes protected Vault unavailable.
 7. Roll back by shipping a previously reviewed local pin deliberately, never by
    mutating a release path. Retention does not imply that a vulnerable version
    remains approved. Revocation means a reviewed replacement pin plus deliberate

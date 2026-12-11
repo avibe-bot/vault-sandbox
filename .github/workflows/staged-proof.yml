@@ -1,0 +1,61 @@
+name: Staged Proof
+
+on:
+  deployment_status:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-char commit SHA on main to check
+        required: true
+        type: string
+      staged_url:
+        description: Staged Vercel deployment origin (https://*.vercel.app)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  staged-proof:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.deployment_status.state == 'success' &&
+        github.event.deployment.environment == 'Production' &&
+        github.event.deployment_status.environment_url != ''
+      )
+    runs-on: ubuntu-latest
+    env:
+      TARGET_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.sha || github.event.deployment.sha }}
+      STAGED_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.staged_url || github.event.deployment_status.environment_url }}
+    steps:
+      - name: Validate deployment inputs
+        run: |
+          if ! [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "Invalid TARGET_SHA: $TARGET_SHA" >&2
+            exit 1
+          fi
+          if ! [[ "$STAGED_URL" =~ ^https://[a-z0-9-]+\.vercel\.app$ ]]; then
+            echo "Invalid STAGED_URL: $STAGED_URL" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_SHA }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.23.4
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Run read-only pre-promotion proof
+        run: |
+          node scripts/promote.mjs proof --staged "$STAGED_URL" --sha "$TARGET_SHA" | tee proof.txt
+          {
+            echo "### Vault Sandbox Pre-Promotion Proof"
+            echo ""
+            echo '```text'
+            cat proof.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
