@@ -254,6 +254,93 @@ body.embedded.confirming .page {
 }
 .confirm-card .card-footer .action.secondary { flex: 0 0 38%; }
 
+/* Compact single-purpose authorization card (e.g. Standard-tier reveal):
+   fits tightly around the entry name and one passkey button, with no empty scroll void. */
+body.confirming.compact-confirm .page,
+body.embedded.confirming.compact-confirm .page {
+  height: auto;
+  max-width: 356px;
+}
+.card.confirm-card.compact-card {
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  max-height: calc(100dvh - 48px);
+  padding: 28px 24px 24px;
+  text-align: center;
+}
+.confirm-card.compact-card .card-header {
+  flex-direction: column;
+  justify-content: center;
+  gap: 14px;
+  padding: 0;
+  border-bottom: 0;
+}
+.confirm-card.compact-card .mark {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+}
+.confirm-card.compact-card .mark svg {
+  width: 24px;
+  height: 24px;
+}
+.confirm-card.compact-card h1 {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: -0.01em;
+}
+.confirm-card.compact-card .sub:empty {
+  display: none;
+}
+.confirm-card.compact-card .card-scroll {
+  flex: 0 1 auto;
+  padding: 16px 0 22px;
+  overflow-y: auto;
+  scrollbar-gutter: auto;
+}
+.confirm-card.compact-card .card-footer {
+  padding: 0;
+  border-top: 0;
+  background: transparent;
+}
+.compact-target {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.compact-secret-name {
+  display: inline-block;
+  max-width: 100%;
+  padding: 9px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--card) 78%, var(--background));
+  color: var(--foreground);
+  font: 600 13.5px/1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.compact-fields {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: 100%;
+}
+.compact-field-chip {
+  display: inline-flex;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--card) 86%, var(--background));
+  color: var(--muted);
+  font: 500 11.5px/1.35 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
 .confirmation-details {
   display: flex;
   flex-direction: column;

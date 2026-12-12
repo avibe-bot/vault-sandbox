@@ -93,6 +93,15 @@ import {
   type PolicyDowngradeContext,
 } from "./signingPolicyDowngrade"
 import { policyAuthorizationCard } from "./signingPolicyUi"
+import {
+  parseStandardRevealContext,
+  parseStandardRevealPayload,
+  requestStandardRevealAssertion,
+  standardRevealRemainingMs,
+  validateStandardRevealAssertion,
+  type StandardRevealContext,
+} from "./standardReveal"
+import { standardRevealAuthorizationCard } from "./standardRevealUi"
 import { assertRevealBinding, parseRevealBatch, REVEAL_MAX_FIELDS, type RevealFieldType } from "./revealRequest"
 import { presentSecretRows } from "./secretRows"
 import {
@@ -182,7 +191,17 @@ type PolicyTopLevelAuthorizationRequest = {
   context: PolicyDowngradeContext
 }
 
-type TopLevelAuthorizationRequest = LegacyTopLevelAuthorizationRequest | PolicyTopLevelAuthorizationRequest | HdAuthorizationRequest | DisplayTopLevelAuthorizationRequest
+type StandardRevealTopLevelAuthorizationRequest = {
+  kind: "standard-reveal"
+  context: StandardRevealContext
+}
+
+type TopLevelAuthorizationRequest =
+  | LegacyTopLevelAuthorizationRequest
+  | PolicyTopLevelAuthorizationRequest
+  | StandardRevealTopLevelAuthorizationRequest
+  | HdAuthorizationRequest
+  | DisplayTopLevelAuthorizationRequest
 
 type TopLevelAuthorizationResult =
   | { kind: "confirmed" }
@@ -491,7 +510,12 @@ function authorizationPromptOf(input: AuthorizationPrompt): AuthorizationPrompt 
 type SerializedLegacyTopLevelAuthorizationRequest = Omit<LegacyTopLevelAuthorizationRequest, "prompt"> & {
   prompt: SerializedAuthorizationPrompt
 }
-type SerializedTopLevelAuthorizationRequest = SerializedLegacyTopLevelAuthorizationRequest | PolicyTopLevelAuthorizationRequest | HdAuthorizationRequest | SerializedDisplayTopLevelAuthorizationRequest
+type SerializedTopLevelAuthorizationRequest =
+  | SerializedLegacyTopLevelAuthorizationRequest
+  | PolicyTopLevelAuthorizationRequest
+  | StandardRevealTopLevelAuthorizationRequest
+  | HdAuthorizationRequest
+  | SerializedDisplayTopLevelAuthorizationRequest
 
 function serializeAuthorizationRequest(request: TopLevelAuthorizationRequest): SerializedTopLevelAuthorizationRequest {
   if ("kind" in request && request.kind === "protected-display") {
@@ -555,6 +579,18 @@ function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizationReques
       }),
     }
   }
+  if (record.kind === "standard-reveal") {
+    if (Object.keys(record).length !== 2 || !Object.hasOwn(record, "context")) {
+      throw new RpcError("invalid_payload", "standard reveal authorization request has unknown fields")
+    }
+    return {
+      kind: "standard-reveal",
+      context: parseStandardRevealContext(record.context, {
+        origin: window.location.origin,
+        hostname: window.location.hostname,
+      }),
+    }
+  }
   if (record.kind !== undefined) throw new RpcError("invalid_payload", "authorization request kind is invalid")
   const passkey = record.passkey
   if (passkey !== "none" && passkey !== "unlock" && passkey !== "uv") {
@@ -586,13 +622,13 @@ function validateTopLevelAuthorizationResult(
       if (record.kind !== "displayed" || Object.keys(record).length !== 1) throw new RpcError("authorization_result_invalid", "display result is invalid")
       return { kind: "displayed" }
     }
-    if (request.kind !== "signing-policy-downgrade") {
-      throw new RpcError("authorization_result_invalid", "authorization request kind is invalid")
+    if (request.kind === "signing-policy-downgrade" || request.kind === "standard-reveal") {
+      if (record.kind !== "assertion" || !Object.hasOwn(record, "assertion") || Object.keys(record).length !== 2) {
+        throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+      }
+      return { kind: "assertion", assertion: record.assertion as SerializedCredential }
     }
-    if (record.kind !== "assertion" || !Object.hasOwn(record, "assertion")) {
-      throw new RpcError("authorization_result_invalid", "policy authorization result kind is invalid")
-    }
-    return { kind: "assertion", assertion: record.assertion as SerializedCredential }
+    throw new RpcError("authorization_result_invalid", "authorization request kind is invalid")
   }
   if (record.kind === "confirmed") return { kind: "confirmed" }
   if (record.kind === "unlock") {
@@ -629,7 +665,9 @@ function requestTopLevelAuthorization(
   throwIfAborted(signal)
   const keepOpen = Boolean(onKeepOpen) && !("kind" in request)
   const hd = "kind" in request && request.kind === "protected-hd-wallet" ? request : undefined
+  const sr = "kind" in request && request.kind === "standard-reveal" ? request : undefined
   if (hd) hdRemainingMs(hd)
+  if (sr) standardRevealRemainingMs(sr.context)
   const id = preopenedId ?? randomId()
   const popupName = `avibe-vault-authorization-${id}`
 
@@ -746,7 +784,11 @@ function requestTopLevelAuthorization(
     }
     timeoutId = setTimeout(
       () => finish(() => reject(new RpcError("authorization_window_timeout", "authorization window timed out", true))),
-      hd ? hdRemainingMs(hd) : AUTHORIZATION_WINDOW_TIMEOUT_MS,
+      hd
+        ? hdRemainingMs(hd)
+        : sr
+          ? Math.min(AUTHORIZATION_WINDOW_TIMEOUT_MS, standardRevealRemainingMs(sr.context))
+          : AUTHORIZATION_WINDOW_TIMEOUT_MS,
     )
     if (signal) {
       if (signal.aborted) {
@@ -1879,6 +1921,57 @@ async function handleAuthorizeSigningPolicyDowngrade(payload: unknown, rpcContex
   }
 }
 
+async function requestStandardRevealAuthorization(
+  context: StandardRevealContext,
+  rpcContext: RpcRequestContext,
+): Promise<SerializedCredential> {
+  let assertion: SerializedCredential | undefined
+  await runExclusiveOperation(async (signal) => {
+    standardRevealRemainingMs(context)
+    const request: StandardRevealTopLevelAuthorizationRequest = { kind: "standard-reveal", context }
+    const activate = async (preopenedWindow?: string): Promise<void> => {
+      standardRevealRemainingMs(context)
+      const result = await requestTopLevelAuthorization(request, signal, preopenedWindow)
+      if (result.kind !== "assertion") throw new RpcError("authorization_result_invalid", "standard reveal assertion is missing")
+      assertion = validateStandardRevealAssertion(result.assertion, context)
+    }
+    const preopenedWindow = rpcContext.takeAuthorizationWindow()
+    if (preopenedWindow) {
+      await activate(preopenedWindow)
+      return
+    }
+    standardRevealRemainingMs(context)
+    const card = standardRevealAuthorizationCard(context)
+    await confirmOperationInActiveSlot(
+      card,
+      signal,
+      (target) =>
+        monitorConfirmSurface({
+          uiShowPending: hasPendingUiShow,
+          parentSurface: () => rpcContext.latestSurface(),
+          visibilityTarget: target,
+          requireParentSurface: true,
+        }),
+      () => activate(),
+    )
+  })
+  if (!assertion) throw new RpcError("authorization_result_invalid", "standard reveal assertion is missing")
+  return validateStandardRevealAssertion(assertion, context)
+}
+
+async function handleAuthorizeStandardReveal(payload: unknown, rpcContext: RpcRequestContext) {
+  try {
+    const context = parseStandardRevealPayload(payload, {
+      origin: window.location.origin,
+      hostname: window.location.hostname,
+    })
+    const assertion = await requestStandardRevealAuthorization(context, rpcContext)
+    return { challengeId: context.challengeId, assertion }
+  } catch (error) {
+    throw rpcFailure(error, "standard_reveal_authorization_failed")
+  }
+}
+
 async function handleDeleteAuthzAssertion(payload: unknown) {
   const request = deleteAuthzAssertionRequest(payload)
   try {
@@ -2184,6 +2277,48 @@ function authorizationTopLevelView(): void {
         })
         return
       }
+      if (request.kind === "standard-reveal") {
+        let remaining: number
+        try {
+          remaining = standardRevealRemainingMs(request.context)
+        } catch (error) {
+          fail(error)
+          return
+        }
+        let assertion: SerializedCredential | undefined
+        const card = standardRevealAuthorizationCard(request.context, { hideCancel: window.self === window.top })
+        const abortOnUnload = (): void =>
+          controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
+        const expiryTimer = setTimeout(
+          () => controller.abort(new RpcError("standard_reveal_context_expired", "reveal authorization has expired", true)),
+          remaining,
+        )
+        window.addEventListener("pagehide", abortOnUnload, { once: true })
+        complete(
+          confirmOperationInActiveSlot(
+            card,
+            controller.signal,
+            (target) =>
+              monitorConfirmSurface({
+                uiShowPending: hasPendingUiShow,
+                visibilityTarget: target,
+                requireParentSurface: true,
+              }),
+            async () => {
+              standardRevealRemainingMs(request.context)
+              assertion = await requestStandardRevealAssertion(request.context, controller.signal)
+            },
+          ).finally(() => {
+            clearTimeout(expiryTimer)
+            window.removeEventListener("pagehide", abortOnUnload)
+          }),
+          () => {
+            if (!assertion) throw new RpcError("authorization_result_invalid", "standard reveal assertion is missing")
+            return { kind: "assertion", assertion }
+          },
+        )
+        return
+      }
       if (request.kind !== "signing-policy-downgrade") {
         fail(new RpcError("authorization_request_invalid", "authorization request kind is invalid"))
         return
@@ -2344,6 +2479,7 @@ server.register("sign", handleSign)
 server.register("approveRelease", handleApproveRelease)
 server.register("deleteAuthzAssertion", handleDeleteAuthzAssertion)
 server.register("authorizeSigningPolicyDowngrade", handleAuthorizeSigningPolicyDowngrade)
+server.register("authorizeStandardReveal", handleAuthorizeStandardReveal)
 
 setVaultStateEventSink((event) => server.emit("vault.state", event))
 setUiEventSink((event) => server.emit(event))
