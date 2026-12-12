@@ -30,6 +30,7 @@ export type SandboxOperation =
   | "approveRelease"
   | "deleteAuthzAssertion"
   | "authorizeSigningPolicyDowngrade"
+  | "authorizeStandardReveal"
 
 export type AppearanceLocale = "en" | "zh"
 export type AppearanceTheme = "light" | "dark"

@@ -6,7 +6,9 @@ import {
 } from "./i18n"
 import { renderPolicyDowngradeReview } from "./signingPolicyUi"
 import { renderSigningReview, type SigningReview } from "./signingReview"
+import { renderStandardRevealTarget } from "./standardRevealUi"
 import type { PolicyDowngradeContext } from "./signingPolicyDowngrade"
+import type { StandardRevealContext } from "./standardReveal"
 
 export type TextSpec = I18nKey | { key: I18nKey; params?: I18nParams } | { text: string }
 
@@ -103,8 +105,10 @@ export function showCard(titleText: TextSpec, subtitleText: TextSpec, bodyText?:
   const r = refs()
   document.body.classList.add("interactive")
   document.body.classList.remove("confirming")
+  document.body.classList.remove("compact-confirm")
   emitUiShow()
   r.card.classList.remove("confirm-card")
+  r.card.classList.remove("compact-card")
   setElementText(r.title, titleText)
   setElementText(r.subtitle, subtitleText)
   bodyText ? setElementText(r.body, bodyText) : setRawText(r.body, "")
@@ -115,9 +119,11 @@ export function showCard(titleText: TextSpec, subtitleText: TextSpec, bodyText?:
 export function hideCard(): void {
   document.body.classList.remove("interactive")
   document.body.classList.remove("confirming")
+  document.body.classList.remove("compact-confirm")
   const card = document.getElementById("page")?.querySelector(".card")
   if (card) {
     card.classList.remove("confirm-card")
+    card.classList.remove("compact-card")
     clearDynamic(card)
   }
   emitUiHide()
@@ -230,6 +236,12 @@ export function confirmOperationInActiveSlot(
     details?: ConfirmationDetails
     /** Structured policy authorization. It replaces all other body/review content. */
     policyDowngrade?: PolicyDowngradeContext
+    /** Minimal Standard-tier owner reveal target. Replaces all other body/review content. */
+    standardReveal?: StandardRevealContext
+    /** Compact card sizing for minimal single-purpose prompts. */
+    compact?: boolean
+    /** Omit the secondary Cancel button when the window chrome provides dismissal. */
+    hideCancel?: boolean
     /** Structured signing review. It replaces `body`, so a notice is never shown twice. */
     review?: SigningReview
     /** With `review`: the requesting session's label from the signed request context. */
@@ -243,7 +255,13 @@ export function confirmOperationInActiveSlot(
   const r = showCard(input.title, input.subtitle, input.review ? undefined : input.body)
   document.body.classList.add("confirming")
   r.card.classList.add("confirm-card")
-  if (input.policyDowngrade) {
+  if (input.compact) {
+    document.body.classList.add("compact-confirm")
+    r.card.classList.add("compact-card")
+  }
+  if (input.standardReveal) {
+    renderStandardRevealTarget(r.body, input.standardReveal)
+  } else if (input.policyDowngrade) {
     renderPolicyDowngradeReview(r.body, input.policyDowngrade)
   } else if (input.review) {
     renderSigningReview(r.body, input.review, {
@@ -252,9 +270,11 @@ export function confirmOperationInActiveSlot(
     })
   } else if (input.details) renderConfirmationDetails(r.body, input.details, input.body)
   const confirm = button(input.confirmLabel)
-  const cancel = button("common.cancel")
-  cancel.classList.add("secondary")
-  appendFooterDynamic(r.card, cancel)
+  const cancel = input.hideCancel ? null : button("common.cancel")
+  if (cancel) {
+    cancel.classList.add("secondary")
+    appendFooterDynamic(r.card, cancel)
+  }
   appendFooterDynamic(r.card, confirm)
   confirm.disabled = true
   return new Promise((resolve, reject) => {
@@ -278,12 +298,18 @@ export function confirmOperationInActiveSlot(
     const cancelPending = (): void => {
       settle(() => reject(abortReason(signal)))
     }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") settle(() => reject(new Error("operation-cancelled")))
+    }
     const settle = (callback: () => void): void => {
       if (settled) return
       settled = true
       clearTimeout(enableTimer)
       guardLease?.dispose()
       signal.removeEventListener("abort", cancelPending)
+      if (input.hideCancel && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("keydown", onKeyDown)
+      }
       hideCard()
       callback()
     }
@@ -292,10 +318,13 @@ export function confirmOperationInActiveSlot(
       return
     }
     signal.addEventListener("abort", cancelPending, { once: true })
+    if (input.hideCancel && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("keydown", onKeyDown)
+    }
     confirm.addEventListener("click", () => {
       if (confirm.disabled) return
       confirm.disabled = true
-      cancel.disabled = true
+      if (cancel) cancel.disabled = true
       let activation: Promise<void>
       try {
         guardLease?.assertCurrent()
@@ -311,7 +340,7 @@ export function confirmOperationInActiveSlot(
         (error: unknown) => settle(() => reject(error)),
       )
     })
-    cancel.addEventListener(
+    cancel?.addEventListener(
       "click",
       () => {
         settle(() => reject(new Error("operation-cancelled")))

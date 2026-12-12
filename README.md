@@ -34,6 +34,7 @@ servers serve code here, never secrets.**
 - **Daily operations** (unlock, seal, approveRelease, reveal, sign, delete-authz) run **inside the
   cross-origin iframe**.
 - **Policy downgrades** use `authorizeSigningPolicyDowngrade` in the same top-level authorization window, but require fresh user verification against the server-frozen factor allowlist and never unlock the vault, invoke PRF, or carry signing material.
+- **Standard-tier value reveal** uses `authorizeStandardReveal` in the same top-level authorization window with a minimal card (entry name and one passkey button, no paragraph) that verifies fresh user verification against the server-frozen factor allowlist bound to `(secretId, name, fields, recipientPublicKeySha256)` and never unlocks the vault, invokes PRF, or handles plaintext.
 - **Sensitive approvals** render in a top-level authorization window on this origin. The parent app opens that window from its own approval click and names it in the request; without one, the
   iframe shows a launcher card that opens it. Protocol v2 uses risk tiers: R1 operations are silent
   while unlocked, R2 operations require an in-sandbox confirmation while unlocked, and R3 signing
