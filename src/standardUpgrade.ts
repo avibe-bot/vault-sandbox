@@ -21,6 +21,7 @@ import {
   serializeAssertionCredential,
   type SerializedCredential,
 } from "./webauthn"
+import { onVaultLifecycleReset, sameVaultRoot } from "./vaultLifecycle"
 
 // Frozen producer/consumer contract v1 for Standard-to-Protected secret conversion.
 // The sandbox owns the ephemeral X25519 keypair, enforces that the signed server
@@ -93,16 +94,46 @@ type AuthorizedUpgradeBinding = {
   requestId: string
   secretName: string
   fields: readonly string[]
+  wrapMeta: string
 }
 
 type ActiveStandardUpgradeSession = {
   id: string
   keypair: StandardUpgradeKeypair
   createdAt: number
+  controller: AbortController
+  unlockingWrapMeta: string | null
   authorized: AuthorizedUpgradeBinding | null
 }
 
 let activeSession: ActiveStandardUpgradeSession | null = null
+let invalidationGeneration = 0
+
+function destroySession(session: ActiveStandardUpgradeSession, reason = "upgrade session cancelled"): void {
+  if (!session.controller.signal.aborted) {
+    session.controller.abort(new RpcError("authorization_cancelled", reason, true))
+  }
+  try {
+    session.keypair.destroy()
+  } finally {
+    if (activeSession === session) activeSession = null
+  }
+}
+
+onVaultLifecycleReset((event) => {
+  if (event.kind === "commit" || event.kind === "root-switch") {
+    if (
+      activeSession &&
+      (activeSession.unlockingWrapMeta === null || !sameVaultRoot(activeSession.unlockingWrapMeta, event.wrapMeta))
+    ) {
+      invalidationGeneration += 1
+      destroySession(activeSession, "vault root changed")
+    }
+    return
+  }
+  invalidationGeneration += 1
+  if (activeSession) destroySession(activeSession, event.kind === "unload" ? "sandbox unloaded" : "vault locked")
+})
 
 function invalid(detail: string): never {
   throw new RpcError("standard_upgrade_context_invalid", detail)
@@ -481,17 +512,14 @@ function makeSessionId(): string {
   return `upg_${base64url(bytes)}`
 }
 
-function destroyActiveSession(): void {
+function destroyActiveSession(reason = "upgrade session cancelled"): void {
   if (!activeSession) return
-  try {
-    activeSession.keypair.destroy()
-  } finally {
-    activeSession = null
-  }
+  destroySession(activeSession, reason)
 }
 
 export function clearAllStandardUpgradeSessions(): void {
-  destroyActiveSession()
+  invalidationGeneration += 1
+  destroyActiveSession("vault locked")
 }
 
 export async function beginStandardUpgradeSession(now = Date.now()): Promise<{
@@ -499,13 +527,21 @@ export async function beginStandardUpgradeSession(now = Date.now()): Promise<{
   recipientPublicKey: string
   recipientPublicKeySha256: string
 }> {
-  destroyActiveSession()
+  const generation = ++invalidationGeneration
+  destroyActiveSession("upgrade session superseded")
   const keypair = await generateStandardUpgradeKeypair()
+  if (invalidationGeneration !== generation) {
+    keypair.destroy()
+    throw new RpcError("upgrade_session_invalid", "sandbox upgrade session was invalidated during initialization", true)
+  }
+  destroyActiveSession("upgrade session superseded")
   const upgradeSessionId = makeSessionId()
   activeSession = {
     id: upgradeSessionId,
     keypair,
     createdAt: now,
+    controller: new AbortController(),
+    unlockingWrapMeta: null,
     authorized: null,
   }
   return {
@@ -520,10 +556,30 @@ function requireActiveSession(upgradeSessionId: string, now = Date.now()): Activ
     throw new RpcError("upgrade_session_invalid", "no active sandbox upgrade session matches this id")
   }
   if (now - activeSession.createdAt > STANDARD_UPGRADE_SESSION_TTL_MS) {
-    destroyActiveSession()
+    invalidationGeneration += 1
+    destroySession(activeSession, "upgrade session expired")
     throw new RpcError("upgrade_session_expired", "sandbox upgrade session expired", true)
   }
   return activeSession
+}
+
+export function getStandardUpgradeSessionSignal(upgradeSessionId: string, now = Date.now()): AbortSignal {
+  return requireActiveSession(upgradeSessionId, now).controller.signal
+}
+
+export async function withStandardUpgradeSessionUnlocking<T>(
+  upgradeSessionId: string,
+  wrapMeta: string,
+  operation: () => Promise<T>,
+  now = Date.now(),
+): Promise<T> {
+  const session = requireActiveSession(upgradeSessionId, now)
+  session.unlockingWrapMeta = wrapMeta
+  try {
+    return await operation()
+  } finally {
+    session.unlockingWrapMeta = null
+  }
 }
 
 /**
@@ -551,6 +607,7 @@ export function assertStandardUpgradeSessionRecipient(
 export function markStandardUpgradeSessionAuthorized(
   upgradeSessionId: string,
   context: StandardUpgradeContext,
+  wrapMeta: string,
   now = Date.now(),
 ): void {
   const session = requireActiveSession(upgradeSessionId, now)
@@ -564,6 +621,7 @@ export function markStandardUpgradeSessionAuthorized(
     requestId: context.challengeId,
     secretName: context.target.name,
     fields: [...context.target.fields],
+    wrapMeta,
   }
 }
 
@@ -577,10 +635,16 @@ export async function completeStandardUpgradeSession(input: {
   transformEnvelopeForTest?: (envelope: ProtectedRecordEnvelope, item: StandardUpgradeBlindBoxItem) => ProtectedRecordEnvelope
 }): Promise<{ envelopes: StandardUpgradeSealedItem[] }> {
   const session = requireActiveSession(input.upgradeSessionId, input.now)
+  // Detach synchronously before any await so concurrent completions on the same
+  // session id fail closed and cleanup only destroys this captured session.
+  activeSession = null
   try {
     const bound = session.authorized
     if (!bound) {
       throw new RpcError("upgrade_session_unauthorized", "sandbox upgrade session has not been authorized")
+    }
+    if (!sameVaultRoot(input.wrapMeta, bound.wrapMeta)) {
+      throw new RpcError("upgrade_root_mismatch", "vault root does not match the authorized upgrade session")
     }
     if (input.requestId !== bound.requestId) {
       throw new RpcError("upgrade_request_mismatch", "requestId does not match the authorized upgrade challenge")
@@ -635,12 +699,17 @@ export async function completeStandardUpgradeSession(input: {
     }
     return { envelopes }
   } finally {
-    destroyActiveSession()
+    destroySession(session, "upgrade session completed")
   }
 }
 
 export function cancelStandardUpgradeSession(upgradeSessionId?: string): void {
-  if (!activeSession) return
-  if (upgradeSessionId !== undefined && activeSession.id !== upgradeSessionId) return
-  destroyActiveSession()
+  if (upgradeSessionId === undefined) {
+    invalidationGeneration += 1
+    destroyActiveSession("upgrade session cancelled")
+    return
+  }
+  if (!activeSession || activeSession.id !== upgradeSessionId) return
+  invalidationGeneration += 1
+  destroySession(activeSession, "upgrade session cancelled")
 }

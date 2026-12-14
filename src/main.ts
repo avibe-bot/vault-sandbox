@@ -23,6 +23,7 @@ import {
   beginVaultOperationSnapshot,
   commitUnlockedVmk,
   currentFreshSetup,
+  isVaultUnlockedForRoot,
   lockVault,
   rememberWrapMeta,
   scopeIdFromVaultUserHandle,
@@ -108,6 +109,7 @@ import {
   cancelStandardUpgradeSession,
   clearAllStandardUpgradeSessions,
   completeStandardUpgradeSession,
+  getStandardUpgradeSessionSignal,
   markStandardUpgradeSessionAuthorized,
   parseAuthorizeStandardUpgradePayload,
   parseCancelStandardUpgradePayload,
@@ -117,6 +119,7 @@ import {
   requestStandardUpgradeAssertion,
   standardUpgradeRemainingMs,
   validateStandardUpgradeAssertion,
+  withStandardUpgradeSessionUnlocking,
   type StandardUpgradeContext,
   type StandardUpgradePrfUnlock,
 } from "./standardUpgrade"
@@ -2056,8 +2059,10 @@ async function requestStandardUpgradeAuthorization(
   rpcContext: RpcRequestContext,
 ): Promise<SerializedCredential> {
   assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
+  const sessionSignal = getStandardUpgradeSessionSignal(upgradeSessionId)
+  const unlockedForRoot = isVaultUnlockedForRoot(wrapMeta)
   let prfUnlock: StandardUpgradePrfUnlock | undefined
-  if (vaultStatus(wrapMeta).state !== "unlocked") {
+  if (!unlockedForRoot) {
     const entries = passkeyPrfSaltEntries(wrapMeta)
     if (entries.length === 0) throw new Error("passkey-not-configured")
     if (entries.length > 1) throw new Error("passkey-multiple-not-supported")
@@ -2072,63 +2077,98 @@ async function requestStandardUpgradeAuthorization(
   }
 
   let assertion: SerializedCredential | undefined
-  await runExclusiveOperation(async (signal) => {
-    standardUpgradeRemainingMs(context)
-    assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
-    const request: StandardUpgradeTopLevelAuthorizationRequest = {
-      kind: "standard-upgrade",
-      context,
-      ...(prfUnlock ? { prfUnlock } : {}),
-    }
-    const activate = async (preopenedWindow?: string): Promise<void> => {
-      standardUpgradeRemainingMs(context)
-      assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
-      const result = await requestTopLevelAuthorization(request, signal, preopenedWindow)
-      if (prfUnlock) {
-        if (result.kind !== "standard-upgrade-unlock") {
-          throw new RpcError("authorization_result_invalid", "standard upgrade unlock assertion is missing")
+  const snapshot = prfUnlock ? undefined : beginVaultOperationSnapshot(wrapMeta)
+  let unlockSnapshot: VaultOperationSnapshot | undefined
+  try {
+    await runExclusiveOperation(async (signal) => {
+      const merged = mergedAbortSignal([signal, sessionSignal, ...(snapshot ? [snapshot.signal] : [])])
+      try {
+        standardUpgradeRemainingMs(context)
+        assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
+        snapshot?.assertCurrent()
+        const request: StandardUpgradeTopLevelAuthorizationRequest = {
+          kind: "standard-upgrade",
+          context,
+          ...(prfUnlock ? { prfUnlock } : {}),
         }
-        const validated = validateStandardUpgradeAssertion(result.assertion, context)
-        await unlockVmkFromPasskeyPrfAssertion({
-          wrapMeta,
-          currentRpId: rpId(),
-          assertion: {
-            prfOutput: base64ToBytes(result.prfOutput),
-            prfSalt: base64ToBytes(result.prfSalt),
-          },
-          abortSignal: signal,
-        })
-        assertion = validated
-        return
+        const activate = async (preopenedWindow?: string): Promise<void> => {
+          standardUpgradeRemainingMs(context)
+          assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
+          snapshot?.assertCurrent()
+          const result = await requestTopLevelAuthorization(request, merged.signal, preopenedWindow)
+          if (merged.signal.aborted) throw operationAbortReason(merged.signal)
+          assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
+          snapshot?.assertCurrent()
+          if (prfUnlock) {
+            if (result.kind !== "standard-upgrade-unlock") {
+              throw new RpcError("authorization_result_invalid", "standard upgrade unlock assertion is missing")
+            }
+            const validated = validateStandardUpgradeAssertion(result.assertion, context)
+            await withStandardUpgradeSessionUnlocking(upgradeSessionId, wrapMeta, async () => {
+              await unlockVmkFromPasskeyPrfAssertion({
+                wrapMeta,
+                currentRpId: rpId(),
+                assertion: {
+                  prfOutput: base64ToBytes(result.prfOutput),
+                  prfSalt: base64ToBytes(result.prfSalt),
+                },
+                abortSignal: merged.signal,
+                onCommitted: (owner) => {
+                  unlockSnapshot = owner
+                },
+              })
+            })
+            if (merged.signal.aborted) throw operationAbortReason(merged.signal)
+            unlockSnapshot?.assertCurrent()
+            assertion = validated
+            return
+          }
+          if (result.kind !== "assertion") {
+            throw new RpcError("authorization_result_invalid", "standard upgrade assertion is missing")
+          }
+          if (!isVaultUnlockedForRoot(wrapMeta)) throw new Error("vault-locked")
+          assertion = validateStandardUpgradeAssertion(result.assertion, context)
+        }
+        const preopenedWindow = rpcContext.takeAuthorizationWindow()
+        if (preopenedWindow) {
+          await activate(preopenedWindow)
+          return
+        }
+        standardUpgradeRemainingMs(context)
+        const card = standardUpgradeAuthorizationCard(context)
+        await confirmOperationInActiveSlot(
+          card,
+          merged.signal,
+          (target) =>
+            monitorConfirmSurface({
+              uiShowPending: hasPendingUiShow,
+              parentSurface: () => rpcContext.latestSurface(),
+              visibilityTarget: target,
+              requireParentSurface: true,
+            }),
+          () => activate(),
+        )
+      } finally {
+        merged.cleanup()
       }
-      if (result.kind !== "assertion") {
-        throw new RpcError("authorization_result_invalid", "standard upgrade assertion is missing")
-      }
-      assertion = validateStandardUpgradeAssertion(result.assertion, context)
+    })
+    if (!assertion) throw new RpcError("authorization_result_invalid", "standard upgrade assertion is missing")
+    const verified = validateStandardUpgradeAssertion(assertion, context)
+    if (prfUnlock) {
+      unlockSnapshot?.assertCurrent()
+    } else {
+      snapshot?.assertCurrent()
+      if (!isVaultUnlockedForRoot(wrapMeta)) throw new Error("vault-locked")
     }
-    const preopenedWindow = rpcContext.takeAuthorizationWindow()
-    if (preopenedWindow) {
-      await activate(preopenedWindow)
-      return
-    }
-    standardUpgradeRemainingMs(context)
-    const card = standardUpgradeAuthorizationCard(context)
-    await confirmOperationInActiveSlot(
-      card,
-      signal,
-      (target) =>
-        monitorConfirmSurface({
-          uiShowPending: hasPendingUiShow,
-          visibilityTarget: target,
-          requireParentSurface: true,
-        }),
-      () => activate(),
-    )
-  })
-  if (!assertion) throw new RpcError("authorization_result_invalid", "standard upgrade assertion is missing")
-  const verified = validateStandardUpgradeAssertion(assertion, context)
-  markStandardUpgradeSessionAuthorized(upgradeSessionId, context)
-  return verified
+    markStandardUpgradeSessionAuthorized(upgradeSessionId, context, wrapMeta)
+    return verified
+  } catch (error) {
+    unlockSnapshot?.lockIfCurrent({ broadcast: true, reason: "manual-lock" })
+    throw error
+  } finally {
+    unlockSnapshot?.release()
+    snapshot?.release()
+  }
 }
 
 async function handleAuthorizeStandardUpgrade(payload: unknown, rpcContext: RpcRequestContext) {

@@ -139,7 +139,7 @@ describe("standardUpgrade contract, recipient binding, HPKE vector, and self-ver
     ])
     const context = makeContext({ recipientPublicKeySha256: session.recipientPublicKeySha256 })
     assertStandardUpgradeSessionRecipient(session.upgradeSessionId, context, now)
-    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, now)
+    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, wrapMeta, now)
 
     const values: Record<string, { recordName: string; plaintext: string }> = {
       username: { recordName: "ACME_SERVICE.username", plaintext: "ops-user-01" },
@@ -218,7 +218,7 @@ describe("standardUpgrade contract, recipient binding, HPKE vector, and self-ver
       target: { secretId: "vlt_fault", name: "FAULT_SECRET", fields: ["a", "b"] },
     })
     assertStandardUpgradeSessionRecipient(session.upgradeSessionId, context, now)
-    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, now)
+    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, wrapMeta, now)
 
     const items = [
       {
@@ -278,7 +278,7 @@ describe("standardUpgrade contract, recipient binding, HPKE vector, and self-ver
       target: { secretId: "vlt_128", name: "BIG_ENV", fields },
     })
     assertStandardUpgradeSessionRecipient(session.upgradeSessionId, context, now)
-    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, now)
+    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, wrapMeta, now)
 
     const items = await Promise.all(
       fields.map(async (field, idx) => {
@@ -342,5 +342,90 @@ describe("standardUpgrade contract, recipient binding, HPKE vector, and self-ver
     expect(() => assertStandardUpgradeSessionRecipient(session.upgradeSessionId, context, now)).toThrow(
       expect.objectContaining({ code: "upgrade_session_invalid" }),
     )
+  })
+
+  it("rejects completeStandardUpgradeSession when wrapMeta root differs from authorized root", async () => {
+    const session = await beginStandardUpgradeSession(now)
+    const vmkA = newVmk()
+    const vmkB = newVmk()
+    const wrapMetaA = await buildWrapMeta(vmkA, [
+      { kind: "passkey", prfOutput: new Uint8Array(32).fill(0x11), prfSalt: newPasskeyPrfSalt(), credentialId: bytesToBase64(new Uint8Array([1, 2, 3, 4])) },
+    ])
+    const wrapMetaB = await buildWrapMeta(vmkB, [
+      { kind: "passkey", prfOutput: new Uint8Array(32).fill(0x22), prfSalt: newPasskeyPrfSalt(), credentialId: bytesToBase64(new Uint8Array([5, 6, 7, 8])) },
+    ])
+    const context = makeContext({
+      recipientPublicKeySha256: session.recipientPublicKeySha256,
+      target: { secretId: "vlt_root", name: "ROOT_TEST", fields: ["value"] },
+    })
+    assertStandardUpgradeSessionRecipient(session.upgradeSessionId, context, now)
+    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, wrapMetaA, now)
+
+    const item = {
+      field: "value",
+      name: "ROOT_TEST",
+      blindBox: await sealBlindBox(
+        "secret",
+        session.recipientPublicKey,
+        await standardRevealBlindBoxContext(context.challengeId, "ROOT_TEST", session.recipientPublicKey),
+      ),
+    }
+    await expect(
+      completeStandardUpgradeSession({
+        upgradeSessionId: session.upgradeSessionId,
+        requestId: context.challengeId,
+        items: [item],
+        vmk: vmkB,
+        wrapMeta: wrapMetaB,
+        now,
+      }),
+    ).rejects.toMatchObject({ code: "upgrade_root_mismatch" })
+  })
+
+  it("detaches active session synchronously on completion and preserves subsequent begin", async () => {
+    const session = await beginStandardUpgradeSession(now)
+    const vmk = newVmk()
+    const wrapMeta = await buildWrapMeta(vmk, [
+      { kind: "passkey", prfOutput: new Uint8Array(32).fill(0x33), prfSalt: newPasskeyPrfSalt(), credentialId: bytesToBase64(new Uint8Array([1, 2, 3, 4])) },
+    ])
+    const context = makeContext({
+      recipientPublicKeySha256: session.recipientPublicKeySha256,
+      target: { secretId: "vlt_race", name: "RACE_TEST", fields: ["value"] },
+    })
+    assertStandardUpgradeSessionRecipient(session.upgradeSessionId, context, now)
+    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, wrapMeta, now)
+    const item = {
+      field: "value",
+      name: "RACE_TEST",
+      blindBox: await sealBlindBox(
+        "secret-race",
+        session.recipientPublicKey,
+        await standardRevealBlindBoxContext(context.challengeId, "RACE_TEST", session.recipientPublicKey),
+      ),
+    }
+
+    const first = completeStandardUpgradeSession({
+      upgradeSessionId: session.upgradeSessionId,
+      requestId: context.challengeId,
+      items: [item],
+      vmk,
+      wrapMeta,
+      now,
+    })
+    const secondCheck = expect(
+      completeStandardUpgradeSession({
+        upgradeSessionId: session.upgradeSessionId,
+        requestId: context.challengeId,
+        items: [item],
+        vmk,
+        wrapMeta,
+        now,
+      }),
+    ).rejects.toMatchObject({ code: "upgrade_session_invalid" })
+    const nextSession = await beginStandardUpgradeSession(now)
+    await expect(first).resolves.toMatchObject({ envelopes: [expect.objectContaining({ field: "value" })] })
+    await secondCheck
+    const nextContext = makeContext({ recipientPublicKeySha256: nextSession.recipientPublicKeySha256 })
+    expect(() => assertStandardUpgradeSessionRecipient(nextSession.upgradeSessionId, nextContext, now)).not.toThrow()
   })
 })

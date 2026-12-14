@@ -29,14 +29,33 @@ const prfOutputBytes = new Uint8Array(32).fill(0x3a)
 const prfSaltBytes = newPasskeyPrfSalt()
 const testVmk = newVmk()
 let testWrapMeta = ""
+
+const credentialBBytes = new Uint8Array([88, 77, 66, 55, 44, 33, 22, 11])
+const credentialBIdB64 = bytesToBase64(credentialBBytes)
+const prfOutputBBytes = new Uint8Array(32).fill(0x7c)
+const prfSaltBBytes = newPasskeyPrfSalt()
+const testVmkB = newVmk()
+let testWrapMetaB = ""
+
 let lastPopupRequest: { kind?: string; context?: StandardUpgradeContext; prfUnlock?: StandardUpgradePrfUnlock } | null = null
+let lastConfirmGuard: unknown = null
+let customPopupBehavior:
+  | ((info: {
+      id: string
+      popup: { closed: boolean; close: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn> }
+      request: { kind?: string; context?: StandardUpgradeContext; prfUnlock?: StandardUpgradePrfUnlock }
+    }) => void)
+  | null = null
 
 vi.mock("./operationUi", async (original) => {
   const actual = await original<typeof import("./operationUi")>()
   return {
     ...actual,
     runExclusiveOperation: async (operation: (signal: AbortSignal) => unknown) => operation(new AbortController().signal),
-    confirmOperationInActiveSlot: async (_card: unknown, _signal: unknown, _guard: unknown, activate: () => Promise<void>) => activate(),
+    confirmOperationInActiveSlot: async (_card: unknown, _signal: unknown, guard: unknown, activate: () => Promise<void>) => {
+      lastConfirmGuard = guard
+      return activate()
+    },
   }
 })
 
@@ -67,7 +86,7 @@ function makeContext(recipientPublicKeySha256: string, challengeId = "vop_upgrad
   }
 }
 
-function validAssertion(c: StandardUpgradeContext): Record<string, unknown> {
+function validAssertion(c: StandardUpgradeContext, rawCred: Uint8Array = credentialBytes): Record<string, unknown> {
   const authData = new Uint8Array(37)
   authData.set(sha256(new TextEncoder().encode(c.rpId)))
   authData[32] = 0x05
@@ -79,8 +98,8 @@ function validAssertion(c: StandardUpgradeContext): Record<string, unknown> {
     }),
   )
   return {
-    id: bytesToBase64(credentialBytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
-    rawId: credentialIdB64,
+    id: bytesToBase64(rawCred).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
+    rawId: bytesToBase64(rawCred),
     type: "public-key",
     response: {
       clientDataJSON: bytesToBase64(clientDataJSON),
@@ -117,17 +136,25 @@ const fakeWindow = {
       postMessage(message: { request: { kind?: string; context?: StandardUpgradeContext; prfUnlock?: StandardUpgradePrfUnlock } }) {
         lastPopupRequest = message.request
         expect(message.request.kind).toBe("standard-upgrade")
+        if (customPopupBehavior) {
+          customPopupBehavior({ id, popup, request: message.request })
+          return
+        }
         const ctx = message.request.context!
+        const isRootB = message.request.prfUnlock?.credentialId === credentialBIdB64
+        const credBytes = isRootB ? credentialBBytes : credentialBytes
+        const prfOut = isRootB ? prfOutputBBytes : prfOutputBytes
+        const prfSalt = isRootB ? prfSaltBBytes : prfSaltBytes
         const result = message.request.prfUnlock
           ? {
               kind: "standard-upgrade-unlock",
-              assertion: validAssertion(ctx),
-              prfOutput: bytesToBase64(prfOutputBytes),
-              prfSalt: bytesToBase64(prfSaltBytes),
+              assertion: validAssertion(ctx, credBytes),
+              prfOutput: bytesToBase64(prfOut),
+              prfSalt: bytesToBase64(prfSalt),
             }
           : {
               kind: "assertion",
-              assertion: validAssertion(ctx),
+              assertion: validAssertion(ctx, credBytes),
             }
         queueMicrotask(() => dispatch(sandboxOrigin, popup, { type: "authorization-approved", build: BUILD, id, result }))
       },
@@ -157,6 +184,9 @@ beforeAll(async () => {
   testWrapMeta = await buildWrapMeta(testVmk, [
     { kind: "passkey", prfOutput: prfOutputBytes, prfSalt: prfSaltBytes, credentialId: credentialIdB64 },
   ])
+  testWrapMetaB = await buildWrapMeta(testVmkB, [
+    { kind: "passkey", prfOutput: prfOutputBBytes, prfSalt: prfSaltBBytes, credentialId: credentialBIdB64 },
+  ])
   vi.stubGlobal("window", fakeWindow)
   vi.stubGlobal("document", {
     body: { classList: { add: vi.fn(), remove: vi.fn() } },
@@ -185,6 +215,9 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   lastPopupRequest = null
+  lastConfirmGuard = null
+  customPopupBehavior = null
+  vi.setSystemTime(new Date("2026-12-14T12:00:30.000Z"))
   await rpc("lock", {})
 })
 
@@ -389,5 +422,154 @@ describe("standardUpgrade RPC end-to-end", () => {
       ],
     })
     expect(afterLock.ok).toBe(false)
+  })
+
+  it("requires PRF unlock when unlocked under root A and authorizing root B, and binds completion to root B", async () => {
+    // 1. Unlock sandbox under root A via a normal upgrade authorization.
+    const sA = (await rpc("beginStandardUpgrade", {})).result as { upgradeSessionId: string; recipientPublicKeySha256: string }
+    const authA = await rpc("authorizeStandardUpgrade", {
+      upgradeSessionId: sA.upgradeSessionId,
+      context: makeContext(sA.recipientPublicKeySha256, "vop_root_a"),
+      wrapMeta: testWrapMeta,
+    })
+    expect(authA.ok).toBe(true)
+    expect(lastPopupRequest?.prfUnlock?.credentialId).toBe(credentialIdB64)
+
+    // 2. While unlocked under root A, authorize root B with only root A's factor -> MUST fail upgrade_factor_mismatch (never UV-only).
+    const sBMismatch = (await rpc("beginStandardUpgrade", {})).result as { upgradeSessionId: string; recipientPublicKeySha256: string }
+    const authBMismatch = await rpc("authorizeStandardUpgrade", {
+      upgradeSessionId: sBMismatch.upgradeSessionId,
+      context: makeContext(sBMismatch.recipientPublicKeySha256, "vop_root_b_mismatch"),
+      wrapMeta: testWrapMetaB,
+    })
+    expect(authBMismatch.ok).toBe(false)
+    expect(authBMismatch.error?.code).toBe("upgrade_factor_mismatch")
+
+    // 3. With root B's factor in context.factors, authorize root B -> attaches root B prfUnlock and switches VMK to root B.
+    const sB = (await rpc("beginStandardUpgrade", {})).result as {
+      upgradeSessionId: string
+      recipientPublicKey: string
+      recipientPublicKeySha256: string
+    }
+    const ctxB: StandardUpgradeContext = {
+      ...makeContext(sB.recipientPublicKeySha256, "vop_root_b_ok"),
+      factors: [{ factorId: "vf_owner_b", credentialId: credentialBIdB64 }],
+    }
+    const authB = await rpc("authorizeStandardUpgrade", {
+      upgradeSessionId: sB.upgradeSessionId,
+      context: ctxB,
+      wrapMeta: testWrapMetaB,
+    })
+    expect(authB.ok).toBe(true)
+    expect(lastPopupRequest?.prfUnlock?.credentialId).toBe(credentialBIdB64)
+
+    // 4. Attempting to complete root B's session with root A's wrapMeta MUST fail closed.
+    const boxVal = await sealBlindBox(
+      "root-b-secret",
+      sB.recipientPublicKey,
+      await standardRevealBlindBoxContext(ctxB.challengeId, "STRIPE_AND_2FA", sB.recipientPublicKey),
+    )
+    const boxTotp = await sealBlindBox(
+      "JBSWY3DPEHPK3PXP",
+      sB.recipientPublicKey,
+      await standardRevealBlindBoxContext(ctxB.challengeId, "STRIPE_AND_2FA.totp", sB.recipientPublicKey),
+    )
+    const wrongRootComplete = await rpc("completeStandardUpgrade", {
+      upgradeSessionId: sB.upgradeSessionId,
+      requestId: ctxB.challengeId,
+      wrapMeta: testWrapMeta,
+      items: [
+        { field: "value", name: "STRIPE_AND_2FA", blindBox: boxVal },
+        { field: "totp", name: "STRIPE_AND_2FA.totp", blindBox: boxTotp },
+      ],
+    })
+    expect(wrongRootComplete.ok).toBe(false)
+  })
+
+  it("aborts in-flight PRF upgrade authorization on cancelStandardUpgrade and keeps VMK locked", async () => {
+    const begun = (await rpc("beginStandardUpgrade", {})).result as {
+      upgradeSessionId: string
+      recipientPublicKeySha256: string
+    }
+    const ctx = makeContext(begun.recipientPublicKeySha256, "vop_mid_cancel")
+    const state: {
+      popupRef: { close: ReturnType<typeof vi.fn> } | null
+      sendLateApproval: (() => void) | null
+    } = { popupRef: null, sendLateApproval: null }
+
+    customPopupBehavior = ({ id, popup, request }) => {
+      state.popupRef = popup
+      state.sendLateApproval = () => {
+        dispatch(sandboxOrigin, popup, {
+          type: "authorization-approved",
+          build: BUILD,
+          id,
+          result: {
+            kind: "standard-upgrade-unlock",
+            assertion: validAssertion(request.context!),
+            prfOutput: bytesToBase64(prfOutputBytes),
+            prfSalt: bytesToBase64(prfSaltBytes),
+          },
+        })
+      }
+      // Cancel while the popup is waiting for the user.
+      void rpc("cancelStandardUpgrade", { upgradeSessionId: begun.upgradeSessionId })
+    }
+
+    const auth = await rpc("authorizeStandardUpgrade", {
+      upgradeSessionId: begun.upgradeSessionId,
+      context: ctx,
+      wrapMeta: testWrapMeta,
+    })
+    expect(auth.ok).toBe(false)
+    expect(state.popupRef?.close).toHaveBeenCalled()
+
+    // Even if a stale approval message arrives afterwards, VMK stays locked.
+    state.sendLateApproval?.()
+    await Promise.resolve()
+    const status = await rpc("status", { wrapMeta: testWrapMeta })
+    expect(status.ok).toBe(true)
+    expect((status.result as { state: string }).state).toBe("locked")
+  })
+
+  it("destroys active upgrade session when auto-lock expires", async () => {
+    const s1 = (await rpc("beginStandardUpgrade", {})).result as {
+      upgradeSessionId: string
+      recipientPublicKeySha256: string
+    }
+    const auth = await rpc("authorizeStandardUpgrade", {
+      upgradeSessionId: s1.upgradeSessionId,
+      context: makeContext(s1.recipientPublicKeySha256, "vop_autolock_1"),
+      wrapMeta: testWrapMeta,
+    })
+    expect(auth.ok).toBe(true)
+
+    // Advance past the 600 s session policy window so auto-lock fires.
+    vi.advanceTimersByTime(601_000)
+
+    const status = await rpc("status", { wrapMeta: testWrapMeta })
+    expect((status.result as { state: string }).state).toBe("locked")
+
+    const retryComplete = await rpc("completeStandardUpgrade", {
+      upgradeSessionId: s1.upgradeSessionId,
+      requestId: "vop_autolock_1",
+      wrapMeta: testWrapMeta,
+      items: [],
+    })
+    expect(retryComplete.ok).toBe(false)
+  })
+
+  it("wires confirm surface guard with parentSurface on non-preopened embedded authorizeStandardUpgrade", async () => {
+    const begun = (await rpc("beginStandardUpgrade", {})).result as {
+      upgradeSessionId: string
+      recipientPublicKeySha256: string
+    }
+    const auth = await rpc("authorizeStandardUpgrade", {
+      upgradeSessionId: begun.upgradeSessionId,
+      context: makeContext(begun.recipientPublicKeySha256, "vop_surface_guard"),
+      wrapMeta: testWrapMeta,
+    })
+    expect(auth.ok).toBe(true)
+    expect(typeof lastConfirmGuard).toBe("function")
   })
 })

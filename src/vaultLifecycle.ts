@@ -42,6 +42,29 @@ const activeVmkCopies = new Set<AbortController>()
 let vaultOperationGeneration = 0
 let vaultStateEventSink: ((event: { state: VaultState; expiresAt?: number; reason: VaultStateReason }) => void) | null = null
 
+export type VaultLifecycleResetEvent =
+  | { kind: "lock" | "unload" }
+  | { kind: "commit" | "root-switch"; wrapMeta: string }
+
+const vaultLifecycleResetListeners = new Set<(event: VaultLifecycleResetEvent) => void>()
+
+export function onVaultLifecycleReset(listener: (event: VaultLifecycleResetEvent) => void): () => void {
+  vaultLifecycleResetListeners.add(listener)
+  return () => {
+    vaultLifecycleResetListeners.delete(listener)
+  }
+}
+
+function notifyVaultLifecycleReset(event: VaultLifecycleResetEvent): void {
+  for (const listener of vaultLifecycleResetListeners) {
+    try {
+      listener(event)
+    } catch {
+      // Listener errors must never block lock/commit cleanup.
+    }
+  }
+}
+
 export function setVaultStateEventSink(
   sink: ((event: { state: VaultState; expiresAt?: number; reason: VaultStateReason }) => void) | null,
 ): void {
@@ -172,6 +195,16 @@ function sameRoot(left: RootIdentity, right: RootIdentity): boolean {
     }
   }
   return true
+}
+
+export function sameVaultRoot(leftWrapMeta: string, rightWrapMeta: string): boolean {
+  return sameRoot(reusableRootIdentity(leftWrapMeta), reusableRootIdentity(rightWrapMeta))
+}
+
+export function isVaultUnlockedForRoot(wrapMeta: string): boolean {
+  enforceAutoLock()
+  if (!sessionVault.vmk || !sessionVault.wrapMeta) return false
+  return sameVaultRoot(sessionVault.wrapMeta, wrapMeta)
 }
 
 type ActiveOperationRoot = { root: RootIdentity; surviveAutoLock: boolean }
@@ -437,6 +470,7 @@ export function commitUnlockedVmk(input: {
   onCommitted?: (snapshot: VaultOperationSnapshot) => void
 }): { state: "unlocked"; expiresAt: number } {
   advanceVaultEpoch()
+  notifyVaultLifecycleReset({ kind: "commit", wrapMeta: input.wrapMeta })
   sessionVault.vmk?.fill(0)
   sessionVault.vmk = input.vmk
   sessionVault.wrapMeta = input.wrapMeta
@@ -455,7 +489,10 @@ export function commitUnlockedVmk(input: {
   return result
 }
 
-export function lockVault(options: { broadcast?: boolean; reason?: Exclude<VaultStateReason, "unlock" | "renew"> } = {}): { state: "locked" } {
+function lockVaultInternal(
+  options: { broadcast?: boolean; reason?: Exclude<VaultStateReason, "unlock" | "renew"> },
+  resetEvent: VaultLifecycleResetEvent,
+): { state: "locked" } {
   if (options.broadcast) {
     broadcastLock()
   }
@@ -466,12 +503,17 @@ export function lockVault(options: { broadcast?: boolean; reason?: Exclude<Vault
     && sessionVault.freshSetup
     && [...activeOperationRoots.values()].some((operation) => operation.surviveAutoLock)
   advanceVaultEpoch({ preserveAutoLockOperations })
+  notifyVaultLifecycleReset(resetEvent)
   clearVmk({
     preserveFreshSetupRoot,
     preserveLockChannel: preserveAutoLockOperations && activeOperationRoots.size > 0,
   })
   emitVaultState(options.reason ?? "manual-lock")
   return { state: "locked" }
+}
+
+export function lockVault(options: { broadcast?: boolean; reason?: Exclude<VaultStateReason, "unlock" | "renew"> } = {}): { state: "locked" } {
+  return lockVaultInternal(options, { kind: options.reason === "unload" ? "unload" : "lock" })
 }
 
 export function vaultStatus(wrapMeta?: string): VaultStatusResult {
@@ -507,7 +549,9 @@ export function rememberWrapMeta(wrapMeta: string): { wrapMeta: string; scopeId:
   // A held VMK always belongs to the remembered root: never relabel another
   // root's VMK, or a later seal would encrypt under the wrong key. Lock this
   // frame only (other frames may legitimately hold the new root).
-  if (sessionVault.vmk && !sameRememberedRoot) lockVault({ broadcast: false, reason: "manual-lock" })
+  if (sessionVault.vmk && !sameRememberedRoot) {
+    lockVaultInternal({ broadcast: false, reason: "manual-lock" }, { kind: "root-switch", wrapMeta: base })
+  }
   sessionVault.wrapMeta = base
   sessionVault.scopeId = scopeId
   return { wrapMeta: base, scopeId }
