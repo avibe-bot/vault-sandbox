@@ -340,6 +340,36 @@ body.embedded.confirming.compact-confirm .page {
   font: 500 11.5px/1.35 var(--font-mono);
   overflow-wrap: anywhere;
 }
+.compact-address-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+}
+.compact-address-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--card) 82%, var(--background));
+}
+.compact-address-label {
+  flex: 0 0 auto;
+  min-width: 30px;
+  color: var(--muted);
+  font: 600 11px/1.45 var(--font-mono);
+}
+.compact-address-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--foreground);
+  font: 500 11.5px/1.45 var(--font-mono);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
 
 .confirmation-details {
   display: flex;

@@ -14,6 +14,7 @@ import { keccak_256 } from "@noble/hashes/sha3.js"
 export const HD_PROFILE = "bitcoin-address-types-v1" as const
 export const HD_ACCOUNT_LIMIT = 20
 const MARKER = new TextEncoder().encode("avibe:protected-hd-wallet:v1\n")
+const MARKER_SEED_ONLY = new TextEncoder().encode("avibe:protected-hd-seed-only:v1\n")
 const ENTROPY_LENGTHS = [16, 20, 24, 28, 32]
 const ROW_FIELDS = ["account", "evm", "bitcoin", "bitcoin_p2pkh", "bitcoin_p2wpkh", "solana"]
 export type HdPublicRow = { account: number; evm: string; bitcoin: string; bitcoin_p2pkh: string; bitcoin_p2wpkh: string; solana: string }
@@ -90,6 +91,23 @@ export function decodeHdPayload(bytes: Uint8Array): HdPayload {
   const length = bytes[29]
   if (!ENTROPY_LENGTHS.includes(length) || bytes.length !== 95 + length || MARKER.some((byte, i) => byte !== bytes[i]) || ![0, 1].includes(bytes[bytes.length - 1])) throw new Error("invalid protected HD payload")
   return { entropy: bytes.slice(30, 30 + length), seed: bytes.slice(30 + length, 94 + length), passphraseRequired: bytes[bytes.length - 1] === 1 }
+}
+/** Seed-only payload for Standard-to-Protected converted HD wallets (96 bytes -> 112-byte AES-GCM ciphertext). */
+export function encodeHdSeedOnlyPayload(seed: Uint8Array): Uint8Array {
+  if (seed.length !== 64) throw new Error("invalid protected HD seed-only payload")
+  const bytes = new Uint8Array(MARKER_SEED_ONLY.length + 64)
+  bytes.set(MARKER_SEED_ONLY)
+  bytes.set(seed, MARKER_SEED_ONLY.length)
+  return bytes
+}
+/** Decodes the 64-byte signing seed from either an entropy-bearing v1 payload or a seed-only v1 payload. Caller wipes returned bytes. */
+export function decodeHdSigningSeed(bytes: Uint8Array): Uint8Array {
+  if (bytes.length === MARKER_SEED_ONLY.length + 64 && MARKER_SEED_ONLY.every((byte, i) => byte === bytes[i])) {
+    return bytes.slice(MARKER_SEED_ONLY.length, MARKER_SEED_ONLY.length + 64)
+  }
+  const payload = decodeHdPayload(bytes)
+  payload.entropy.fill(0)
+  return payload.seed
 }
 export function wipeHdPayload(payload: HdPayload | undefined): void {
   payload?.entropy.fill(0)
@@ -225,7 +243,7 @@ export function strictHdBase64(value: unknown, sizes: readonly number[]): Uint8A
 export function validateHdEnvelopeFields(envelope: { ciphertext: string; nonce: string; wrap_meta: string }, wrap: Record<string, unknown>): void {
   if (wrap.v !== 1 || wrap.scheme !== "machine-aesgcm-v1") throw new Error("invalid protected HD envelope version/scheme")
   strictHdBase64(envelope.nonce, [12])
-  strictHdBase64(envelope.ciphertext, [127, 131, 135, 139, 143])
+  strictHdBase64(envelope.ciphertext, [112, 127, 131, 135, 139, 143])
   strictHdBase64(wrap.dek_nonce, [12])
   strictHdBase64(wrap.wrapped_dek, [48])
 }
