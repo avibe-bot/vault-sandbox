@@ -9,7 +9,9 @@ import {
   avaultPublicKeyFingerprint,
   base64ToBytes,
   blindBoxAad,
+  blindBoxAadHex,
   blindBoxAgentDeliverOperationHash,
+  blindBoxAgentSignOperationHash,
   buildWrapMeta,
   bytesFromHex,
   bytesToBase64,
@@ -909,5 +911,74 @@ describe("field records", () => {
         operationHash: new Uint8Array(32),
       }),
     ).rejects.toThrow(/secret name/)
+  })
+
+  it("matches avault p2_core_crypto.json blind-box AAD and operation-hash known-answer vectors byte for byte", async () => {
+    const approvalNonce = bytesFromHex("0102030405060708090a0b0c0d0e0f10")
+    const approvalExpiresAtUnix = 4102444800
+
+    // 1. seal (bare secret)
+    expect(blindBoxAadHex(standardCreateBlindBoxContext("BLIND_SECRET"))).toBe(
+      "617661756c743a626c696e642d626f783a6161643a7631000000047365616c0000000c424c494e445f534543524554000000116d616368696e652d61657367636d2d7631000000010100000000000000000000000000000000000000000000000000000000",
+    )
+
+    // 2. agent-deliver (bare secret)
+    const deliverBareOp = await blindBoxAgentDeliverOperationHash("OPENAI_API_KEY", 300)
+    expect(bytesToHexString(deliverBareOp)).toBe("1dee5d24a4cf46e0c9d84ab9383b239a96a78f2bbc3694be5ef9f6ccd1c71358")
+    expect(
+      blindBoxAadHex({
+        purpose: "agent-deliver",
+        name: "OPENAI_API_KEY",
+        grantId: "gr_123",
+        ttlSecs: 300,
+        approvalNonce,
+        approvalExpiresAtUnix,
+        operationHash: deliverBareOp,
+      }),
+    ).toBe(
+      "617661756c743a626c696e642d626f783a6161643a76310000000d6167656e742d64656c697665720000000e4f50454e41495f4150495f4b4559000000116d616368696e652d61657367636d2d763100000001010000000667725f313233000000000000000000000000000000100102030405060708090a0b0c0d0e0f100000000800000000f4865700000000201dee5d24a4cf46e0c9d84ab9383b239a96a78f2bbc3694be5ef9f6ccd1c71358",
+    )
+
+    // 3. agent-sign
+    const signDigest = bytesFromHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    const signOp = await blindBoxAgentSignOperationHash("ecdsa-secp256k1-recoverable", signDigest, 300)
+    expect(bytesToHexString(signOp)).toBe("32897201cc2e18d2e0ada45a310b1f52bcbb3f73bc7d15c7ea685859bf30edfe")
+    expect(
+      blindBoxAadHex({
+        purpose: "agent-sign",
+        name: "ETH_SIGNING_KEY",
+        grantId: "gr_123",
+        signScheme: "ecdsa-secp256k1-recoverable",
+        digest: signDigest,
+        ttlSecs: 300,
+        approvalNonce,
+        approvalExpiresAtUnix,
+        operationHash: signOp,
+      }),
+    ).toBe(
+      "617661756c743a626c696e642d626f783a6161643a76310000000a6167656e742d7369676e0000000f4554485f5349474e494e475f4b4559000000116d616368696e652d61657367636d2d763100000001010000000667725f313233000000000000001b65636473612d736563703235366b312d7265636f76657261626c6500000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000000100102030405060708090a0b0c0d0e0f100000000800000000f48657000000002032897201cc2e18d2e0ada45a310b1f52bcbb3f73bc7d15c7ea685859bf30edfe",
+    )
+
+    // 4. seal (field record)
+    expect(blindBoxAadHex(standardCreateBlindBoxContext("GITHUB_LOGIN.username"))).toBe(
+      "617661756c743a626c696e642d626f783a6161643a7631000000047365616c000000154749544855425f4c4f47494e2e757365726e616d65000000116d616368696e652d61657367636d2d7631000000010100000000000000000000000000000000000000000000000000000000",
+    )
+
+    // 5. agent-deliver (field record)
+    const deliverFieldOp = await blindBoxAgentDeliverOperationHash("GITHUB_LOGIN.username", 300)
+    expect(bytesToHexString(deliverFieldOp)).toBe("e4137f5335871dbb195eb2a7abb16ec57c7f18784c9f10792ae5a2e6e6d1582f")
+    expect(
+      blindBoxAadHex({
+        purpose: "agent-deliver",
+        name: "GITHUB_LOGIN.username",
+        grantId: "gr_123",
+        ttlSecs: 300,
+        approvalNonce,
+        approvalExpiresAtUnix,
+        operationHash: deliverFieldOp,
+      }),
+    ).toBe(
+      "617661756c743a626c696e642d626f783a6161643a76310000000d6167656e742d64656c69766572000000154749544855425f4c4f47494e2e757365726e616d65000000116d616368696e652d61657367636d2d763100000001010000000667725f313233000000000000000000000000000000100102030405060708090a0b0c0d0e0f100000000800000000f486570000000020e4137f5335871dbb195eb2a7abb16ec57c7f18784c9f10792ae5a2e6e6d1582f",
+    )
   })
 })

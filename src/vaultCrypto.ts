@@ -189,7 +189,17 @@ export type ProtectedDekReleaseBlindBoxContext =
       operationHash: HexOrBytes
     }
 
-export type BlindBoxContext = StandardCreateBlindBoxContext | ProtectedDekReleaseBlindBoxContext
+export type StandardRevealBlindBoxContext = {
+  purpose: "standard-reveal"
+  name: string
+  requestId: string
+  operationHash: HexOrBytes
+}
+
+export type BlindBoxContext =
+  | StandardCreateBlindBoxContext
+  | StandardRevealBlindBoxContext
+  | ProtectedDekReleaseBlindBoxContext
 
 export type ProtectedDekReleaseOperation =
   | {
@@ -911,6 +921,64 @@ export async function sealBlindBox(
   }
 }
 
+export type StandardUpgradeKeypair = {
+  publicKeyB64: string
+  publicKeySha256: string
+  openRaw: (box: BlindBox, requestId: string, recordName: string) => Promise<Uint8Array>
+  destroy: () => void
+}
+
+/**
+ * Generate a one-time ephemeral X25519 keypair inside the sandbox for
+ * Standard-to-Protected conversion (`avault rebox`). The private key never
+ * leaves this closure; callers must call `destroy()` immediately after use
+ * (best-effort buffer wipe; JS/WebCrypto engines do not guarantee hardware
+ * memory erasure).
+ */
+export async function generateStandardUpgradeKeypair(): Promise<StandardUpgradeKeypair> {
+  const suite = hpkeSuite()
+  const keyPair = await suite.kem.generateKeyPair()
+  let privateKey: CryptoKey | null = keyPair.privateKey
+  const publicKeyRaw = new Uint8Array(await suite.kem.serializePublicKey(keyPair.publicKey))
+  assertLength(publicKeyRaw, KEY_BYTES, "standard upgrade public key")
+  const publicKeyB64 = bytesToBase64(publicKeyRaw)
+  const publicKeySha256 = bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", toArrayBuffer(publicKeyRaw))))
+
+  return {
+    publicKeyB64,
+    publicKeySha256,
+    async openRaw(box: BlindBox, requestId: string, recordName: string): Promise<Uint8Array> {
+      if (!privateKey) {
+        throw new Error("standard upgrade keypair has been destroyed")
+      }
+      if (box.scheme !== BLIND_BOX_SCHEME) {
+        throw new Error("unsupported blind-box scheme")
+      }
+      const context = await standardRevealBlindBoxContext(requestId, recordName, publicKeyRaw)
+      const enc = base64ToBytes(box.enc)
+      const ct = base64ToBytes(box.ct)
+      const plainBuf = await suite.open(
+        {
+          recipientKey: privateKey,
+          enc: toArrayBuffer(enc),
+          info: utf8(BLIND_BOX_HPKE_INFO),
+        },
+        toArrayBuffer(ct),
+        toArrayBuffer(blindBoxAad(context)),
+      )
+      return new Uint8Array(plainBuf)
+    },
+    destroy(): void {
+      const rawPrivate = (privateKey as { key?: unknown } | null)?.key
+      if (rawPrivate instanceof Uint8Array) {
+        rawPrivate.fill(0)
+      }
+      privateKey = null
+      publicKeyRaw.fill(0)
+    },
+  }
+}
+
 function validateSecretName(name: string): string {
   if (typeof name !== "string" || !SECRET_NAME_PATTERN.test(name)) {
     throw new Error("vault secret name must match ^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1008,6 +1076,13 @@ function normalizeBlindBoxContext(context: BlindBoxContext): BlindBoxContext {
   switch (context.purpose) {
     case "seal":
       return standardCreateBlindBoxContext(context.name)
+    case "standard-reveal":
+      return {
+        purpose: "standard-reveal",
+        name: validateRecordName(context.name),
+        requestId: validateNonEmpty(context.requestId, "request id"),
+        operationHash: normalizeOperationHash(context.operationHash),
+      }
     case "agent-deliver": {
       const approval = normalizeApproval({
         nonce: context.approvalNonce,
@@ -1139,20 +1214,67 @@ export async function blindBoxAgentSignOperationHash(
   return blindBoxOperationHash(["agent-sign", signScheme, normalizeDigest(digest), u64Be(ttlSecs, "ttl seconds")])
 }
 
+export async function blindBoxStandardRevealOperationHash(
+  requestId: string,
+  name: string,
+  recipientPublicKey: BytesLike | string,
+): Promise<Uint8Array> {
+  const pubkeyBytes =
+    typeof recipientPublicKey === "string"
+      ? base64ToBytes(recipientPublicKey)
+      : toUint8Array(recipientPublicKey, "recipient public key")
+  assertLength(pubkeyBytes, KEY_BYTES, "recipient public key")
+  return blindBoxOperationHash([
+    "standard-reveal",
+    validateNonEmpty(requestId, "request id"),
+    validateRecordName(name),
+    pubkeyBytes,
+  ])
+}
+
+export async function standardRevealBlindBoxContext(
+  requestId: string,
+  name: string,
+  recipientPublicKey: BytesLike | string,
+): Promise<StandardRevealBlindBoxContext> {
+  const normalizedName = validateRecordName(name)
+  const normalizedRequestId = validateNonEmpty(requestId, "request id")
+  return {
+    purpose: "standard-reveal",
+    name: normalizedName,
+    requestId: normalizedRequestId,
+    operationHash: await blindBoxStandardRevealOperationHash(
+      normalizedRequestId,
+      normalizedName,
+      recipientPublicKey,
+    ),
+  }
+}
+
 export function blindBoxAad(context: BlindBoxContext): Uint8Array {
   const normalized = normalizeBlindBoxContext(context)
+  const release = normalized.purpose === "agent-deliver" || normalized.purpose === "agent-sign" ? normalized : null
+  const standardReveal = normalized.purpose === "standard-reveal" ? normalized : null
+  const empty = new Uint8Array()
   const out: number[] = [...utf8(BLIND_BOX_AAD_DOMAIN)]
   pushLengthPrefixed(out, utf8(normalized.purpose))
   pushLengthPrefixed(out, utf8(normalized.name))
   pushLengthPrefixed(out, utf8(WRAP_SCHEME))
   pushLengthPrefixed(out, new Uint8Array([WRAP_META_VERSION]))
-  pushLengthPrefixed(out, normalized.purpose === "agent-deliver" || normalized.purpose === "agent-sign" ? utf8(normalized.grantId) : new Uint8Array())
-  pushLengthPrefixed(out, new Uint8Array())
-  pushLengthPrefixed(out, normalized.purpose === "agent-sign" ? utf8(normalized.signScheme) : new Uint8Array())
-  pushLengthPrefixed(out, normalized.purpose === "agent-sign" ? normalizeDigest(normalized.digest) : new Uint8Array())
-  pushLengthPrefixed(out, normalized.purpose === "seal" ? new Uint8Array() : toUint8Array(normalized.approvalNonce, "approval nonce"))
-  pushLengthPrefixed(out, normalized.purpose === "seal" ? new Uint8Array() : approvalExpiryBytes(normalized.approvalExpiresAtUnix))
-  pushLengthPrefixed(out, normalized.purpose === "seal" ? new Uint8Array() : normalizeOperationHash(normalized.operationHash))
+  pushLengthPrefixed(out, release ? utf8(release.grantId) : standardReveal ? utf8(standardReveal.requestId) : empty)
+  pushLengthPrefixed(out, empty)
+  pushLengthPrefixed(out, normalized.purpose === "agent-sign" ? utf8(normalized.signScheme) : empty)
+  pushLengthPrefixed(out, normalized.purpose === "agent-sign" ? normalizeDigest(normalized.digest) : empty)
+  pushLengthPrefixed(out, release ? toUint8Array(release.approvalNonce, "approval nonce") : empty)
+  pushLengthPrefixed(out, release ? approvalExpiryBytes(release.approvalExpiresAtUnix) : empty)
+  pushLengthPrefixed(
+    out,
+    release
+      ? normalizeOperationHash(release.operationHash)
+      : standardReveal
+        ? normalizeOperationHash(standardReveal.operationHash)
+        : empty,
+  )
   return new Uint8Array(out)
 }
 

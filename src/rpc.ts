@@ -31,6 +31,10 @@ export type SandboxOperation =
   | "deleteAuthzAssertion"
   | "authorizeSigningPolicyDowngrade"
   | "authorizeStandardReveal"
+  | "beginStandardUpgrade"
+  | "authorizeStandardUpgrade"
+  | "completeStandardUpgrade"
+  | "cancelStandardUpgrade"
 
 export type AppearanceLocale = "en" | "zh"
 export type AppearanceTheme = "light" | "dark"

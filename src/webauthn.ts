@@ -222,10 +222,14 @@ function singlePasskeyEntry(entries: PasskeyPrfSalt[]): PasskeyPrfSalt {
   return entries[0]
 }
 
-export function passkeyPrfAssertionOptions(entries: PasskeyPrfSalt[], currentRpId: string): PublicKeyCredentialRequestOptions {
+export function passkeyPrfAssertionOptions(
+  entries: PasskeyPrfSalt[],
+  currentRpId: string,
+  challenge?: Uint8Array,
+): PublicKeyCredentialRequestOptions {
   const entry = singlePasskeyEntry(entries)
   const options: PublicKeyCredentialRequestOptions = {
-    challenge: randomChallenge(),
+    challenge: challenge ? bufferSource(challenge) : randomChallenge(),
     rpId: currentRpId,
     userVerification: "required",
     extensions: webAuthnPrfExtensionInput(entry.prfSalt) as AuthenticationExtensionsClientInputs,
@@ -339,6 +343,39 @@ export async function assertPasskeyPrf(
   const credentialId = bytesToBase64(assertion.rawId)
   const used = entries.find((entry) => entry.credentialId === credentialId)
   return { prfOutput, prfSalt: used?.prfSalt ?? entries[0].prfSalt, credentialId }
+}
+
+/**
+ * Run a single WebAuthn UV+PRF assertion bound to an explicit server challenge,
+ * returning both the serialized WebAuthn assertion and the PRF output.
+ */
+export async function assertPasskeyPrfWithAssertion(
+  entries: PasskeyPrfSalt[],
+  currentRpId: string,
+  challenge: Uint8Array,
+  abortSignal?: AbortSignal,
+  timeout?: number,
+): Promise<{
+  prfOutput: Uint8Array
+  prfSalt: Uint8Array
+  credentialId: string
+  assertion: SerializedCredential
+}> {
+  const publicKey = passkeyPrfAssertionOptions(entries, currentRpId, challenge)
+  if (timeout !== undefined) publicKey.timeout = timeout
+  const credential = (await navigator.credentials.get(
+    credentialRequestOptions(publicKey, abortSignal),
+  )) as PublicKeyCredential | null
+  if (!credential) throw new Error("passkey-cancelled")
+  const prfOutput = readPasskeyPrfResult(credential)
+  const credentialId = bytesToBase64(credential.rawId)
+  const used = entries.find((entry) => entry.credentialId === credentialId)
+  return {
+    prfOutput,
+    prfSalt: used?.prfSalt ?? entries[0].prfSalt,
+    credentialId,
+    assertion: serializeAssertionCredential(credential),
+  }
 }
 
 export async function confirmWithPasskeyUv(

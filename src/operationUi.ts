@@ -7,8 +7,10 @@ import {
 import { renderPolicyDowngradeReview } from "./signingPolicyUi"
 import { renderSigningReview, type SigningReview } from "./signingReview"
 import { renderStandardRevealTarget } from "./standardRevealUi"
+import { renderStandardUpgradeTarget } from "./standardUpgradeUi"
 import type { PolicyDowngradeContext } from "./signingPolicyDowngrade"
 import type { StandardRevealContext } from "./standardReveal"
+import type { StandardUpgradeContext } from "./standardUpgrade"
 
 export type TextSpec = I18nKey | { key: I18nKey; params?: I18nParams } | { text: string }
 
@@ -238,6 +240,8 @@ export function confirmOperationInActiveSlot(
     policyDowngrade?: PolicyDowngradeContext
     /** Minimal Standard-tier owner reveal target. Replaces all other body/review content. */
     standardReveal?: StandardRevealContext
+    /** Minimal Standard-to-Protected conversion target. Replaces all other body/review content. */
+    standardUpgrade?: StandardUpgradeContext
     /** Compact card sizing for minimal single-purpose prompts. */
     compact?: boolean
     /** Omit the secondary Cancel button when the window chrome provides dismissal. */
@@ -261,6 +265,8 @@ export function confirmOperationInActiveSlot(
   }
   if (input.standardReveal) {
     renderStandardRevealTarget(r.body, input.standardReveal)
+  } else if (input.standardUpgrade) {
+    renderStandardUpgradeTarget(r.body, input.standardUpgrade)
   } else if (input.policyDowngrade) {
     renderPolicyDowngradeReview(r.body, input.policyDowngrade)
   } else if (input.review) {

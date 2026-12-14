@@ -23,6 +23,7 @@ import {
   beginVaultOperationSnapshot,
   commitUnlockedVmk,
   currentFreshSetup,
+  isVaultUnlockedForRoot,
   lockVault,
   rememberWrapMeta,
   scopeIdFromVaultUserHandle,
@@ -102,6 +103,27 @@ import {
   type StandardRevealContext,
 } from "./standardReveal"
 import { standardRevealAuthorizationCard } from "./standardRevealUi"
+import {
+  assertStandardUpgradeSessionRecipient,
+  beginStandardUpgradeSession,
+  cancelStandardUpgradeSession,
+  clearAllStandardUpgradeSessions,
+  completeStandardUpgradeSession,
+  getStandardUpgradeSessionSignal,
+  markStandardUpgradeSessionAuthorized,
+  parseAuthorizeStandardUpgradePayload,
+  parseCancelStandardUpgradePayload,
+  parseCompleteStandardUpgradePayload,
+  parseStandardUpgradeContext,
+  parseStandardUpgradePrfUnlock,
+  requestStandardUpgradeAssertion,
+  standardUpgradeRemainingMs,
+  validateStandardUpgradeAssertion,
+  withStandardUpgradeSessionUnlocking,
+  type StandardUpgradeContext,
+  type StandardUpgradePrfUnlock,
+} from "./standardUpgrade"
+import { standardUpgradeAuthorizationCard } from "./standardUpgradeUi"
 import { assertRevealBinding, parseRevealBatch, REVEAL_MAX_FIELDS, type RevealFieldType } from "./revealRequest"
 import { presentSecretRows } from "./secretRows"
 import {
@@ -196,10 +218,17 @@ type StandardRevealTopLevelAuthorizationRequest = {
   context: StandardRevealContext
 }
 
+type StandardUpgradeTopLevelAuthorizationRequest = {
+  kind: "standard-upgrade"
+  context: StandardUpgradeContext
+  prfUnlock?: StandardUpgradePrfUnlock
+}
+
 type TopLevelAuthorizationRequest =
   | LegacyTopLevelAuthorizationRequest
   | PolicyTopLevelAuthorizationRequest
   | StandardRevealTopLevelAuthorizationRequest
+  | StandardUpgradeTopLevelAuthorizationRequest
   | HdAuthorizationRequest
   | DisplayTopLevelAuthorizationRequest
 
@@ -207,6 +236,7 @@ type TopLevelAuthorizationResult =
   | { kind: "confirmed" }
   | { kind: "unlock"; prfOutput: string; prfSalt: string }
   | { kind: "assertion"; assertion: SerializedCredential }
+  | { kind: "standard-upgrade-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
   | { kind: "displayed" }
   | HdAuthorizationResult
 
@@ -514,6 +544,7 @@ type SerializedTopLevelAuthorizationRequest =
   | SerializedLegacyTopLevelAuthorizationRequest
   | PolicyTopLevelAuthorizationRequest
   | StandardRevealTopLevelAuthorizationRequest
+  | StandardUpgradeTopLevelAuthorizationRequest
   | HdAuthorizationRequest
   | SerializedDisplayTopLevelAuthorizationRequest
 
@@ -591,6 +622,20 @@ function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizationReques
       }),
     }
   }
+  if (record.kind === "standard-upgrade") {
+    const allowedKeys = Object.hasOwn(record, "prfUnlock") ? ["kind", "context", "prfUnlock"] : ["kind", "context"]
+    if (Object.keys(record).length !== allowedKeys.length || !allowedKeys.every((key) => Object.hasOwn(record, key))) {
+      throw new RpcError("invalid_payload", "standard upgrade authorization request has unknown fields")
+    }
+    return {
+      kind: "standard-upgrade",
+      context: parseStandardUpgradeContext(record.context, {
+        origin: window.location.origin,
+        hostname: window.location.hostname,
+      }),
+      ...(Object.hasOwn(record, "prfUnlock") ? { prfUnlock: parseStandardUpgradePrfUnlock(record.prfUnlock) } : {}),
+    }
+  }
   if (record.kind !== undefined) throw new RpcError("invalid_payload", "authorization request kind is invalid")
   const passkey = record.passkey
   if (passkey !== "none" && passkey !== "unlock" && passkey !== "uv") {
@@ -623,6 +668,29 @@ function validateTopLevelAuthorizationResult(
       return { kind: "displayed" }
     }
     if (request.kind === "signing-policy-downgrade" || request.kind === "standard-reveal") {
+      if (record.kind !== "assertion" || !Object.hasOwn(record, "assertion") || Object.keys(record).length !== 2) {
+        throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+      }
+      return { kind: "assertion", assertion: record.assertion as SerializedCredential }
+    }
+    if (request.kind === "standard-upgrade") {
+      if (request.prfUnlock) {
+        if (
+          record.kind !== "standard-upgrade-unlock" ||
+          !Object.hasOwn(record, "assertion") ||
+          !Object.hasOwn(record, "prfOutput") ||
+          !Object.hasOwn(record, "prfSalt") ||
+          Object.keys(record).length !== 4
+        ) {
+          throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+        }
+        return {
+          kind: "standard-upgrade-unlock",
+          assertion: record.assertion as SerializedCredential,
+          prfOutput: requiredString(record.prfOutput, "result.prfOutput"),
+          prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
+        }
+      }
       if (record.kind !== "assertion" || !Object.hasOwn(record, "assertion") || Object.keys(record).length !== 2) {
         throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
       }
@@ -666,8 +734,10 @@ function requestTopLevelAuthorization(
   const keepOpen = Boolean(onKeepOpen) && !("kind" in request)
   const hd = "kind" in request && request.kind === "protected-hd-wallet" ? request : undefined
   const sr = "kind" in request && request.kind === "standard-reveal" ? request : undefined
+  const su = "kind" in request && request.kind === "standard-upgrade" ? request : undefined
   if (hd) hdRemainingMs(hd)
   if (sr) standardRevealRemainingMs(sr.context)
+  if (su) standardUpgradeRemainingMs(su.context)
   const id = preopenedId ?? randomId()
   const popupName = `avibe-vault-authorization-${id}`
 
@@ -788,7 +858,9 @@ function requestTopLevelAuthorization(
         ? hdRemainingMs(hd)
         : sr
           ? Math.min(AUTHORIZATION_WINDOW_TIMEOUT_MS, standardRevealRemainingMs(sr.context))
-          : AUTHORIZATION_WINDOW_TIMEOUT_MS,
+          : su
+            ? Math.min(AUTHORIZATION_WINDOW_TIMEOUT_MS, standardUpgradeRemainingMs(su.context))
+            : AUTHORIZATION_WINDOW_TIMEOUT_MS,
     )
     if (signal) {
       if (signal.aborted) {
@@ -1972,6 +2044,177 @@ async function handleAuthorizeStandardReveal(payload: unknown, rpcContext: RpcRe
   }
 }
 
+async function handleBeginStandardUpgrade() {
+  try {
+    return await beginStandardUpgradeSession()
+  } catch (error) {
+    throw rpcFailure(error, "standard_upgrade_begin_failed")
+  }
+}
+
+async function requestStandardUpgradeAuthorization(
+  upgradeSessionId: string,
+  context: StandardUpgradeContext,
+  wrapMeta: string,
+  rpcContext: RpcRequestContext,
+): Promise<SerializedCredential> {
+  assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
+  const sessionSignal = getStandardUpgradeSessionSignal(upgradeSessionId)
+  const unlockedForRoot = isVaultUnlockedForRoot(wrapMeta)
+  let prfUnlock: StandardUpgradePrfUnlock | undefined
+  if (!unlockedForRoot) {
+    const entries = passkeyPrfSaltEntries(wrapMeta)
+    if (entries.length === 0) throw new Error("passkey-not-configured")
+    if (entries.length > 1) throw new Error("passkey-multiple-not-supported")
+    const entry = entries[0]
+    if (!entry.credentialId || !context.factors.some((factor) => factor.credentialId === entry.credentialId)) {
+      throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
+    }
+    prfUnlock = {
+      credentialId: entry.credentialId,
+      prfSalt: bytesToBase64(entry.prfSalt),
+    }
+  }
+
+  let assertion: SerializedCredential | undefined
+  const snapshot = prfUnlock ? undefined : beginVaultOperationSnapshot(wrapMeta)
+  let unlockSnapshot: VaultOperationSnapshot | undefined
+  try {
+    await runExclusiveOperation(async (signal) => {
+      const merged = mergedAbortSignal([signal, sessionSignal, ...(snapshot ? [snapshot.signal] : [])])
+      try {
+        standardUpgradeRemainingMs(context)
+        assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
+        snapshot?.assertCurrent()
+        const request: StandardUpgradeTopLevelAuthorizationRequest = {
+          kind: "standard-upgrade",
+          context,
+          ...(prfUnlock ? { prfUnlock } : {}),
+        }
+        const activate = async (preopenedWindow?: string): Promise<void> => {
+          standardUpgradeRemainingMs(context)
+          assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
+          snapshot?.assertCurrent()
+          const result = await requestTopLevelAuthorization(request, merged.signal, preopenedWindow)
+          if (merged.signal.aborted) throw operationAbortReason(merged.signal)
+          assertStandardUpgradeSessionRecipient(upgradeSessionId, context)
+          snapshot?.assertCurrent()
+          if (prfUnlock) {
+            if (result.kind !== "standard-upgrade-unlock") {
+              throw new RpcError("authorization_result_invalid", "standard upgrade unlock assertion is missing")
+            }
+            const validated = validateStandardUpgradeAssertion(result.assertion, context)
+            await withStandardUpgradeSessionUnlocking(upgradeSessionId, wrapMeta, async () => {
+              await unlockVmkFromPasskeyPrfAssertion({
+                wrapMeta,
+                currentRpId: rpId(),
+                assertion: {
+                  prfOutput: base64ToBytes(result.prfOutput),
+                  prfSalt: base64ToBytes(result.prfSalt),
+                },
+                abortSignal: merged.signal,
+                onCommitted: (owner) => {
+                  unlockSnapshot = owner
+                },
+              })
+            })
+            if (merged.signal.aborted) throw operationAbortReason(merged.signal)
+            unlockSnapshot?.assertCurrent()
+            assertion = validated
+            return
+          }
+          if (result.kind !== "assertion") {
+            throw new RpcError("authorization_result_invalid", "standard upgrade assertion is missing")
+          }
+          if (!isVaultUnlockedForRoot(wrapMeta)) throw new Error("vault-locked")
+          assertion = validateStandardUpgradeAssertion(result.assertion, context)
+        }
+        const preopenedWindow = rpcContext.takeAuthorizationWindow()
+        if (preopenedWindow) {
+          await activate(preopenedWindow)
+          return
+        }
+        standardUpgradeRemainingMs(context)
+        const card = standardUpgradeAuthorizationCard(context)
+        await confirmOperationInActiveSlot(
+          card,
+          merged.signal,
+          (target) =>
+            monitorConfirmSurface({
+              uiShowPending: hasPendingUiShow,
+              parentSurface: () => rpcContext.latestSurface(),
+              visibilityTarget: target,
+              requireParentSurface: true,
+            }),
+          () => activate(),
+        )
+      } finally {
+        merged.cleanup()
+      }
+    })
+    if (!assertion) throw new RpcError("authorization_result_invalid", "standard upgrade assertion is missing")
+    const verified = validateStandardUpgradeAssertion(assertion, context)
+    if (prfUnlock) {
+      unlockSnapshot?.assertCurrent()
+    } else {
+      snapshot?.assertCurrent()
+      if (!isVaultUnlockedForRoot(wrapMeta)) throw new Error("vault-locked")
+    }
+    markStandardUpgradeSessionAuthorized(upgradeSessionId, context, wrapMeta)
+    return verified
+  } catch (error) {
+    unlockSnapshot?.lockIfCurrent({ broadcast: true, reason: "manual-lock" })
+    throw error
+  } finally {
+    unlockSnapshot?.release()
+    snapshot?.release()
+  }
+}
+
+async function handleAuthorizeStandardUpgrade(payload: unknown, rpcContext: RpcRequestContext) {
+  try {
+    const request = parseAuthorizeStandardUpgradePayload(payload, {
+      origin: window.location.origin,
+      hostname: window.location.hostname,
+    })
+    const assertion = await requestStandardUpgradeAuthorization(
+      request.upgradeSessionId,
+      request.context,
+      request.wrapMeta,
+      rpcContext,
+    )
+    return { challengeId: request.context.challengeId, assertion }
+  } catch (error) {
+    throw rpcFailure(error, "standard_upgrade_authorization_failed")
+  }
+}
+
+async function handleCompleteStandardUpgrade(payload: unknown) {
+  const request = parseCompleteStandardUpgradePayload(payload)
+  try {
+    return await withUnlockedVmk(
+      async (vmk, activeWrapMeta) =>
+        completeStandardUpgradeSession({
+          upgradeSessionId: request.upgradeSessionId,
+          requestId: request.requestId,
+          items: request.items,
+          vmk,
+          wrapMeta: activeWrapMeta,
+        }),
+      { expectedWrapMeta: request.wrapMeta, renewOnSuccess: true },
+    )
+  } catch (error) {
+    cancelStandardUpgradeSession(request.upgradeSessionId)
+    throw rpcFailure(error, "standard_upgrade_complete_failed")
+  }
+}
+
+function handleCancelStandardUpgrade(payload: unknown) {
+  const request = parseCancelStandardUpgradePayload(payload)
+  cancelStandardUpgradeSession(request.upgradeSessionId)
+  return { cancelled: true }
+}
+
 async function handleDeleteAuthzAssertion(payload: unknown) {
   const request = deleteAuthzAssertionRequest(payload)
   try {
@@ -2319,6 +2562,48 @@ function authorizationTopLevelView(): void {
         )
         return
       }
+      if (request.kind === "standard-upgrade") {
+        let remaining: number
+        try {
+          remaining = standardUpgradeRemainingMs(request.context)
+        } catch (error) {
+          fail(error)
+          return
+        }
+        let upgradeResult: TopLevelAuthorizationResult | undefined
+        const card = standardUpgradeAuthorizationCard(request.context, { hideCancel: window.self === window.top })
+        const abortOnUnload = (): void =>
+          controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
+        const expiryTimer = setTimeout(
+          () => controller.abort(new RpcError("standard_upgrade_context_expired", "upgrade authorization has expired", true)),
+          remaining,
+        )
+        window.addEventListener("pagehide", abortOnUnload, { once: true })
+        complete(
+          confirmOperationInActiveSlot(
+            card,
+            controller.signal,
+            (target) =>
+              monitorConfirmSurface({
+                uiShowPending: hasPendingUiShow,
+                visibilityTarget: target,
+                requireParentSurface: true,
+              }),
+            async () => {
+              standardUpgradeRemainingMs(request.context)
+              upgradeResult = await requestStandardUpgradeAssertion(request.context, controller.signal, request.prfUnlock)
+            },
+          ).finally(() => {
+            clearTimeout(expiryTimer)
+            window.removeEventListener("pagehide", abortOnUnload)
+          }),
+          () => {
+            if (!upgradeResult) throw new RpcError("authorization_result_invalid", "standard upgrade assertion is missing")
+            return upgradeResult
+          },
+        )
+        return
+      }
       if (request.kind !== "signing-policy-downgrade") {
         fail(new RpcError("authorization_request_invalid", "authorization request kind is invalid"))
         return
@@ -2469,6 +2754,7 @@ server.register("status", (payload) => {
 server.register("setup", handleSetup)
 server.register("unlock", handleUnlock)
 server.register("lock", () => {
+  clearAllStandardUpgradeSessions()
   const status = lockVault({ broadcast: true, reason: "manual-lock" })
   return { ...status, policy: currentVaultSessionPolicy() }
 })
@@ -2480,6 +2766,10 @@ server.register("approveRelease", handleApproveRelease)
 server.register("deleteAuthzAssertion", handleDeleteAuthzAssertion)
 server.register("authorizeSigningPolicyDowngrade", handleAuthorizeSigningPolicyDowngrade)
 server.register("authorizeStandardReveal", handleAuthorizeStandardReveal)
+server.register("beginStandardUpgrade", handleBeginStandardUpgrade)
+server.register("authorizeStandardUpgrade", handleAuthorizeStandardUpgrade)
+server.register("completeStandardUpgrade", handleCompleteStandardUpgrade)
+server.register("cancelStandardUpgrade", handleCancelStandardUpgrade)
 
 setVaultStateEventSink((event) => server.emit("vault.state", event))
 setUiEventSink((event) => server.emit(event))
@@ -2487,7 +2777,10 @@ setUiEventSink((event) => server.emit(event))
 await requireReleaseReady()
 server.start()
 
-window.addEventListener("pagehide", clearVaultOnUnload)
+window.addEventListener("pagehide", () => {
+  clearAllStandardUpgradeSessions()
+  clearVaultOnUnload()
+})
 
 setupTopLevelView()
 authorizationTopLevelView()
