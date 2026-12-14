@@ -35,6 +35,11 @@ export type SandboxOperation =
   | "authorizeStandardUpgrade"
   | "completeStandardUpgrade"
   | "cancelStandardUpgrade"
+  | "beginStandardUpgradeKey"
+  | "authorizeStandardUpgradeKey"
+  | "completeStandardUpgradeKey"
+  | "cancelStandardUpgradeKey"
+  | "verifyStandardUpgradeKey"
 
 export type AppearanceLocale = "en" | "zh"
 export type AppearanceTheme = "light" | "dark"

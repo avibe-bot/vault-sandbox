@@ -8,6 +8,7 @@ import { renderPolicyDowngradeReview } from "./signingPolicyUi"
 import { renderSigningReview, type SigningReview } from "./signingReview"
 import { renderStandardRevealTarget } from "./standardRevealUi"
 import { renderStandardUpgradeTarget } from "./standardUpgradeUi"
+import { renderStandardUpgradeKeyTarget, type StandardUpgradeKeyCardFacts } from "./standardUpgradeKeyUi"
 import type { PolicyDowngradeContext } from "./signingPolicyDowngrade"
 import type { StandardRevealContext } from "./standardReveal"
 import type { StandardUpgradeContext } from "./standardUpgrade"
@@ -242,6 +243,8 @@ export function confirmOperationInActiveSlot(
     standardReveal?: StandardRevealContext
     /** Minimal Standard-to-Protected conversion target. Replaces all other body/review content. */
     standardUpgrade?: StandardUpgradeContext
+    /** Minimal Standard-to-Protected signing key / wallet target (Step 1 or Step 2). */
+    standardUpgradeKey?: StandardUpgradeKeyCardFacts
     /** Compact card sizing for minimal single-purpose prompts. */
     compact?: boolean
     /** Omit the secondary Cancel button when the window chrome provides dismissal. */
@@ -267,6 +270,8 @@ export function confirmOperationInActiveSlot(
     renderStandardRevealTarget(r.body, input.standardReveal)
   } else if (input.standardUpgrade) {
     renderStandardUpgradeTarget(r.body, input.standardUpgrade)
+  } else if (input.standardUpgradeKey) {
+    renderStandardUpgradeKeyTarget(r.body, input.standardUpgradeKey)
   } else if (input.policyDowngrade) {
     renderPolicyDowngradeReview(r.body, input.policyDowngrade)
   } else if (input.review) {

@@ -1,7 +1,7 @@
 import { ed25519 } from "@noble/curves/ed25519.js"
 import { secp256k1 } from "@noble/curves/secp256k1.js"
 import { bytesToHex } from "@noble/curves/utils.js"
-import { decodeHdPayload, hdEnvelopeFingerprint, hdPath, parseHdDerivation, wipeHdPayload, withHdSigningKey, type HdDerivation, type HdRecordMetadata } from "./protectedHd"
+import { decodeHdSigningSeed, hdEnvelopeFingerprint, hdPath, parseHdDerivation, withHdSigningKey, type HdDerivation, type HdRecordMetadata } from "./protectedHd"
 import { openProtected, signDigest, signEd25519Message, type ProtectedRecordContext, type ProtectedSealed, type SignatureResult } from "./vaultCrypto"
 import { RpcError } from "./rpc"
 import type { SignRequest } from "./signRequest"
@@ -41,10 +41,10 @@ export async function withVerifiedHdKey<T>(input: {
 }, operation: (key: Uint8Array) => T): Promise<T> {
   if (input.context.kind !== "hd-seed") throw new Error("protected HD custody requires HD metadata")
   const opened = await openProtected(input.sealed, input.vmk, input.context)
-  let payload: ReturnType<typeof decodeHdPayload> | undefined
+  let seed: Uint8Array | undefined
   try {
-    payload = decodeHdPayload(opened)
-    return withHdSigningKey(payload.seed, input.identity.selection, (key) => {
+    seed = decodeHdSigningSeed(opened)
+    return withHdSigningKey(seed, input.identity.selection, (key) => {
       const actual = bytesToHex(input.identity.selection.chain === "solana" ? ed25519.getPublicKey(key) : secp256k1.getPublicKey(key, true))
       if (actual !== input.identity.publicKey) throw new RpcError("invalid_sign_binding", "protected HD seed does not match the selected authenticated public key")
       const selection = input.identity.selection
@@ -55,14 +55,14 @@ export async function withVerifiedHdKey<T>(input: {
         // No EVM/Solana derivation, whole-table proof or reusable verified cache.
         for (const type of ["p2pkh", "p2wpkh", "p2tr"] as const) {
           if (type === selection.address_type) continue
-          withHdSigningKey(payload!.seed, { chain: "bitcoin", account: selection.account, address_type: type }, (sibling) => {
+          withHdSigningKey(seed!, { chain: "bitcoin", account: selection.account, address_type: type }, (sibling) => {
             if (bytesToHex(secp256k1.getPublicKey(sibling, true)) !== siblings[type]) throw new RpcError("invalid_sign_binding", "protected HD seed does not match an authenticated Bitcoin sibling point")
           })
         }
       }
       return operation(key)
     })
-  } finally { opened.fill(0); wipeHdPayload(payload) }
+  } finally { opened.fill(0); seed?.fill(0) }
 }
 export async function signHdRequest(input: {
   request: SignRequest; sealed: ProtectedSealed; vmk: Uint8Array; context: ProtectedRecordContext; identity: HdSigningIdentity;

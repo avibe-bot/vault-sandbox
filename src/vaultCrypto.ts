@@ -196,9 +196,26 @@ export type StandardRevealBlindBoxContext = {
   operationHash: HexOrBytes
 }
 
+export type StandardUpgradeKeypairBlindBoxContext = {
+  purpose: "standard-upgrade-keypair"
+  name: string
+  requestId: string
+  curve: SigningCurve
+  operationHash: HexOrBytes
+}
+
+export type StandardUpgradeHdSeedBlindBoxContext = {
+  purpose: "standard-upgrade-hd-seed"
+  name: string
+  requestId: string
+  operationHash: HexOrBytes
+}
+
 export type BlindBoxContext =
   | StandardCreateBlindBoxContext
   | StandardRevealBlindBoxContext
+  | StandardUpgradeKeypairBlindBoxContext
+  | StandardUpgradeHdSeedBlindBoxContext
   | ProtectedDekReleaseBlindBoxContext
 
 export type ProtectedDekReleaseOperation =
@@ -925,6 +942,19 @@ export type StandardUpgradeKeypair = {
   publicKeyB64: string
   publicKeySha256: string
   openRaw: (box: BlindBox, requestId: string, recordName: string) => Promise<Uint8Array>
+  openKeypairRaw: (
+    box: BlindBox,
+    requestId: string,
+    secretName: string,
+    curve: SigningCurve,
+    expectedPublicKeyHex: string,
+  ) => Promise<Uint8Array>
+  openHdSeedRaw: (
+    box: BlindBox,
+    requestId: string,
+    secretName: string,
+    expectedAccount0: { evm: string; bitcoin: string; solana: string },
+  ) => Promise<Uint8Array>
   destroy: () => void
 }
 
@@ -944,29 +974,63 @@ export async function generateStandardUpgradeKeypair(): Promise<StandardUpgradeK
   const publicKeyB64 = bytesToBase64(publicKeyRaw)
   const publicKeySha256 = bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", toArrayBuffer(publicKeyRaw))))
 
+  const openWithContext = async (box: BlindBox, context: BlindBoxContext): Promise<Uint8Array> => {
+    if (!privateKey) {
+      throw new Error("standard upgrade keypair has been destroyed")
+    }
+    if (box.scheme !== BLIND_BOX_SCHEME) {
+      throw new Error("unsupported blind-box scheme")
+    }
+    const enc = base64ToBytes(box.enc)
+    const ct = base64ToBytes(box.ct)
+    const plainBuf = await suite.open(
+      {
+        recipientKey: privateKey,
+        enc: toArrayBuffer(enc),
+        info: utf8(BLIND_BOX_HPKE_INFO),
+      },
+      toArrayBuffer(ct),
+      toArrayBuffer(blindBoxAad(context)),
+    )
+    return new Uint8Array(plainBuf)
+  }
+
   return {
     publicKeyB64,
     publicKeySha256,
     async openRaw(box: BlindBox, requestId: string, recordName: string): Promise<Uint8Array> {
-      if (!privateKey) {
-        throw new Error("standard upgrade keypair has been destroyed")
-      }
-      if (box.scheme !== BLIND_BOX_SCHEME) {
-        throw new Error("unsupported blind-box scheme")
-      }
       const context = await standardRevealBlindBoxContext(requestId, recordName, publicKeyRaw)
-      const enc = base64ToBytes(box.enc)
-      const ct = base64ToBytes(box.ct)
-      const plainBuf = await suite.open(
-        {
-          recipientKey: privateKey,
-          enc: toArrayBuffer(enc),
-          info: utf8(BLIND_BOX_HPKE_INFO),
-        },
-        toArrayBuffer(ct),
-        toArrayBuffer(blindBoxAad(context)),
+      return openWithContext(box, context)
+    },
+    async openKeypairRaw(
+      box: BlindBox,
+      requestId: string,
+      secretName: string,
+      curve: SigningCurve,
+      expectedPublicKeyHex: string,
+    ): Promise<Uint8Array> {
+      const context = await standardUpgradeKeypairBlindBoxContext(
+        requestId,
+        secretName,
+        curve,
+        expectedPublicKeyHex,
+        publicKeyRaw,
       )
-      return new Uint8Array(plainBuf)
+      return openWithContext(box, context)
+    },
+    async openHdSeedRaw(
+      box: BlindBox,
+      requestId: string,
+      secretName: string,
+      expectedAccount0: { evm: string; bitcoin: string; solana: string },
+    ): Promise<Uint8Array> {
+      const context = await standardUpgradeHdSeedBlindBoxContext(
+        requestId,
+        secretName,
+        expectedAccount0,
+        publicKeyRaw,
+      )
+      return openWithContext(box, context)
     },
     destroy(): void {
       const rawPrivate = (privateKey as { key?: unknown } | null)?.key
@@ -1080,6 +1144,21 @@ function normalizeBlindBoxContext(context: BlindBoxContext): BlindBoxContext {
       return {
         purpose: "standard-reveal",
         name: validateRecordName(context.name),
+        requestId: validateNonEmpty(context.requestId, "request id"),
+        operationHash: normalizeOperationHash(context.operationHash),
+      }
+    case "standard-upgrade-keypair":
+      return {
+        purpose: "standard-upgrade-keypair",
+        name: validateSecretName(context.name),
+        requestId: validateNonEmpty(context.requestId, "request id"),
+        curve: parseSigningCurve(context.curve),
+        operationHash: normalizeOperationHash(context.operationHash),
+      }
+    case "standard-upgrade-hd-seed":
+      return {
+        purpose: "standard-upgrade-hd-seed",
+        name: validateSecretName(context.name),
         requestId: validateNonEmpty(context.requestId, "request id"),
         operationHash: normalizeOperationHash(context.operationHash),
       }
@@ -1251,19 +1330,133 @@ export async function standardRevealBlindBoxContext(
   }
 }
 
+export async function blindBoxStandardUpgradeKeypairOperationHash(
+  requestId: string,
+  name: string,
+  curve: SigningCurve,
+  expectedPublicKey: HexOrBytes,
+  recipientPublicKey: BytesLike | string,
+): Promise<Uint8Array> {
+  const normalizedCurve = parseSigningCurve(curve)
+  const expectedPkBytes = normalizeHexOrBytes(expectedPublicKey, "expected public key")
+  assertLength(expectedPkBytes, normalizedCurve === "ed25519" ? 32 : 33, "expected public key")
+  const pubkeyBytes =
+    typeof recipientPublicKey === "string"
+      ? base64ToBytes(recipientPublicKey)
+      : toUint8Array(recipientPublicKey, "recipient public key")
+  assertLength(pubkeyBytes, KEY_BYTES, "recipient public key")
+  return blindBoxOperationHash([
+    "standard-upgrade-keypair",
+    validateNonEmpty(requestId, "request id"),
+    validateSecretName(name),
+    normalizedCurve,
+    expectedPkBytes,
+    pubkeyBytes,
+  ])
+}
+
+export async function standardUpgradeKeypairBlindBoxContext(
+  requestId: string,
+  name: string,
+  curve: SigningCurve,
+  expectedPublicKey: HexOrBytes,
+  recipientPublicKey: BytesLike | string,
+): Promise<StandardUpgradeKeypairBlindBoxContext> {
+  const normalizedName = validateSecretName(name)
+  const normalizedRequestId = validateNonEmpty(requestId, "request id")
+  const normalizedCurve = parseSigningCurve(curve)
+  return {
+    purpose: "standard-upgrade-keypair",
+    name: normalizedName,
+    requestId: normalizedRequestId,
+    curve: normalizedCurve,
+    operationHash: await blindBoxStandardUpgradeKeypairOperationHash(
+      normalizedRequestId,
+      normalizedName,
+      normalizedCurve,
+      expectedPublicKey,
+      recipientPublicKey,
+    ),
+  }
+}
+
+export async function blindBoxStandardUpgradeHdSeedOperationHash(
+  requestId: string,
+  name: string,
+  expectedAccount0: { evm: HexOrBytes; bitcoin: HexOrBytes; solana: HexOrBytes },
+  recipientPublicKey: BytesLike | string,
+): Promise<Uint8Array> {
+  const evmBytes = normalizeHexOrBytes(expectedAccount0.evm, "expected account0 evm public key")
+  const btcBytes = normalizeHexOrBytes(expectedAccount0.bitcoin, "expected account0 bitcoin public key")
+  const solBytes = normalizeHexOrBytes(expectedAccount0.solana, "expected account0 solana public key")
+  assertLength(evmBytes, 33, "expected account0 evm public key")
+  assertLength(btcBytes, 33, "expected account0 bitcoin public key")
+  assertLength(solBytes, 32, "expected account0 solana public key")
+  const pubkeyBytes =
+    typeof recipientPublicKey === "string"
+      ? base64ToBytes(recipientPublicKey)
+      : toUint8Array(recipientPublicKey, "recipient public key")
+  assertLength(pubkeyBytes, KEY_BYTES, "recipient public key")
+  return blindBoxOperationHash([
+    "standard-upgrade-hd-seed",
+    validateNonEmpty(requestId, "request id"),
+    validateSecretName(name),
+    "hd-seed",
+    evmBytes,
+    btcBytes,
+    solBytes,
+    pubkeyBytes,
+  ])
+}
+
+export async function standardUpgradeHdSeedBlindBoxContext(
+  requestId: string,
+  name: string,
+  expectedAccount0: { evm: HexOrBytes; bitcoin: HexOrBytes; solana: HexOrBytes },
+  recipientPublicKey: BytesLike | string,
+): Promise<StandardUpgradeHdSeedBlindBoxContext> {
+  const normalizedName = validateSecretName(name)
+  const normalizedRequestId = validateNonEmpty(requestId, "request id")
+  return {
+    purpose: "standard-upgrade-hd-seed",
+    name: normalizedName,
+    requestId: normalizedRequestId,
+    operationHash: await blindBoxStandardUpgradeHdSeedOperationHash(
+      normalizedRequestId,
+      normalizedName,
+      expectedAccount0,
+      recipientPublicKey,
+    ),
+  }
+}
+
 export function blindBoxAad(context: BlindBoxContext): Uint8Array {
   const normalized = normalizeBlindBoxContext(context)
   const release = normalized.purpose === "agent-deliver" || normalized.purpose === "agent-sign" ? normalized : null
-  const standardReveal = normalized.purpose === "standard-reveal" ? normalized : null
+  const rebox =
+    normalized.purpose === "standard-reveal" ||
+    normalized.purpose === "standard-upgrade-keypair" ||
+    normalized.purpose === "standard-upgrade-hd-seed"
+      ? normalized
+      : null
   const empty = new Uint8Array()
   const out: number[] = [...utf8(BLIND_BOX_AAD_DOMAIN)]
   pushLengthPrefixed(out, utf8(normalized.purpose))
   pushLengthPrefixed(out, utf8(normalized.name))
   pushLengthPrefixed(out, utf8(WRAP_SCHEME))
   pushLengthPrefixed(out, new Uint8Array([WRAP_META_VERSION]))
-  pushLengthPrefixed(out, release ? utf8(release.grantId) : standardReveal ? utf8(standardReveal.requestId) : empty)
+  pushLengthPrefixed(out, release ? utf8(release.grantId) : rebox ? utf8(rebox.requestId) : empty)
   pushLengthPrefixed(out, empty)
-  pushLengthPrefixed(out, normalized.purpose === "agent-sign" ? utf8(normalized.signScheme) : empty)
+  pushLengthPrefixed(
+    out,
+    normalized.purpose === "agent-sign"
+      ? utf8(normalized.signScheme)
+      : normalized.purpose === "standard-upgrade-keypair"
+        ? utf8(normalized.curve)
+        : normalized.purpose === "standard-upgrade-hd-seed"
+          ? utf8("hd-seed")
+          : empty,
+  )
   pushLengthPrefixed(out, normalized.purpose === "agent-sign" ? normalizeDigest(normalized.digest) : empty)
   pushLengthPrefixed(out, release ? toUint8Array(release.approvalNonce, "approval nonce") : empty)
   pushLengthPrefixed(out, release ? approvalExpiryBytes(release.approvalExpiresAtUnix) : empty)
@@ -1271,8 +1464,8 @@ export function blindBoxAad(context: BlindBoxContext): Uint8Array {
     out,
     release
       ? normalizeOperationHash(release.operationHash)
-      : standardReveal
-        ? normalizeOperationHash(standardReveal.operationHash)
+      : rebox
+        ? normalizeOperationHash(rebox.operationHash)
         : empty,
   )
   return new Uint8Array(out)
