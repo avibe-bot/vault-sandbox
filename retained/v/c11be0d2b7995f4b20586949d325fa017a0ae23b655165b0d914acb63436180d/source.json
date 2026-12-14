@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "buildHash": "11e6b85d9b90e3bcb2c50b85fd9b941580e23263056e73f90c3b1b23f7198614",
+  "buildHash": "c11be0d2b7995f4b20586949d325fa017a0ae23b655165b0d914acb63436180d",
   "inputs": {
     "index.html": "sha256-9l3JbbT1sU+VTxfxRpMTYnBD3nY71SNO3TSlArsA3uc=",
     "package-lock.json": "sha256-I4aPy+X06EHJSb/z/0mnRpJrlJ65G7azpMEle+VTPRs=",
@@ -140,8 +140,8 @@
     "src/standardRevealRpc.test.ts": "sha256-m7XTsEcKzd8zIyTxi9oVVVjAkd0PV60PLRZd/eh8rtQ=",
     "src/standardRevealUi.test.ts": "sha256-UwpJpOL+FWHt2LLkfccZKDp3ncLoSk6iB9eks7O1Lbk=",
     "src/standardRevealUi.ts": "sha256-ZG+gpKOo69l4k8UfS7gQQrPsnLsRMo54BV0EJJGcCHY=",
-    "src/standardUpgrade.test.ts": "sha256-m723bj5Joswskuc006DOe2TplTzo3cBzzJlKJw4xcic=",
-    "src/standardUpgrade.ts": "sha256-nMLEFZGp1y/Cw+kYnn2EZcvbyHn2J85D7ONt3u93wb0=",
+    "src/standardUpgrade.test.ts": "sha256-NAykC5NjAWQjjyyEqncNkGJYc9Q1IW+2IQZbhy/dUwU=",
+    "src/standardUpgrade.ts": "sha256-Dy/plQ0KzptMYLnzpanJiCwjZDiXHIA25Kt008DZQrQ=",
     "src/standardUpgradeRpc.test.ts": "sha256-705/eh8q1aWGgm5SxsTq1FpmZXLljkVPc9QHaBgcMjc=",
     "src/standardUpgradeUi.test.ts": "sha256-slupI3ngBi18EwlSxtzB3YolT54XSdf26O+hvt+ZrAs=",
     "src/standardUpgradeUi.ts": "sha256-RNTSGFWAlar9ASZc7EblLVAG/JprgQ/CqEzsQy7QV9g=",

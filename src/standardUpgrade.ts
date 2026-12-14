@@ -107,7 +107,15 @@ type ActiveStandardUpgradeSession = {
 }
 
 let activeSession: ActiveStandardUpgradeSession | null = null
+const completingSessions = new Map<string, ActiveStandardUpgradeSession>()
 let invalidationGeneration = 0
+
+function assertSessionNotCancelled(session: ActiveStandardUpgradeSession): void {
+  if (!session.controller.signal.aborted) return
+  const reason = session.controller.signal.reason
+  if (reason instanceof RpcError) throw reason
+  throw new RpcError("authorization_cancelled", "upgrade session cancelled", true)
+}
 
 function destroySession(session: ActiveStandardUpgradeSession, reason = "upgrade session cancelled"): void {
   if (!session.controller.signal.aborted) {
@@ -117,22 +125,39 @@ function destroySession(session: ActiveStandardUpgradeSession, reason = "upgrade
     session.keypair.destroy()
   } finally {
     if (activeSession === session) activeSession = null
+    if (completingSessions.get(session.id) === session) completingSessions.delete(session.id)
+  }
+}
+
+function destroyCompletingSessions(reason = "upgrade session cancelled"): void {
+  for (const session of [...completingSessions.values()]) {
+    destroySession(session, reason)
   }
 }
 
 onVaultLifecycleReset((event) => {
   if (event.kind === "commit" || event.kind === "root-switch") {
+    let invalidated = false
     if (
       activeSession &&
       (activeSession.unlockingWrapMeta === null || !sameVaultRoot(activeSession.unlockingWrapMeta, event.wrapMeta))
     ) {
-      invalidationGeneration += 1
+      invalidated = true
       destroySession(activeSession, "vault root changed")
     }
+    for (const session of [...completingSessions.values()]) {
+      if (!session.authorized || !sameVaultRoot(session.authorized.wrapMeta, event.wrapMeta)) {
+        invalidated = true
+        destroySession(session, "vault root changed")
+      }
+    }
+    if (invalidated) invalidationGeneration += 1
     return
   }
   invalidationGeneration += 1
-  if (activeSession) destroySession(activeSession, event.kind === "unload" ? "sandbox unloaded" : "vault locked")
+  const reason = event.kind === "unload" ? "sandbox unloaded" : "vault locked"
+  if (activeSession) destroySession(activeSession, reason)
+  destroyCompletingSessions(reason)
 })
 
 function invalid(detail: string): never {
@@ -520,6 +545,7 @@ function destroyActiveSession(reason = "upgrade session cancelled"): void {
 export function clearAllStandardUpgradeSessions(): void {
   invalidationGeneration += 1
   destroyActiveSession("vault locked")
+  destroyCompletingSessions("vault locked")
 }
 
 export async function beginStandardUpgradeSession(now = Date.now()): Promise<{
@@ -635,10 +661,13 @@ export async function completeStandardUpgradeSession(input: {
   transformEnvelopeForTest?: (envelope: ProtectedRecordEnvelope, item: StandardUpgradeBlindBoxItem) => ProtectedRecordEnvelope
 }): Promise<{ envelopes: StandardUpgradeSealedItem[] }> {
   const session = requireActiveSession(input.upgradeSessionId, input.now)
-  // Detach synchronously before any await so concurrent completions on the same
-  // session id fail closed and cleanup only destroys this captured session.
+  // Detach synchronously from the active slot before any await so concurrent
+  // completions on the same session id fail closed and subsequent begins use a
+  // fresh slot, while keeping this in-flight completion reachable by cancel/lock.
   activeSession = null
+  completingSessions.set(session.id, session)
   try {
+    assertSessionNotCancelled(session)
     const bound = session.authorized
     if (!bound) {
       throw new RpcError("upgrade_session_unauthorized", "sandbox upgrade session has not been authorized")
@@ -680,9 +709,16 @@ export async function completeStandardUpgradeSession(input: {
 
     const envelopes: StandardUpgradeSealedItem[] = []
     for (const item of input.items) {
+      assertSessionNotCancelled(session)
       let plaintext: Uint8Array | undefined
       try {
-        plaintext = await session.keypair.openRaw(item.blindBox, input.requestId, item.name)
+        try {
+          plaintext = await session.keypair.openRaw(item.blindBox, input.requestId, item.name)
+        } catch (error) {
+          assertSessionNotCancelled(session)
+          throw error
+        }
+        assertSessionNotCancelled(session)
         const envelope = await sealAndVerifyUpgradedField({
           name: item.name,
           plaintext,
@@ -692,11 +728,13 @@ export async function completeStandardUpgradeSession(input: {
             ? { transformEnvelopeForTest: (env: ProtectedRecordEnvelope) => input.transformEnvelopeForTest!(env, item) }
             : {}),
         })
+        assertSessionNotCancelled(session)
         envelopes.push({ field: item.field, name: item.name, envelope })
       } finally {
         plaintext?.fill(0)
       }
     }
+    assertSessionNotCancelled(session)
     return { envelopes }
   } finally {
     destroySession(session, "upgrade session completed")
@@ -707,9 +745,15 @@ export function cancelStandardUpgradeSession(upgradeSessionId?: string): void {
   if (upgradeSessionId === undefined) {
     invalidationGeneration += 1
     destroyActiveSession("upgrade session cancelled")
+    destroyCompletingSessions("upgrade session cancelled")
     return
   }
-  if (!activeSession || activeSession.id !== upgradeSessionId) return
+  const activeMatch = activeSession && activeSession.id === upgradeSessionId ? activeSession : null
+  const completingMatch = completingSessions.get(upgradeSessionId) ?? null
+  if (!activeMatch && !completingMatch) return
   invalidationGeneration += 1
-  destroySession(activeSession, "upgrade session cancelled")
+  if (activeMatch) destroySession(activeMatch, "upgrade session cancelled")
+  if (completingMatch && completingMatch !== activeMatch) {
+    destroySession(completingMatch, "upgrade session cancelled")
+  }
 }

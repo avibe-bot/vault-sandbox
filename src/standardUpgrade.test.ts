@@ -428,4 +428,99 @@ describe("standardUpgrade contract, recipient binding, HPKE vector, and self-ver
     const nextContext = makeContext({ recipientPublicKeySha256: nextSession.recipientPublicKeySha256 })
     expect(() => assertStandardUpgradeSessionRecipient(nextSession.upgradeSessionId, nextContext, now)).not.toThrow()
   })
+
+  it("aborts in-flight completion when cancelStandardUpgradeSession targets its id without cancelling a newer session", async () => {
+    const session = await beginStandardUpgradeSession(now)
+    const vmk = newVmk()
+    const wrapMeta = await buildWrapMeta(vmk, [
+      { kind: "passkey", prfOutput: new Uint8Array(32).fill(0x44), prfSalt: newPasskeyPrfSalt(), credentialId: bytesToBase64(new Uint8Array([1, 2, 3, 4])) },
+    ])
+    const context = makeContext({
+      recipientPublicKeySha256: session.recipientPublicKeySha256,
+      target: { secretId: "vlt_cancel", name: "CANCEL_MID", fields: ["first", "second"] },
+    })
+    assertStandardUpgradeSessionRecipient(session.upgradeSessionId, context, now)
+    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, wrapMeta, now)
+    const items = await Promise.all(
+      ["first", "second"].map(async (field, idx) => {
+        const recordName = idx === 0 ? "CANCEL_MID" : `CANCEL_MID.${field}`
+        return {
+          field,
+          name: recordName,
+          blindBox: await sealBlindBox(
+            `val-${field}`,
+            session.recipientPublicKey,
+            await standardRevealBlindBoxContext(context.challengeId, recordName, session.recipientPublicKey),
+          ),
+        }
+      }),
+    )
+
+    const seenFields: string[] = []
+    const completion = completeStandardUpgradeSession({
+      upgradeSessionId: session.upgradeSessionId,
+      requestId: context.challengeId,
+      items,
+      vmk,
+      wrapMeta,
+      now,
+      transformEnvelopeForTest: (envelope, item) => {
+        seenFields.push(item.field)
+        cancelStandardUpgradeSession(session.upgradeSessionId)
+        return envelope
+      },
+    })
+    const nextSession = await beginStandardUpgradeSession(now)
+
+    await expect(completion).rejects.toMatchObject({ code: "authorization_cancelled" })
+    expect(seenFields).toEqual(["first"])
+    const nextContext = makeContext({ recipientPublicKeySha256: nextSession.recipientPublicKeySha256 })
+    expect(() => assertStandardUpgradeSessionRecipient(nextSession.upgradeSessionId, nextContext, now)).not.toThrow()
+  })
+
+  it("aborts in-flight completion when vault clears all upgrade sessions", async () => {
+    const session = await beginStandardUpgradeSession(now)
+    const vmk = newVmk()
+    const wrapMeta = await buildWrapMeta(vmk, [
+      { kind: "passkey", prfOutput: new Uint8Array(32).fill(0x55), prfSalt: newPasskeyPrfSalt(), credentialId: bytesToBase64(new Uint8Array([1, 2, 3, 4])) },
+    ])
+    const context = makeContext({
+      recipientPublicKeySha256: session.recipientPublicKeySha256,
+      target: { secretId: "vlt_lock", name: "LOCK_MID", fields: ["first", "second"] },
+    })
+    assertStandardUpgradeSessionRecipient(session.upgradeSessionId, context, now)
+    markStandardUpgradeSessionAuthorized(session.upgradeSessionId, context, wrapMeta, now)
+    const items = await Promise.all(
+      ["first", "second"].map(async (field, idx) => {
+        const recordName = idx === 0 ? "LOCK_MID" : `LOCK_MID.${field}`
+        return {
+          field,
+          name: recordName,
+          blindBox: await sealBlindBox(
+            `val-${field}`,
+            session.recipientPublicKey,
+            await standardRevealBlindBoxContext(context.challengeId, recordName, session.recipientPublicKey),
+          ),
+        }
+      }),
+    )
+
+    const seenFields: string[] = []
+    await expect(
+      completeStandardUpgradeSession({
+        upgradeSessionId: session.upgradeSessionId,
+        requestId: context.challengeId,
+        items,
+        vmk,
+        wrapMeta,
+        now,
+        transformEnvelopeForTest: (envelope, item) => {
+          seenFields.push(item.field)
+          clearAllStandardUpgradeSessions()
+          return envelope
+        },
+      }),
+    ).rejects.toMatchObject({ code: "authorization_cancelled" })
+    expect(seenFields).toEqual(["first"])
+  })
 })
