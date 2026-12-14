@@ -590,7 +590,7 @@ type SerializedTopLevelAuthorizationRequest =
   | HdAuthorizationRequest
   | SerializedDisplayTopLevelAuthorizationRequest
 
-function serializeAuthorizationRequest(request: TopLevelAuthorizationRequest): SerializedTopLevelAuthorizationRequest {
+export function serializeAuthorizationRequest(request: TopLevelAuthorizationRequest): SerializedTopLevelAuthorizationRequest {
   if ("kind" in request && request.kind === "protected-display") {
     return {
       ...request,
@@ -603,7 +603,7 @@ function serializeAuthorizationRequest(request: TopLevelAuthorizationRequest): S
   return { ...request, prompt }
 }
 
-function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizationRequest {
+export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizationRequest {
   const record = asRecord(value)
   if (!record) throw new RpcError("invalid_payload", "authorization request must be an object")
   if (record.kind === "protected-hd-wallet") return parseHdAuthorizationRequest(record)
@@ -2559,9 +2559,12 @@ async function handleVerifyStandardUpgradeKey(payload: unknown, rpcContext: RpcR
       { expectedWrapMeta: vmkWrapMeta, renewOnSuccess: false },
     )
   } catch (error) {
-    unlockSnapshot?.lockIfCurrent({ broadcast: true, reason: "manual-lock" })
+    unlockSnapshot?.lockIfCurrent({ broadcast: false, reason: "manual-lock" })
     throw rpcFailure(error, "standard_upgrade_verify_failed")
   } finally {
+    // Design Note v2 A2 §2.2 step 6: wipe the freshly unlocked VMK before returning so
+    // Sandbox Instance 2 holds zero key material even before the parent disposes the iframe.
+    unlockSnapshot?.lockIfCurrent({ broadcast: false, reason: "manual-lock" })
     unlockSnapshot?.release()
   }
 }

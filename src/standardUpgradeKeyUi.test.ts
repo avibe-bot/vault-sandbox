@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { setLocale, t } from "./i18n"
-import { deriveHdAccounts, hdAccount0Addresses } from "./protectedHd"
+import { deriveHdAccounts, HD_PROFILE, hdAccount0Addresses } from "./protectedHd"
 import {
   computeStagedEnvelopeSha256,
   expectedVerifySlotsForMode,
@@ -13,7 +13,16 @@ import {
   standardUpgradeKeyVerifyAuthorizationCard,
   type StandardUpgradeKeyCardFacts,
 } from "./standardUpgradeKeyUi"
-import { bytesToBase64, deriveSigningAddresses, deriveSolanaAddress } from "./vaultCrypto"
+import {
+  buildWrapMeta,
+  bytesToBase64,
+  deriveSigningAddresses,
+  deriveSolanaAddress,
+  newPasskeyPrfSalt,
+  newVmk,
+  packProtectedRecord,
+  sealProtected,
+} from "./vaultCrypto"
 import { ed25519 } from "@noble/curves/ed25519.js"
 import { secp256k1 } from "@noble/curves/secp256k1.js"
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
@@ -71,7 +80,7 @@ function renderFacts(facts: StandardUpgradeKeyCardFacts): FakeElement {
 }
 
 describe("standardUpgradeKeyUi Step 1 & Step 2 cards", () => {
-  it("renders full untruncated monospace addresses on Step 1 and distinct non-transaction wording on Step 2 (ZH & EN)", () => {
+  it("renders full untruncated monospace addresses on Step 1 and distinct non-transaction wording on Step 2 (ZH & EN)", async () => {
     const scalar = hexToBytes("0000000000000000000000000000000000000000000000000000000000000001")
     const secpPk = bytesToHex(secp256k1.getPublicKey(scalar, true))
     const secpAddrs = deriveSigningAddresses(secpPk)
@@ -109,13 +118,20 @@ describe("standardUpgradeKeyUi Step 1 & Step 2 cards", () => {
     expect(text1).toContain(secpAddrs.btc_taproot)
     expect(text1.join(" ")).not.toContain("…")
 
-    // Step 2 card for HD wallet
+    // Step 2 card for HD wallet (using real 112B seed-only protected record framing)
     const hdSeed = hexToBytes(
       "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc19a5ac40b389cd370d086206dec8aa6c43daea6690f20ad3d8d48b2d2ce9e38e4",
     )
     const accounts = deriveHdAccounts(hdSeed)
     const acct0 = hdAccount0Addresses(accounts[0])
-    const fakeEnv = { ciphertext: "AA==", nonce: "BB==", wrap_meta: "{}" }
+    const vmk = newVmk()
+    const baseWrap = await buildWrapMeta(vmk, [
+      { kind: "passkey", prfOutput: new Uint8Array(32).fill(4), prfSalt: newPasskeyPrfSalt(), credentialId: bytesToBase64(new Uint8Array(8).fill(5)) },
+    ])
+    const hdMeta = { kind: "hd-seed" as const, profile: HD_PROFILE, accounts }
+    const hdCtx = { name: "MULTI_WALLET", kind: "hd-seed" as const, hd: hdMeta }
+    const sealed = await sealProtected(new Uint8Array(96).fill(1), vmk, hdCtx)
+    const stagedEnv = packProtectedRecord(sealed, baseWrap, hdCtx)
     const step2 = parseVerifyStandardUpgradeKeyPayload(
       {
         context: {
@@ -126,7 +142,7 @@ describe("standardUpgradeKeyUi Step 1 & Step 2 cards", () => {
           name: "MULTI_WALLET",
           mode: "hd-seed",
           proofNonce: "11".repeat(32),
-          stagedEnvelopeSha256: computeStagedEnvelopeSha256(fakeEnv),
+          stagedEnvelopeSha256: computeStagedEnvelopeSha256(stagedEnv),
           expiresAt: FUTURE(),
           rpId: HOSTNAME,
           origin: ORIGIN,
@@ -134,10 +150,12 @@ describe("standardUpgradeKeyUi Step 1 & Step 2 cards", () => {
           expectedAccounts: accounts,
           enabledAccountCount: 2,
         },
-        stagedEnvelope: fakeEnv,
+        stagedEnvelope: stagedEnv,
       },
       { origin: ORIGIN, hostname: HOSTNAME },
     )
+    // Verify wire/parsed idempotence (the popup re-runs parseVerifyStandardUpgradeKeyPayload on step2).
+    expect(parseVerifyStandardUpgradeKeyPayload(step2, { origin: ORIGIN, hostname: HOSTNAME }).context).toEqual(step2.context)
 
     const card2 = standardUpgradeKeyVerifyAuthorizationCard(step2.context, { hideCancel: true })
     expect(card2.compact).toBe(true)

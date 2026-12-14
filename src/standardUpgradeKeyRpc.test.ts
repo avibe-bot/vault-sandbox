@@ -4,7 +4,7 @@ import { schnorr, secp256k1 } from "@noble/curves/secp256k1.js"
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
 import { sha256 } from "@noble/hashes/sha2.js"
 
-import { deriveHdAccounts, hdAccount0Addresses } from "./protectedHd"
+import { deriveHdAccounts, HD_PROFILE, hdAccount0Addresses } from "./protectedHd"
 import {
   buildKeyUpgradeProofMessage,
   computeStagedEnvelopeSha256,
@@ -17,10 +17,15 @@ import {
   base64ToBytes,
   buildWrapMeta,
   bytesToBase64,
+  deriveSigningAddresses,
+  deriveSolanaAddress,
   newPasskeyPrfSalt,
   newVmk,
+  packProtectedRecord,
   sealBlindBox,
+  sealProtected,
   standardUpgradeHdSeedBlindBoxContext,
+  standardUpgradeKeypairBlindBoxContext,
   type ProtectedRecordEnvelope,
   type SignatureResult,
 } from "./vaultCrypto"
@@ -41,6 +46,7 @@ let testWrapMeta = ""
 
 const wrongPrfOutputBytes = new Uint8Array(32).fill(0x9e)
 
+let decodePopupRequest!: (value: unknown) => unknown
 let popupRequests: Array<{ kind?: string; context?: unknown; prfUnlock?: StandardUpgradeKeyPrfUnlock }> = []
 let customPopupBehavior:
   | ((info: {
@@ -116,6 +122,9 @@ const fakeWindow = {
       close: vi.fn(),
       focus: vi.fn(),
       postMessage(message: { request: { kind?: string; context?: unknown; prfUnlock?: StandardUpgradeKeyPrfUnlock } }) {
+        // Execute the REAL top-level authorization popup decoder on every single request so
+        // any serialization/decode mismatch (e.g. extra derived keys) fails immediately!
+        decodePopupRequest(message.request)
         popupRequests.push(message.request)
         if (customPopupBehavior) {
           customPopupBehavior({ id, popup, request: message.request })
@@ -180,7 +189,8 @@ beforeAll(async () => {
   vi.stubGlobal("navigator", {
     locks: { request: async (_name: string, _options: unknown, operation: () => unknown) => operation() },
   })
-  await import("./main")
+  const mainMod = await import("./main")
+  decodePopupRequest = mainMod.decodeAuthorizationRequest
   expect(readyOperations).toEqual(
     expect.arrayContaining([
       "beginStandardUpgradeKey",
@@ -300,6 +310,9 @@ describe("standardUpgradeKey RPC end-to-end (A2 fresh Passkey #2 + Guardrail #1 
     })
     expect(verified.ok).toBe(true)
     expect(popupRequests.map((r) => r.kind)).toEqual(["standard-upgrade-key", "standard-upgrade-key-verify"])
+    // Design Note v2 A2 §2.2 step 6: VMK must be wiped/locked immediately in finally on success!
+    const statusAfterSuccess = await rpc("status", { wrapMeta: testWrapMeta })
+    expect((statusAfterSuccess.result as { state: string }).state).toBe("locked")
 
     const { signatures } = verified.result as { signatures: Record<string, SignatureResult> }
     for (const slot of slots) {
@@ -428,6 +441,193 @@ describe("standardUpgradeKey RPC end-to-end (A2 fresh Passkey #2 + Guardrail #1 
     })
     expect(res.ok).toBe(false)
     expect(res.error?.code).toBe("upgrade_self_verify_failed")
+    expect(popupRequests).toHaveLength(0)
+  })
+
+  it("round-trips real popup decode for local secp256k1 & ed25519 and locks VMK in finally", async () => {
+    // 1. Local secp256k1
+    const secpScalar = hexToBytes("1111111111111111111111111111111111111111111111111111111111111111")
+    const secpPk = bytesToHex(secp256k1.getPublicKey(secpScalar, true))
+    const secpAddrs = deriveSigningAddresses(secpPk)
+    const begun1 = await rpc("beginStandardUpgradeKey", {})
+    expect(begun1.ok).toBe(true)
+    const s1 = begun1.result as { upgradeSessionId: string; recipientPublicKey: string; recipientPublicKeySha256: string }
+    const auth1 = await rpc("authorizeStandardUpgradeKey", {
+      upgradeSessionId: s1.upgradeSessionId,
+      wrapMeta: testWrapMeta,
+      context: {
+        v: 1,
+        purpose: "vault-standard-upgrade-key",
+        challengeId: "vop_rpc_secp_1",
+        nonce: bytesToBase64(new Uint8Array(32).fill(11)),
+        expiresAt: "2026-12-14T12:02:00.000Z",
+        rpId: "sandbox.avibe.bot",
+        origin: sandboxOrigin,
+        target: {
+          secretId: "sec_rpc_secp_1",
+          name: "RPC_SECP",
+          mode: "keypair-secp256k1",
+          expectedPublicKey: secpPk,
+          addresses: secpAddrs,
+        },
+        recipientPublicKeySha256: s1.recipientPublicKeySha256,
+        factors: [{ factorId: "vf_1", credentialId: credentialIdB64 }],
+      },
+    })
+    expect(auth1.ok).toBe(true)
+    const box1 = await sealBlindBox(
+      secpScalar,
+      { public_key: s1.recipientPublicKey, fingerprint: bytesToHex(sha256(base64ToBytes(s1.recipientPublicKey))) },
+      await standardUpgradeKeypairBlindBoxContext("vop_rpc_secp_1", "RPC_SECP", "secp256k1", secpPk, s1.recipientPublicKey),
+    )
+    const comp1 = await rpc("completeStandardUpgradeKey", {
+      upgradeSessionId: s1.upgradeSessionId,
+      requestId: "vop_rpc_secp_1",
+      wrapMeta: testWrapMeta,
+      blindBox: box1,
+    })
+    expect(comp1.ok).toBe(true)
+    const env1 = (comp1.result as { envelope: ProtectedRecordEnvelope }).envelope
+    const vfy1 = await rpc("verifyStandardUpgradeKey", {
+      context: {
+        v: 1,
+        purpose: "vault-standard-upgrade-key-verify",
+        verifyChallengeId: "vfy_rpc_secp_1",
+        secretId: "sec_rpc_secp_1",
+        name: "RPC_SECP",
+        mode: "keypair-secp256k1",
+        proofNonce: "22".repeat(32),
+        stagedEnvelopeSha256: computeStagedEnvelopeSha256(env1),
+        expiresAt: "2026-12-14T12:04:00.000Z",
+        rpId: "sandbox.avibe.bot",
+        origin: sandboxOrigin,
+        slots: expectedVerifySlotsForMode("keypair-secp256k1"),
+        expectedPublicKey: secpPk,
+      },
+      stagedEnvelope: env1,
+    })
+    expect(vfy1.ok).toBe(true)
+    expect(((await rpc("status", { wrapMeta: testWrapMeta })).result as { state: string }).state).toBe("locked")
+
+    // 2. Local ed25519
+    const edSeed = hexToBytes("2222222222222222222222222222222222222222222222222222222222222222")
+    const edPk = bytesToHex(ed25519.getPublicKey(edSeed))
+    const begun2 = await rpc("beginStandardUpgradeKey", {})
+    expect(begun2.ok).toBe(true)
+    const s2 = begun2.result as { upgradeSessionId: string; recipientPublicKey: string; recipientPublicKeySha256: string }
+    const auth2 = await rpc("authorizeStandardUpgradeKey", {
+      upgradeSessionId: s2.upgradeSessionId,
+      wrapMeta: testWrapMeta,
+      context: {
+        v: 1,
+        purpose: "vault-standard-upgrade-key",
+        challengeId: "vop_rpc_ed_1",
+        nonce: bytesToBase64(new Uint8Array(32).fill(12)),
+        expiresAt: "2026-12-14T12:02:00.000Z",
+        rpId: "sandbox.avibe.bot",
+        origin: sandboxOrigin,
+        target: {
+          secretId: "sec_rpc_ed_1",
+          name: "RPC_ED",
+          mode: "keypair-ed25519",
+          expectedPublicKey: edPk,
+          addresses: { solana: deriveSolanaAddress(edPk) },
+        },
+        recipientPublicKeySha256: s2.recipientPublicKeySha256,
+        factors: [{ factorId: "vf_1", credentialId: credentialIdB64 }],
+      },
+    })
+    expect(auth2.ok).toBe(true)
+    const box2 = await sealBlindBox(
+      edSeed,
+      { public_key: s2.recipientPublicKey, fingerprint: bytesToHex(sha256(base64ToBytes(s2.recipientPublicKey))) },
+      await standardUpgradeKeypairBlindBoxContext("vop_rpc_ed_1", "RPC_ED", "ed25519", edPk, s2.recipientPublicKey),
+    )
+    const comp2 = await rpc("completeStandardUpgradeKey", {
+      upgradeSessionId: s2.upgradeSessionId,
+      requestId: "vop_rpc_ed_1",
+      wrapMeta: testWrapMeta,
+      blindBox: box2,
+    })
+    expect(comp2.ok).toBe(true)
+    const env2 = (comp2.result as { envelope: ProtectedRecordEnvelope }).envelope
+    const vfy2 = await rpc("verifyStandardUpgradeKey", {
+      context: {
+        v: 1,
+        purpose: "vault-standard-upgrade-key-verify",
+        verifyChallengeId: "vfy_rpc_ed_1",
+        secretId: "sec_rpc_ed_1",
+        name: "RPC_ED",
+        mode: "keypair-ed25519",
+        proofNonce: "33".repeat(32),
+        stagedEnvelopeSha256: computeStagedEnvelopeSha256(env2),
+        expiresAt: "2026-12-14T12:04:00.000Z",
+        rpId: "sandbox.avibe.bot",
+        origin: sandboxOrigin,
+        slots: expectedVerifySlotsForMode("keypair-ed25519"),
+        expectedPublicKey: edPk,
+      },
+      stagedEnvelope: env2,
+    })
+    expect(vfy2.ok).toBe(true)
+    expect(((await rpc("status", { wrapMeta: testWrapMeta })).result as { state: string }).state).toBe("locked")
+  })
+
+  it("rejects mismatched static or non-112B HD stagedEnvelope BEFORE prompting Passkey #2", async () => {
+    const staticCtx = { name: "RPC_HD_WALLET", kind: "static" as const }
+    const staticSealed = await sealProtected(new Uint8Array(32).fill(1), testVmk, staticCtx)
+    const staticEnv = packProtectedRecord(staticSealed, testWrapMeta, staticCtx)
+    popupRequests = []
+    const resStatic = await rpc("verifyStandardUpgradeKey", {
+      context: {
+        v: 1,
+        purpose: "vault-standard-upgrade-key-verify",
+        verifyChallengeId: "vfy_rpc_static",
+        secretId: "sec_rpc_hd_1",
+        name: "RPC_HD_WALLET",
+        mode: "hd-seed",
+        proofNonce: "99".repeat(32),
+        stagedEnvelopeSha256: computeStagedEnvelopeSha256(staticEnv),
+        expiresAt: "2026-12-14T12:04:00.000Z",
+        rpId: "sandbox.avibe.bot",
+        origin: sandboxOrigin,
+        slots: expectedVerifySlotsForMode("hd-seed", 1),
+        expectedAccounts: accounts,
+        enabledAccountCount: 1,
+      },
+      stagedEnvelope: staticEnv,
+    })
+    expect(resStatic.ok).toBe(false)
+    expect(resStatic.error?.code).toBe("upgrade_self_verify_failed")
+    expect(popupRequests).toHaveLength(0)
+
+    // Non-112B HD envelope (e.g., 127B v1 mnemonic payload instead of 112B seed-only)
+    const hdMeta = { kind: "hd-seed" as const, profile: HD_PROFILE, accounts }
+    const hdCtx = { name: "RPC_HD_WALLET", kind: "hd-seed" as const, hd: hdMeta }
+    const wrongLenSealed = await sealProtected(new Uint8Array(111).fill(2), testVmk, hdCtx)
+    const wrongLenEnv = packProtectedRecord(wrongLenSealed, testWrapMeta, hdCtx)
+    expect(base64ToBytes(wrongLenEnv.ciphertext).length).toBe(127)
+    const resWrongLen = await rpc("verifyStandardUpgradeKey", {
+      context: {
+        v: 1,
+        purpose: "vault-standard-upgrade-key-verify",
+        verifyChallengeId: "vfy_rpc_wrong_len",
+        secretId: "sec_rpc_hd_1",
+        name: "RPC_HD_WALLET",
+        mode: "hd-seed",
+        proofNonce: "aa".repeat(32),
+        stagedEnvelopeSha256: computeStagedEnvelopeSha256(wrongLenEnv),
+        expiresAt: "2026-12-14T12:04:00.000Z",
+        rpId: "sandbox.avibe.bot",
+        origin: sandboxOrigin,
+        slots: expectedVerifySlotsForMode("hd-seed", 1),
+        expectedAccounts: accounts,
+        enabledAccountCount: 1,
+      },
+      stagedEnvelope: wrongLenEnv,
+    })
+    expect(resWrongLen.ok).toBe(false)
+    expect(resWrongLen.error?.code).toBe("upgrade_self_verify_failed")
     expect(popupRequests).toHaveLength(0)
   })
 })

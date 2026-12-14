@@ -135,7 +135,6 @@ export type StandardUpgradeKeyVerifyContext = {
   expectedPublicKey?: string
   expectedAccounts?: HdPublicRow[]
   enabledAccountCount?: number
-  displayAddresses: { eth?: string; btc_taproot?: string; solana?: string }
 }
 
 export type StandardUpgradeKeyPrfUnlock = {
@@ -334,6 +333,99 @@ export function computeStagedEnvelopeSha256(envelope: ProtectedRecordEnvelope): 
   return bytesToHex(sha256(new Uint8Array(out)))
 }
 
+export function isAllowedVerifySlot(slot: string): boolean {
+  if (slot === "local:secp256k1:ecdsa" || slot === "local:secp256k1:taproot" || slot === "local:ed25519") {
+    return true
+  }
+  if (
+    slot === "hd:0:evm" ||
+    slot === "hd:0:btc:p2pkh" ||
+    slot === "hd:0:btc:p2wpkh" ||
+    slot === "hd:0:btc:p2tr" ||
+    slot === "hd:0:solana"
+  ) {
+    return true
+  }
+  const m = /^hd:([1-9]|1[0-9]):(evm|btc:p2tr|solana)$/.exec(slot)
+  return Boolean(m)
+}
+
+export function deriveVerifyDisplayAddresses(
+  context: Pick<StandardUpgradeKeyVerifyContext, "mode" | "expectedPublicKey" | "expectedAccounts">,
+): { eth?: string; btc_taproot?: string; solana?: string } {
+  if (context.mode === "keypair-secp256k1") {
+    const derived = deriveSigningAddresses(validateSecpPublicKey(context.expectedPublicKey, "context.expectedPublicKey"))
+    return { eth: derived.eth, btc_taproot: derived.btc_taproot! }
+  }
+  if (context.mode === "keypair-ed25519") {
+    return { solana: deriveSolanaAddress(validateEdPublicKey(context.expectedPublicKey, "context.expectedPublicKey")) }
+  }
+  if (!context.expectedAccounts || context.expectedAccounts.length !== HD_ACCOUNT_LIMIT) {
+    invalid("context.expectedAccounts must have 20 accounts")
+  }
+  const acct0: HdAccount0 = hdAccount0Addresses(context.expectedAccounts[0])
+  return { eth: acct0.eth, btc_taproot: acct0.btc_taproot, solana: acct0.solana }
+}
+
+/**
+ * Validate stagedEnvelope's authenticated record_meta and ciphertext/nonce framing against
+ * context BEFORE prompting Passkey #2 (and again inside verifyAndSignStagedUpgradeKey).
+ */
+export function validateStagedEnvelopeMatchesVerifyContext(
+  stagedEnvelope: ProtectedRecordEnvelope,
+  context: StandardUpgradeKeyVerifyContext,
+): ReturnType<typeof unpackProtectedRecord> {
+  const unpacked = unpackProtectedRecord(stagedEnvelope)
+  const nonceBytes = base64ToBytes(stagedEnvelope.nonce)
+  if (nonceBytes.length !== 12) {
+    throw new RpcError("upgrade_self_verify_failed", "staged envelope nonce must be 12 bytes")
+  }
+  const ctBytes = base64ToBytes(stagedEnvelope.ciphertext)
+  if (ctBytes.length < 16) {
+    throw new RpcError("upgrade_self_verify_failed", "staged envelope ciphertext is too short")
+  }
+  const recordContext = protectedRecordContextFromMetadata(context.name, unpacked.recordMetadata)
+  if (context.mode === "keypair-secp256k1") {
+    if (recordContext.kind !== "keypair" || (recordContext.curve && recordContext.curve !== "secp256k1")) {
+      throw new RpcError("upgrade_self_verify_failed", "staged envelope metadata is not a secp256k1 keypair")
+    }
+    if (recordContext.publicKey !== context.expectedPublicKey) {
+      throw new RpcError("upgrade_self_verify_failed", "staged envelope secp256k1 public key mismatch")
+    }
+    return unpacked
+  }
+  if (context.mode === "keypair-ed25519") {
+    if (recordContext.kind !== "keypair" || recordContext.curve !== "ed25519") {
+      throw new RpcError("upgrade_self_verify_failed", "staged envelope metadata is not an ed25519 keypair")
+    }
+    if (recordContext.publicKey !== context.expectedPublicKey) {
+      throw new RpcError("upgrade_self_verify_failed", "staged envelope ed25519 public key mismatch")
+    }
+    return unpacked
+  }
+  if (recordContext.kind !== "hd-seed" || !context.expectedAccounts) {
+    throw new RpcError("upgrade_self_verify_failed", "staged envelope metadata is not an HD wallet")
+  }
+  if (ctBytes.length !== 112) {
+    throw new RpcError("upgrade_self_verify_failed", "staged seed-only HD ciphertext must be exactly 112 bytes")
+  }
+  const hdMeta = parseHdRecordMetadata(unpacked.recordMetadata)
+  for (let i = 0; i < HD_ACCOUNT_LIMIT; i += 1) {
+    const metaRow = hdMeta.accounts[i]
+    const expected = context.expectedAccounts[i]
+    if (
+      metaRow.evm !== expected.evm ||
+      metaRow.bitcoin !== expected.bitcoin ||
+      metaRow.bitcoin_p2pkh !== expected.bitcoin_p2pkh ||
+      metaRow.bitcoin_p2wpkh !== expected.bitcoin_p2wpkh ||
+      metaRow.solana !== expected.solana
+    ) {
+      throw new RpcError("upgrade_self_verify_failed", `staged envelope HD metadata disagrees at account ${i}`)
+    }
+  }
+  return unpacked
+}
+
 /**
  * B1: Length-prefixed, domain-separated key-proof message constructed solely inside
  * the sandbox from structured verified fields + B2 staged envelope digest.
@@ -352,6 +444,7 @@ export function buildKeyUpgradeProofMessage(input: {
   if (!SECRET_NAME.test(input.name)) invalid("invalid secret name for proof message")
   if (!SHA256_HEX.test(input.proofNonceHex)) invalid("invalid proofNonce for proof message")
   if (!SHA256_HEX.test(input.actualEnvelopeSha256Hex)) invalid("invalid envelope digest for proof message")
+  if (!isAllowedVerifySlot(input.slot)) invalid("invalid slot for proof message")
   const utf8 = new TextEncoder()
   const prefix = utf8.encode(STANDARD_UPGRADE_KEY_PROOF_DOMAIN)
   const out: number[] = Array.from(prefix)
@@ -667,15 +760,11 @@ export function parseVerifyStandardUpgradeKeyPayload(
     let expectedPublicKey: string | undefined
     let expectedAccounts: HdPublicRow[] | undefined
     let enabledAccountCount: number | undefined
-    let displayAddresses: { eth?: string; btc_taproot?: string; solana?: string }
 
     if (mode === "keypair-secp256k1") {
       expectedPublicKey = validateSecpPublicKey(c.expectedPublicKey, "context.expectedPublicKey")
-      const derived = deriveSigningAddresses(expectedPublicKey)
-      displayAddresses = { eth: derived.eth, btc_taproot: derived.btc_taproot! }
     } else if (mode === "keypair-ed25519") {
       expectedPublicKey = validateEdPublicKey(c.expectedPublicKey, "context.expectedPublicKey")
-      displayAddresses = { solana: deriveSolanaAddress(expectedPublicKey) }
     } else {
       if (
         typeof c.enabledAccountCount !== "number" ||
@@ -688,8 +777,6 @@ export function parseVerifyStandardUpgradeKeyPayload(
       enabledAccountCount = c.enabledAccountCount
       const parsedMeta = parseHdRecordMetadata({ kind: "hd-seed", profile: HD_PROFILE, accounts: c.expectedAccounts })
       expectedAccounts = parsedMeta.accounts
-      const acct0: HdAccount0 = hdAccount0Addresses(expectedAccounts[0])
-      displayAddresses = { eth: acct0.eth, btc_taproot: acct0.btc_taproot, solana: acct0.solana }
     }
 
     const requiredSlots = expectedVerifySlotsForMode(mode, enabledAccountCount)
@@ -702,25 +789,29 @@ export function parseVerifyStandardUpgradeKeyPayload(
       invalid("context.slots do not match the closed verification slot allowlist for this key")
     }
 
+    const parsedContext: StandardUpgradeKeyVerifyContext = {
+      v: 1,
+      purpose: STANDARD_UPGRADE_KEY_VERIFY_PURPOSE,
+      verifyChallengeId,
+      secretId,
+      name,
+      mode,
+      proofNonce: c.proofNonce,
+      stagedEnvelopeSha256: c.stagedEnvelopeSha256,
+      expiresAt,
+      rpId: c.rpId as string,
+      origin: c.origin as string,
+      slots: [...requiredSlots],
+      ...(expectedPublicKey !== undefined ? { expectedPublicKey } : {}),
+      ...(expectedAccounts !== undefined ? { expectedAccounts } : {}),
+      ...(enabledAccountCount !== undefined ? { enabledAccountCount } : {}),
+    }
+
+    // Pre-Passkey #2 envelope framing & record_meta validation against context.
+    validateStagedEnvelopeMatchesVerifyContext(stagedEnvelope, parsedContext)
+
     return {
-      context: {
-        v: 1,
-        purpose: STANDARD_UPGRADE_KEY_VERIFY_PURPOSE,
-        verifyChallengeId,
-        secretId,
-        name,
-        mode,
-        proofNonce: c.proofNonce,
-        stagedEnvelopeSha256: c.stagedEnvelopeSha256,
-        expiresAt,
-        rpId: c.rpId as string,
-        origin: c.origin as string,
-        slots: [...requiredSlots],
-        ...(expectedPublicKey !== undefined ? { expectedPublicKey } : {}),
-        ...(expectedAccounts !== undefined ? { expectedAccounts } : {}),
-        ...(enabledAccountCount !== undefined ? { enabledAccountCount } : {}),
-        displayAddresses,
-      },
+      context: parsedContext,
       stagedEnvelope,
     }
   } catch (error) {
@@ -1105,19 +1196,13 @@ export async function verifyAndSignStagedUpgradeKey(input: {
     throw new RpcError("upgrade_self_verify_failed", "staged envelope digest mismatch")
   }
 
-  const unpacked = unpackProtectedRecord(stagedEnvelope)
+  const unpacked = validateStagedEnvelopeMatchesVerifyContext(stagedEnvelope, context)
   if (!sameVaultRoot(unpacked.vmkWrapMeta, activeWrapMeta)) {
     throw new RpcError("upgrade_root_mismatch", "staged envelope root disagrees with freshly unlocked Passkey root")
   }
   const recordContext = protectedRecordContextFromMetadata(context.name, unpacked.recordMetadata)
 
   if (context.mode === "keypair-secp256k1") {
-    if (recordContext.kind !== "keypair" || (recordContext.curve && recordContext.curve !== "secp256k1")) {
-      throw new RpcError("upgrade_self_verify_failed", "staged envelope metadata is not a secp256k1 keypair")
-    }
-    if (recordContext.publicKey !== context.expectedPublicKey) {
-      throw new RpcError("upgrade_self_verify_failed", "staged envelope secp256k1 public key mismatch")
-    }
     const opened = await openProtected(unpacked.sealed, vmk, recordContext)
     try {
       if (opened.length !== 32 || !secp256k1.utils.isValidSecretKey(opened)) {
@@ -1129,6 +1214,9 @@ export async function verifyAndSignStagedUpgradeKey(input: {
       }
       const signatures: Record<string, SignatureResult> = {}
       for (const slot of context.slots) {
+        if (slot !== "local:secp256k1:ecdsa" && slot !== "local:secp256k1:taproot") {
+          invalid(`unsupported secp256k1 verification slot ${slot}`)
+        }
         const msg = buildKeyUpgradeProofMessage({
           verifyChallengeId: context.verifyChallengeId,
           secretId: context.secretId,
@@ -1149,12 +1237,6 @@ export async function verifyAndSignStagedUpgradeKey(input: {
   }
 
   if (context.mode === "keypair-ed25519") {
-    if (recordContext.kind !== "keypair" || recordContext.curve !== "ed25519") {
-      throw new RpcError("upgrade_self_verify_failed", "staged envelope metadata is not an ed25519 keypair")
-    }
-    if (recordContext.publicKey !== context.expectedPublicKey) {
-      throw new RpcError("upgrade_self_verify_failed", "staged envelope ed25519 public key mismatch")
-    }
     const opened = await openProtected(unpacked.sealed, vmk, recordContext)
     try {
       if (opened.length !== 32) {
@@ -1166,6 +1248,9 @@ export async function verifyAndSignStagedUpgradeKey(input: {
       }
       const signatures: Record<string, SignatureResult> = {}
       for (const slot of context.slots) {
+        if (slot !== "local:ed25519") {
+          invalid(`unsupported ed25519 verification slot ${slot}`)
+        }
         const msg = buildKeyUpgradeProofMessage({
           verifyChallengeId: context.verifyChallengeId,
           secretId: context.secretId,
@@ -1185,14 +1270,11 @@ export async function verifyAndSignStagedUpgradeKey(input: {
   // HD seed wallet: verify 112B seed-only ciphertext opens cleanly, all 20x5 = 100 public keys match
   // BOTH stagedEnvelope's authenticated record_meta AND context.expectedAccounts, and sign every slot
   // via the exact shared everyday `withVerifiedHdKey` signing path!
-  if (recordContext.kind !== "hd-seed" || !context.expectedAccounts) {
+  const expectedAccounts = context.expectedAccounts
+  if (!expectedAccounts) {
     throw new RpcError("upgrade_self_verify_failed", "staged envelope metadata is not an HD wallet")
   }
   const hdMeta = parseHdRecordMetadata(unpacked.recordMetadata)
-  const ctBytes = base64ToBytes(stagedEnvelope.ciphertext)
-  if (ctBytes.length !== 112) {
-    throw new RpcError("upgrade_self_verify_failed", "staged seed-only HD ciphertext must be exactly 112 bytes")
-  }
   const openedForTable = await openProtected(unpacked.sealed, vmk, recordContext)
   let seedForTable: Uint8Array | undefined
   try {
@@ -1201,7 +1283,7 @@ export async function verifyAndSignStagedUpgradeKey(input: {
     for (let i = 0; i < HD_ACCOUNT_LIMIT; i += 1) {
       const derived = derivedAccounts[i]
       const metaRow = hdMeta.accounts[i]
-      const expected = context.expectedAccounts[i]
+      const expected = expectedAccounts[i]
       if (
         derived.evm !== metaRow.evm ||
         derived.bitcoin !== metaRow.bitcoin ||

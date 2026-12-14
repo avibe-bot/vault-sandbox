@@ -285,10 +285,22 @@ body.embedded.confirming.compact-confirm .page {
   width: 24px;
   height: 24px;
 }
+.confirm-card.compact-card .card-heading {
+  width: 100%;
+  max-width: 100%;
+}
 .confirm-card.compact-card h1 {
   margin: 0;
   font-size: 18px;
   letter-spacing: -0.01em;
+}
+.confirm-card.compact-card .sub {
+  margin-top: 6px;
+  overflow: visible;
+  line-height: 1.45;
+  text-overflow: clip;
+  white-space: normal;
+  text-wrap: balance;
 }
 .confirm-card.compact-card .sub:empty {
   display: none;

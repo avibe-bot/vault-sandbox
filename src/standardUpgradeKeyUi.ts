@@ -1,6 +1,10 @@
 import { bindText, setRawText } from "./i18n"
 import type { AuthorizationCard } from "./authorizationPrompt"
-import type { StandardUpgradeKeyContext, StandardUpgradeKeyVerifyContext } from "./standardUpgradeKey"
+import {
+  deriveVerifyDisplayAddresses,
+  type StandardUpgradeKeyContext,
+  type StandardUpgradeKeyVerifyContext,
+} from "./standardUpgradeKey"
 
 // Step 1 & Step 2 confirmation cards for Standard-to-Protected signing key / HD
 // wallet conversion. Both cards reuse the exact compact card shell (same color &
@@ -40,7 +44,7 @@ export function factsFromKeyVerifyContext(context: StandardUpgradeKeyVerifyConte
     name: context.name,
     mode: context.mode,
     ...(context.enabledAccountCount !== undefined ? { enabledAccountCount: context.enabledAccountCount } : {}),
-    addresses: context.displayAddresses,
+    addresses: deriveVerifyDisplayAddresses(context),
   }
 }
 

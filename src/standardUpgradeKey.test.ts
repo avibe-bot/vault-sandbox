@@ -389,6 +389,40 @@ describe("standardUpgradeKey cross-language vectors, seed-only HD codec, and 2-p
       slot: "local:ed25519",
     })
     expect(ed25519.verify(hexToBytes(res.signatures["local:ed25519"].signature), msg, hexToBytes(pkHex))).toBe(true)
+
+    // B6-1 (local ed25519): 1-byte ciphertext flip fails closed
+    const badEdCt = base64ToBytes(phase1.envelope.ciphertext)
+    badEdCt[0] ^= 0x01
+    const badEdEnv = { ...phase1.envelope, ciphertext: bytesToBase64(badEdCt) }
+    await expect(
+      verifyAndSignStagedUpgradeKey({
+        context: { ...parsedVerify.context, stagedEnvelopeSha256: computeStagedEnvelopeSha256(badEdEnv) },
+        stagedEnvelope: badEdEnv,
+        vmk,
+        activeWrapMeta: wrapMeta,
+      }),
+    ).rejects.toThrow()
+
+    // B6-2 (local ed25519): 1-byte canonical wrap_meta drift fails closed
+    const driftEdEnv = { ...phase1.envelope, wrap_meta: `${phase1.envelope.wrap_meta} ` }
+    expect(() =>
+      parseVerifyStandardUpgradeKeyPayload(
+        { context: parsedVerify.context, stagedEnvelope: driftEdEnv },
+        { origin: ORIGIN, hostname: HOSTNAME },
+      ),
+    ).toThrow(/digest does not match/)
+
+    // B6-3 (local ed25519): different Passkey root / VMK fails closed
+    const otherEdVmk = newVmk()
+    const otherEdWrap = await makeWrapMeta(otherEdVmk, 88)
+    await expect(
+      verifyAndSignStagedUpgradeKey({
+        context: parsedVerify.context,
+        stagedEnvelope: parsedVerify.stagedEnvelope,
+        vmk: otherEdVmk,
+        activeWrapMeta: otherEdWrap,
+      }),
+    ).rejects.toThrow(/root disagrees/)
   })
 
   it("completes 2-phase HD wallet upgrade (112B ciphertext, 20x5 pubkeys, multi-account 8-slot proof) and enforces B6 fault rejections", async () => {
@@ -596,6 +630,29 @@ describe("standardUpgradeKey cross-language vectors, seed-only HD codec, and 2-p
         slot: "local:ed25519",
       }),
     ).toThrow(/invalid secret name/)
+
+    // Reject invalid / non-allowlisted slot directly inside proof message builder (B1)
+    expect(() =>
+      buildKeyUpgradeProofMessage({
+        verifyChallengeId: "vfy_1",
+        secretId: "sec_1",
+        name: "VALID_KEY",
+        proofNonceHex: "aa".repeat(32),
+        actualEnvelopeSha256Hex: "bb".repeat(32),
+        slot: "hd:99:evm",
+      }),
+    ).toThrow(/invalid slot/)
+
+    // Pinned cross-language B2 stagedEnvelopeSha256 known-answer vector (UTF-8 wire strings, u32_be length-prefixed)
+    // Independently verifiable in Python via:
+    //   hashlib.sha256(b"".join(len(s.encode()).to_bytes(4,"big")+s.encode() for s in ("Y3Q=","bm9uY2U=","{\"v\":2}"))).hexdigest()
+    expect(
+      computeStagedEnvelopeSha256({
+        ciphertext: "Y3Q=",
+        nonce: "bm9uY2U=",
+        wrap_meta: '{"v":2}',
+      }),
+    ).toBe("5d30e109f2c9c455431ea1d0722e5bc3480eb82812a8987ee6906c466eb536b8")
 
     // Static source check: standardUpgradeKey.ts must NEVER touch cross-instance storage/IPC
     const source = readFileSync(new URL("./standardUpgradeKey.ts", import.meta.url), "utf8")
