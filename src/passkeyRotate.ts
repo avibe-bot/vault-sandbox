@@ -33,6 +33,7 @@ export const PASSKEY_ROTATE_VERIFY_PURPOSE = "vault-passkey-rotate-verify"
 export const PASSKEY_ROTATE_VERIFY_DOMAIN = "avibe:vault:passkey-rotate-verify:v1\n"
 export const PASSKEY_ROTATE_CONTEXT_SIG_DOMAIN = "avibe:vault:passkey-rotate-context:v1\n"
 export const PASSKEY_ROTATE_PROOF_DOMAIN = "avibe:vault:passkey-rotate-proof:v1"
+const PASSKEY_ROTATE_PROOF_KEY_INFO = "avibe:vault:passkey-rotate-proof-key:v1"
 export const PASSKEY_ROTATE_SESSION_TTL_MS = 5 * 60 * 1000
 export const PASSKEY_ROTATE_HANDOFF_TTL_MS = 30 * 1000
 
@@ -67,7 +68,6 @@ export type PasskeyRotateCreatePayload = {
   serverNonce: string
   vaultUserHandle: string
   authzRegistrationOptions: Record<string, unknown>
-  rootMetadata?: VaultRootMetadata
 }
 export type PasskeyRotateVerifyPayload = {
   context: PasskeyRotateVerifyContext
@@ -253,7 +253,11 @@ export async function computePasskeyRotateProofTag(
     return baseRoot(baseVmkWrapMeta(newWrapMeta), true)
   })
   const message = stableJson({ domain: PASSKEY_ROTATE_PROOF_DOMAIN, rotationId, serverNonce, newWrapMeta: canonicalNewBase })
-  const key = await crypto.subtle.importKey("raw", vmk, { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+  const material = await crypto.subtle.importKey("raw", vmk, "HKDF", false, ["deriveKey"])
+  const key = await crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: utf8.encode(PASSKEY_ROTATE_PROOF_KEY_INFO) },
+    material, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["sign"],
+  )
   return bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", key, utf8.encode(message))))
 }
 
@@ -327,12 +331,11 @@ export function parsePasskeyRotateAuthorizePayload(value: unknown, location: Pas
 
 export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCreatePayload {
   return checked(() => {
-    const p = exact(snapshot(value), ["rotationId", "serverNonce", "vaultUserHandle", "authzRegistrationOptions"], ["rootMetadata"])
+    const p = exact(snapshot(value), ["rotationId", "serverNonce", "vaultUserHandle", "authzRegistrationOptions"])
     text(p.rotationId, 128, TOKEN)
     text(p.serverNonce, 128, TOKEN)
     handleBytes(p.vaultUserHandle)
     object(p.authzRegistrationOptions)
-    if (p.rootMetadata !== undefined) rootMetadata(p.rootMetadata)
     return p as PasskeyRotateCreatePayload
   })
 }
@@ -426,6 +429,11 @@ type RotationSession = {
 let active: RotationSession | null = null
 let generation = 0
 
+/** Capture after the initial lock, before starting the Tap 1 WebAuthn request. */
+export function getPasskeyRotateGeneration(): number {
+  return generation
+}
+
 function destroy(session: RotationSession, reason: string): void {
   if (active === session) active = null
   clearTimeout(session.timer)
@@ -496,20 +504,9 @@ function distinctHandle(session: RotationSession, handle: string): void {
   }
 }
 
-function replacementMetadata(session: RotationSession, supplied?: VaultRootMetadata): VaultRootMetadata | null {
-  const existing = session.existingRootMeta
-  if (supplied === undefined) return existing
-  if (!existing) return checked(() => rootMetadata(supplied))
-  if (stableJson(checked(() => snapshot(supplied))) !== stableJson(existing)) {
-    throw new RpcError("root_metadata_immutable", "rotation must preserve existing root metadata")
-  }
-  return existing
-}
-
 /** Call before credentials.create: supplied WebAuthn user.id overrides the root scope. */
 export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCreatePayload, now?: number): void {
   const session = authorized(payload.rotationId, now)
-  replacementMetadata(session, payload.rootMetadata)
   distinctHandle(session, payload.vaultUserHandle)
   const options = payload.authzRegistrationOptions
   const webauthn = Object.hasOwn(options, "webauthn") ? object(options.webauthn) : options
@@ -517,7 +514,14 @@ export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCr
 }
 
 /** Tap 1. The caller owns the original WebAuthn PRF buffer and must wipe it too. */
-export async function beginAuthorizedRotationSession(input: PasskeyRotateAuthorizePayload & AssertionInput) {
+export async function beginAuthorizedRotationSession(
+  input: PasskeyRotateAuthorizePayload & AssertionInput & { expectedGeneration?: number },
+) {
+  // Reject late prompt results before copying the PRF or unwrapping any VMK.
+  // Once the slot is installed, assertCurrent fences every async continuation.
+  if (input.expectedGeneration !== undefined && input.expectedGeneration !== generation) {
+    throw new RpcError("authorization_cancelled", "passkey rotation cancelled", true)
+  }
   const now = input.now ?? Date.now()
   const { context, wrapMeta } = parsePasskeyRotateAuthorizePayload(
     { context: input.context, wrapMeta: input.wrapMeta }, sandboxLocation(input.context), now,
@@ -575,7 +579,9 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
     const credentialId = input.createdCredential.credentialId
     checked(() => base64(credentialId, 1, 1023))
     if (rpId !== session.rpId || credentialId === session.oldCredentialId) invalid("replacement credential or RP mismatch")
-    const metadata = replacementMetadata(session, input.rootMetadata)
+    // A stripped root is indistinguishable from a legacy root. Only re-seal
+    // pins authenticated by the original VMK, never ones supplied by the caller.
+    const metadata = session.existingRootMeta
     const factor = { kind: "passkey" as const, prfOutput, prfSalt, credentialId }
     const base = await buildWrapMeta(vmk, [factor])
     assertCurrent(session, now)

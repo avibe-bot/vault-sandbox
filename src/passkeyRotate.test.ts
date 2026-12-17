@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto"
+import { createHash, createHmac, hkdfSync } from "node:crypto"
 import { ed25519 } from "@noble/curves/ed25519.js"
 import { secp256k1 } from "@noble/curves/secp256k1.js"
 import { bytesToHex } from "@noble/curves/utils.js"
@@ -15,6 +15,7 @@ import {
   completeReplacementPasskeyCreation,
   computePasskeyRotateProofTag,
   getActivePasskeyRotateSessionSignal,
+  getPasskeyRotateGeneration,
   hasActivePasskeyRotateSession,
   parsePasskeyRotateAuthorizePayload,
   parsePasskeyRotateCreatePayload,
@@ -148,7 +149,10 @@ describe("passkey rotation canonical protocol", () => {
     expect(bytesToHex(passkeyRotateAuthorizeChallengeBytes(f.context))).toBe(sha("avibe:vault:passkey-rotate:v1\n" + unsigned(f.context)).toString("hex"))
     expect(bytesToHex(passkeyRotateVerifyChallengeBytes(proof.context))).toBe(sha("avibe:vault:passkey-rotate-verify:v1\n" + unsigned(proof.context)).toString("hex"))
     const message = stableJson({ domain: "avibe:vault:passkey-rotate-proof:v1", rotationId, serverNonce, newWrapMeta: newBase })
-    expect(tag1).toBe(createHmac("sha256", f.vmk).update(message).digest("hex"))
+    const proofKey = hkdfSync("sha256", f.vmk, new Uint8Array(0), "avibe:vault:passkey-rotate-proof-key:v1", 32)
+    expect(tag1).toBe(createHmac("sha256", new Uint8Array(proofKey)).update(message).digest("hex"))
+    expect(tag1).not.toBe(createHmac("sha256", f.vmk).update(message).digest("hex"))
+    expect((await verifyReplacementPasskeyProof(proof)).tag2).toBe(tag1)
     const compute = (raw: string, key = f.vmk) => computePasskeyRotateProofTag(key, { rotationId, serverNonce, newWrapMeta: raw })
     expect(await compute(stableJson(newBase))).toBe(tag1)
     await expect(compute(newWrapMeta, bytes(1, 31))).rejects.toThrow()
@@ -181,18 +185,21 @@ describe("passkey rotation canonical protocol", () => {
     expect(() => rootWrapMetaSha256(wrapMeta.replace("{", '{"__proto__":{},'))).toThrow()
   })
 
-  it("bounds handles and tokens, rejects unsafe registration options and malformed or ambiguous daemon pins", () => {
+  it("rejects the rootMetadata key even when it contains valid daemon verification keys", () => {
+    for (const rootMetadata of [metadata(), metadata(bytes(88)), null, undefined]) {
+      expect(() => parsePasskeyRotateCreatePayload({ ...createPayload(), rootMetadata })).toThrow(expect.objectContaining({ code: "invalid_payload" }))
+    }
+  })
+
+  it("bounds handles and tokens and rejects unsafe registration options", () => {
     const parse = (patch: Record<string, unknown>) => parsePasskeyRotateCreatePayload({ ...createPayload(), ...patch })
-    expect(parse({ rootMetadata: metadata() }).rootMetadata).toEqual(metadata())
+    expect(parse({})).toEqual(createPayload())
     expect(parse({ vaultUserHandle: url(b64(bytes(255, 64))) }).vaultUserHandle).toHaveLength(86)
     for (const patch of [
       { rotationId: "short" }, { serverNonce: "x".repeat(129) }, { serverNonce: "!".repeat(32) },
       { vaultUserHandle: "" }, { vaultUserHandle: "YR==" }, { vaultUserHandle: b64(bytes(0, 65)) },
       { authzRegistrationOptions: [] }, { authzRegistrationOptions: new Map() }, { authzRegistrationOptions: { x: new Date() } },
       { authzRegistrationOptions: JSON.parse('{"user":{"__proto__":{}}}') }, { authzRegistrationOptions: { constructor: 1 } },
-      { rootMetadata: { ...metadata(), extra: 1 } }, { rootMetadata: { daemon: { verificationKeys: [] } } },
-      { rootMetadata: { daemon: { verificationKeys: [...metadata().daemon.verificationKeys, ...metadata().daemon.verificationKeys] } } },
-      { rootMetadata: { daemon: { verificationKeys: [{ alg: "ed25519", keyId, publicKey: b64(bytes(0)) }] } } },
     ]) expect(() => parse(patch)).toThrow()
   })
 })
@@ -207,7 +214,7 @@ describe("one-for-one continuity", () => {
     assertWiped((await captured()).prf)
     const create = creation()
     assertReplacementPasskeyCreationAllowed(parsePasskeyRotateCreatePayload(createPayload()))
-    const result = await completeReplacementPasskeyCreation({ ...create, rootMetadata: metadata() })
+    const result = await completeReplacementPasskeyCreation(create)
     expect(Object.keys(result).sort()).toEqual(["newWrapMeta", "rotationId", "tag1"])
     const { newWrapMeta, tag1 } = result
     expect(hasActivePasskeyRotateSession()).toBe(false)
@@ -242,29 +249,44 @@ describe("one-for-one continuity", () => {
     vmk2.fill(0)
   })
 
-  it.each([true, false])("supports a legacy root with optional pin upgrade: %s", async upgrade => {
+  it("keeps legacy roots unpinned and proves continuity against the original DEK", async () => {
     const f = await fixture(false)
-    await beginAuthorizedRotationSession(f.begin())
-    const { tag1, newWrapMeta } = await completeReplacementPasskeyCreation({ ...creation(), ...(upgrade ? { rootMetadata: metadata() } : {}) })
-    expect(await vault.openRootMetadata(newWrapMeta, f.vmk)).toEqual(upgrade ? metadata() : null)
-    const proof = f.verify(newWrapMeta, undefined, upgrade)
+    const { tag1, newWrapMeta, proof } = await f.rotate()
+    expect(vault.parseWrapMeta(newWrapMeta)).not.toHaveProperty("root_meta")
+    expect(await vault.openRootMetadata(newWrapMeta, f.vmk)).toBeNull()
+    const dek = vi.spyOn(vault, "unwrapProtectedDek")
     expect((await verifyReplacementPasskeyProof(proof)).tag2).toBe(tag1)
-    if (!upgrade) {
-      sign(proof.context)
-      await expect(verifyReplacementPasskeyProof(proof)).rejects.toMatchObject({ code: "context_signature_invalid" })
-    }
+    expect(dek).toHaveBeenCalledOnce()
+    assertWiped(await dek.mock.results[0].value)
+    sign(proof.context)
+    await expect(verifyReplacementPasskeyProof(proof)).rejects.toMatchObject({ code: "context_signature_invalid" })
   })
 
-  it("refuses pin replacement, old user IDs (even aliases), old credentials and the wrong RP", async () => {
+  it("cannot install caller pins after stripping a modern root box, even bypassing the create parser", async () => {
+    const f = await fixture()
+    expect(await vault.openRootMetadata(f.wrapMeta, f.vmk)).toEqual(metadata())
+    const stripped = vault.parseWrapMeta(f.wrapMeta)
+    delete stripped.root_meta
+    const wrapMeta = JSON.stringify(stripped)
+    delete f.context.daemonSignature
+    f.context.oldRootSha256 = rootWrapMetaSha256(wrapMeta)
+    await beginAuthorizedRotationSession({ ...f.begin(), wrapMeta })
+    const injected = { ...creation(), rootMetadata: metadata(bytes(88)) }
+    const { newWrapMeta } = await completeReplacementPasskeyCreation(injected)
+    expect(vault.parseWrapMeta(newWrapMeta)).not.toHaveProperty("root_meta")
+    expect(await vault.openRootMetadata(newWrapMeta, f.vmk)).toBeNull()
+    expect(await vault.unwrapVmk(newWrapMeta, newPrf())).toEqual(f.vmk)
+  })
+
+  it("refuses old user IDs (even aliases), old credentials and the wrong RP", async () => {
     const f = await fixture()
     for (const [patch, code] of [
-      [{ rootMetadata: metadata(bytes(88)) }, "root_metadata_immutable"], [{ vaultUserHandle: oldHandle }, "rotation_user_handle_reused"],
+      [{ vaultUserHandle: oldHandle }, "rotation_user_handle_reused"],
       [{ vaultUserHandle: url(oldHandle) }, "rotation_user_handle_reused"], [{ createdCredential: oldFactor }, "invalid_payload"],
       [{ rpId: "other" }, "invalid_payload"], [{ rotationId: "another_rotation_123" }, "rotation_session_invalid"],
     ] as const) {
       await beginAuthorizedRotationSession(f.begin())
       const payload = createPayload()
-      expect(() => assertReplacementPasskeyCreationAllowed({ ...payload, rootMetadata: metadata(bytes(88)) })).toThrow(/preserve/)
       for (const id of [url(oldHandle), b64(bytes(17))]) {
         payload.authzRegistrationOptions.webauthn.user.id = id
         expect(() => assertReplacementPasskeyCreationAllowed(payload)).toThrow(/distinct/)
@@ -425,6 +447,27 @@ describe("bounded single-slot custody", () => {
     expect(signal.aborted).toBe(true)
     expect(hasActivePasskeyRotateSession()).toBe(false)
     assertWiped((await captured()).vmk)
+  })
+
+  it.each(["cancel", "lock", "unload", "commit", "root-switch"])("fences a late Tap 1 result after %s before unwrapping", async event => {
+    const f = await fixture()
+    const commit = () => commitUnlockedVmk({ vmk: f.vmk.slice(), wrapMeta: f.wrapMeta, freshSetup: false, scopeId: "test" })
+    if (event === "root-switch") commit()
+    const expectedGeneration = getPasskeyRotateGeneration()
+    const unwrap = vi.spyOn(vault, "unwrapVmk")
+    if (event === "cancel") cancelPasskeyRotateSession()
+    if (event === "lock") lockVault()
+    if (event === "unload") clearVaultOnUnload()
+    if (event === "commit") commit()
+    if (event === "root-switch") rememberWrapMeta((await fixture()).wrapMeta)
+    expect(getPasskeyRotateGeneration()).toBeGreaterThan(expectedGeneration)
+    await expect(beginAuthorizedRotationSession({ ...f.begin(), expectedGeneration })).rejects.toMatchObject({
+      code: "authorization_cancelled", retryable: true,
+    })
+    expect(unwrap).not.toHaveBeenCalled()
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+    await beginAuthorizedRotationSession({ ...f.begin(), expectedGeneration: getPasskeyRotateGeneration() })
+    expect(hasActivePasskeyRotateSession()).toBe(true)
   })
 
   it("does not revive or clear a newer authorization after cancellation during unwrap", async () => {
