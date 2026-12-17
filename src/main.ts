@@ -9,6 +9,7 @@ import {
   newVmk,
   openProtected,
   openRootMetadata,
+  parseWrapMeta,
   passkeyPrfSaltEntries,
   protectedRecordContextFromMetadata,
   protectRootMetadata,
@@ -25,10 +26,13 @@ import {
   currentFreshSetup,
   isVaultUnlockedForRoot,
   lockVault,
+  onVaultLifecycleReset,
   rememberWrapMeta,
   scopeIdFromVaultUserHandle,
+  scopeIdFromWrapMeta,
   setVaultStateEventSink,
   vaultStatus,
+  watchScopeLockBroadcast,
   withUnlockedVmk,
   type UnlockedVmkSession,
   type VaultOperationSnapshot,
@@ -36,10 +40,13 @@ import {
 } from "./vaultLifecycle"
 import {
   assertPasskeyPrf,
+  assertPasskeyPrfWithAssertion,
   confirmWithPasskeyUv,
   createPasskeyCredential,
+  createPasskeyCredentialWithPrf,
   isCrossOriginAncestorWebAuthnError,
   isWebAuthnCancellationError,
+  passkeyCreationOptions,
   produceAssertionCredential,
   rpId,
   type AuthzRegistration,
@@ -51,6 +58,7 @@ import {
   appendDynamic,
   hideCard,
   i18nText,
+  onExclusiveOperationStart,
   rawText,
   runExclusiveOperation,
   setUiEventSink,
@@ -150,6 +158,33 @@ import {
   standardUpgradeKeyAuthorizationCard,
   standardUpgradeKeyVerifyAuthorizationCard,
 } from "./standardUpgradeKeyUi"
+import {
+  PASSKEY_ROTATE_HANDOFF_TTL_MS,
+  assertReplacementPasskeyCreationAllowed,
+  beginAuthorizedRotationSession,
+  cancelPasskeyRotateSession,
+  completeReplacementPasskeyCreation,
+  getActivePasskeyRotateRemainingMs,
+  getActivePasskeyRotateSessionSignal,
+  getActivePasskeyRotateVaultHost,
+  getPasskeyRotateGeneration,
+  hasActivePasskeyRotateSession,
+  parsePasskeyRotateAuthorizePayload,
+  parsePasskeyRotateCreatePayload,
+  parsePasskeyRotateVerifyPayload,
+  passkeyRotateAuthorizeChallengeBytes,
+  passkeyRotateRemainingMs,
+  passkeyRotateVerifyChallengeBytes,
+  verifyReplacementPasskeyProof,
+  type PasskeyRotateAuthorizeContext,
+  type PasskeyRotateVerifyContext,
+} from "./passkeyRotate"
+import {
+  passkeyRotateAuthorizeCard,
+  passkeyRotateCreateCard,
+  passkeyRotateVerifyCard,
+  passkeyRotateWaitingSpec,
+} from "./passkeyRotateUi"
 import { assertRevealBinding, parseRevealBatch, REVEAL_MAX_FIELDS, type RevealFieldType } from "./revealRequest"
 import { presentSecretRows } from "./secretRows"
 import {
@@ -262,6 +297,30 @@ type StandardUpgradeKeyVerifyTopLevelAuthorizationRequest = {
   stagedEnvelope: ProtectedRecordEnvelope
 }
 
+type PasskeyRotateAuthorizeTopLevelAuthorizationRequest = {
+  kind: "passkey-rotate-authorize"
+  context: PasskeyRotateAuthorizeContext
+  wrapMeta: string
+  /** After Tap 1 approval, keep this popup open in waiting state for Tap 2. */
+  keepOpen?: true
+}
+
+type PasskeyRotateCreateTopLevelAuthorizationRequest = {
+  kind: "passkey-rotate-create"
+  rotationId: string
+  vaultHost: string
+  vaultUserHandle: string
+  authzRegistrationOptions: Record<string, unknown>
+  expiresAtMs: number
+}
+
+type PasskeyRotateVerifyTopLevelAuthorizationRequest = {
+  kind: "passkey-rotate-verify"
+  context: PasskeyRotateVerifyContext
+  stagedNewWrapMeta: string
+  sampleRecord: ProtectedRecordEnvelope & { name: string }
+}
+
 type TopLevelAuthorizationRequest =
   | LegacyTopLevelAuthorizationRequest
   | PolicyTopLevelAuthorizationRequest
@@ -269,6 +328,9 @@ type TopLevelAuthorizationRequest =
   | StandardUpgradeTopLevelAuthorizationRequest
   | StandardUpgradeKeyTopLevelAuthorizationRequest
   | StandardUpgradeKeyVerifyTopLevelAuthorizationRequest
+  | PasskeyRotateAuthorizeTopLevelAuthorizationRequest
+  | PasskeyRotateCreateTopLevelAuthorizationRequest
+  | PasskeyRotateVerifyTopLevelAuthorizationRequest
   | HdAuthorizationRequest
   | DisplayTopLevelAuthorizationRequest
 
@@ -277,6 +339,14 @@ type TopLevelAuthorizationResult =
   | { kind: "unlock"; prfOutput: string; prfSalt: string }
   | { kind: "assertion"; assertion: SerializedCredential }
   | { kind: "standard-upgrade-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
+  | { kind: "passkey-rotate-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
+  | {
+      kind: "passkey-rotate-created"
+      credentialId: string
+      registration: AuthzRegistration
+      prfOutput: string
+      prfSalt: string
+    }
   | { kind: "displayed" }
   | HdAuthorizationResult
 
@@ -587,6 +657,9 @@ type SerializedTopLevelAuthorizationRequest =
   | StandardUpgradeTopLevelAuthorizationRequest
   | StandardUpgradeKeyTopLevelAuthorizationRequest
   | StandardUpgradeKeyVerifyTopLevelAuthorizationRequest
+  | PasskeyRotateAuthorizeTopLevelAuthorizationRequest
+  | PasskeyRotateCreateTopLevelAuthorizationRequest
+  | PasskeyRotateVerifyTopLevelAuthorizationRequest
   | HdAuthorizationRequest
   | SerializedDisplayTopLevelAuthorizationRequest
 
@@ -706,6 +779,81 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
       stagedEnvelope: parsed.stagedEnvelope,
     }
   }
+  if (record.kind === "passkey-rotate-authorize") {
+    const allowedKeys = Object.hasOwn(record, "keepOpen") ? ["kind", "context", "wrapMeta", "keepOpen"] : ["kind", "context", "wrapMeta"]
+    if (Object.keys(record).length !== allowedKeys.length || !allowedKeys.every((key) => Object.hasOwn(record, key))) {
+      throw new RpcError("invalid_payload", "passkey rotate authorize request has unknown fields")
+    }
+    if (record.keepOpen !== undefined && record.keepOpen !== true) {
+      throw new RpcError("invalid_payload", "passkey rotate keepOpen is invalid")
+    }
+    const parsed = parsePasskeyRotateAuthorizePayload(
+      { context: record.context, wrapMeta: record.wrapMeta },
+      { origin: window.location.origin, hostname: window.location.hostname },
+    )
+    return {
+      kind: "passkey-rotate-authorize",
+      context: parsed.context,
+      wrapMeta: parsed.wrapMeta,
+      ...(record.keepOpen === true ? { keepOpen: true as const } : {}),
+    }
+  }
+  if (record.kind === "passkey-rotate-create") {
+    const expectedKeys = ["kind", "rotationId", "vaultHost", "vaultUserHandle", "authzRegistrationOptions", "expiresAtMs"]
+    if (Object.keys(record).length !== expectedKeys.length || !expectedKeys.every((key) => Object.hasOwn(record, key))) {
+      throw new RpcError("invalid_payload", "passkey rotate create request has unknown fields")
+    }
+    const vaultHost = requiredString(record.vaultHost, "vaultHost")
+    if (vaultHost.length > 256 || /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(vaultHost)) {
+      throw new RpcError("invalid_payload", "vaultHost is invalid")
+    }
+    if (typeof record.expiresAtMs !== "number" || !Number.isFinite(record.expiresAtMs)) {
+      throw new RpcError("invalid_payload", "expiresAtMs is invalid")
+    }
+    if (record.expiresAtMs <= Date.now()) {
+      throw new RpcError("context_expired", "passkey rotation expired", true)
+    }
+    const parsed = parsePasskeyRotateCreatePayload({
+      rotationId: record.rotationId,
+      serverNonce: "0".repeat(32),
+      vaultUserHandle: record.vaultUserHandle,
+      authzRegistrationOptions: record.authzRegistrationOptions,
+    })
+    try {
+      passkeyCreationOptions({
+        rpId: rpId(),
+        vaultUserHandle: parsed.vaultUserHandle,
+        displayName: "Avibe Vault",
+        authzCreationOptions: parsed.authzRegistrationOptions,
+      })
+    } catch {
+      throw new RpcError("invalid_payload", "passkey rotation registration options are invalid")
+    }
+    return {
+      kind: "passkey-rotate-create",
+      rotationId: parsed.rotationId,
+      vaultHost,
+      vaultUserHandle: parsed.vaultUserHandle,
+      authzRegistrationOptions: parsed.authzRegistrationOptions,
+      expiresAtMs: record.expiresAtMs,
+    }
+  }
+  if (record.kind === "passkey-rotate-verify") {
+    const expectedKeys = ["kind", "context", "stagedNewWrapMeta", "sampleRecord"]
+    if (Object.keys(record).length !== expectedKeys.length || !expectedKeys.every((key) => Object.hasOwn(record, key))) {
+      throw new RpcError("invalid_payload", "passkey rotate verify request has unknown fields")
+    }
+    const parsed = parsePasskeyRotateVerifyPayload(
+      { context: record.context, stagedNewWrapMeta: record.stagedNewWrapMeta, sampleRecord: record.sampleRecord },
+      { origin: window.location.origin, hostname: window.location.hostname },
+    )
+    return {
+      kind: "passkey-rotate-verify",
+      context: parsed.context,
+      stagedNewWrapMeta: parsed.stagedNewWrapMeta,
+      sampleRecord: parsed.sampleRecord,
+    }
+  }
   if (record.kind !== undefined) throw new RpcError("invalid_payload", "authorization request kind is invalid")
   const passkey = record.passkey
   if (passkey !== "none" && passkey !== "unlock" && passkey !== "uv") {
@@ -781,6 +929,44 @@ function validateTopLevelAuthorizationResult(
         prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
       }
     }
+    if (request.kind === "passkey-rotate-authorize" || request.kind === "passkey-rotate-verify") {
+      if (
+        record.kind !== "passkey-rotate-unlock" ||
+        !Object.hasOwn(record, "assertion") ||
+        !Object.hasOwn(record, "prfOutput") ||
+        !Object.hasOwn(record, "prfSalt") ||
+        Object.keys(record).length !== 4
+      ) {
+        throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+      }
+      return {
+        kind: "passkey-rotate-unlock",
+        assertion: record.assertion as SerializedCredential,
+        prfOutput: requiredString(record.prfOutput, "result.prfOutput"),
+        prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
+      }
+    }
+    if (request.kind === "passkey-rotate-create") {
+      if (
+        record.kind !== "passkey-rotate-created" ||
+        !Object.hasOwn(record, "credentialId") ||
+        !Object.hasOwn(record, "registration") ||
+        !Object.hasOwn(record, "prfOutput") ||
+        !Object.hasOwn(record, "prfSalt") ||
+        Object.keys(record).length !== 5 ||
+        typeof record.registration !== "object" ||
+        record.registration === null
+      ) {
+        throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+      }
+      return {
+        kind: "passkey-rotate-created",
+        credentialId: requiredString(record.credentialId, "result.credentialId"),
+        registration: record.registration as AuthzRegistration,
+        prfOutput: requiredString(record.prfOutput, "result.prfOutput"),
+        prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
+      }
+    }
     throw new RpcError("authorization_result_invalid", "authorization request kind is invalid")
   }
   if (record.kind === "confirmed") return { kind: "confirmed" }
@@ -816,17 +1002,25 @@ function requestTopLevelAuthorization(
 ): Promise<TopLevelAuthorizationResult> {
   const { onKeepOpen, knownTarget, onPosted } = options
   throwIfAborted(signal)
-  const keepOpen = Boolean(onKeepOpen) && !("kind" in request)
+  const keepOpen = Boolean(onKeepOpen) && (!("kind" in request) || request.kind === "passkey-rotate-authorize")
   const hd = "kind" in request && request.kind === "protected-hd-wallet" ? request : undefined
   const sr = "kind" in request && request.kind === "standard-reveal" ? request : undefined
   const su = "kind" in request && request.kind === "standard-upgrade" ? request : undefined
   const suk = "kind" in request && request.kind === "standard-upgrade-key" ? request : undefined
   const sukv = "kind" in request && request.kind === "standard-upgrade-key-verify" ? request : undefined
+  const pra = "kind" in request && request.kind === "passkey-rotate-authorize" ? request : undefined
+  const prc = "kind" in request && request.kind === "passkey-rotate-create" ? request : undefined
+  const prv = "kind" in request && request.kind === "passkey-rotate-verify" ? request : undefined
   if (hd) hdRemainingMs(hd)
   if (sr) standardRevealRemainingMs(sr.context)
   if (su) standardUpgradeRemainingMs(su.context)
   if (suk) standardUpgradeKeyRemainingMs(suk.context.expiresAt)
   if (sukv) standardUpgradeKeyRemainingMs(sukv.context.expiresAt, Date.now(), 330_000)
+  if (pra) passkeyRotateRemainingMs(pra.context.expiresAt)
+  if (prc && (!Number.isFinite(prc.expiresAtMs) || prc.expiresAtMs <= Date.now())) {
+    throw new RpcError("context_expired", "passkey rotation expired", true)
+  }
+  if (prv) passkeyRotateRemainingMs(prv.context.expiresAt)
   const id = preopenedId ?? randomId()
   const popupName = `avibe-vault-authorization-${id}`
 
@@ -864,12 +1058,16 @@ function requestTopLevelAuthorization(
         if (pairingTimer) clearTimeout(pairingTimer)
         pairingTimer = null
         try {
+          const outbound: TopLevelAuthorizationRequest =
+            keepOpen && (!("kind" in request) || request.kind === "passkey-rotate-authorize")
+              ? { ...request, keepOpen: true as const }
+              : request
           popup?.postMessage(
             {
               type: "authorization-request",
               build: BUILD,
               id,
-              request: serializeAuthorizationRequest(keepOpen && !("kind" in request) ? { ...request, keepOpen: true } : request),
+              request: serializeAuthorizationRequest(outbound),
             } satisfies AuthorizationChannelMessage,
             window.location.origin,
           )
@@ -953,7 +1151,13 @@ function requestTopLevelAuthorization(
               ? Math.min(AUTHORIZATION_WINDOW_TIMEOUT_MS, standardUpgradeKeyRemainingMs(suk.context.expiresAt))
               : sukv
                 ? Math.min(AUTHORIZATION_WINDOW_TIMEOUT_MS, standardUpgradeKeyRemainingMs(sukv.context.expiresAt, Date.now(), 330_000))
-                : AUTHORIZATION_WINDOW_TIMEOUT_MS,
+                : pra
+                  ? Math.min(AUTHORIZATION_WINDOW_TIMEOUT_MS, passkeyRotateRemainingMs(pra.context.expiresAt))
+                  : prc
+                    ? Math.min(AUTHORIZATION_WINDOW_TIMEOUT_MS, Math.max(1, prc.expiresAtMs - Date.now()))
+                    : prv
+                      ? Math.min(AUTHORIZATION_WINDOW_TIMEOUT_MS, passkeyRotateRemainingMs(prv.context.expiresAt))
+                      : AUTHORIZATION_WINDOW_TIMEOUT_MS,
     )
     if (signal) {
       if (signal.aborted) {
@@ -1451,7 +1655,8 @@ function throwIfAborted(signal?: AbortSignal): void {
 }
 
 function isIosLikeBrowser(): boolean {
-  const nav = window.navigator
+  const nav = window.navigator ?? globalThis.navigator
+  if (!nav) return false
   return /iP(?:hone|ad|od)/.test(nav.userAgent) || (nav.platform === "MacIntel" && nav.maxTouchPoints > 1)
 }
 
@@ -2569,6 +2774,489 @@ async function handleVerifyStandardUpgradeKey(payload: unknown, rpcContext: RpcR
   }
 }
 
+type PendingPasskeyRotateWindow = {
+  rotationId: string
+  handle: AuthorizationWindowHandle
+  timer: ReturnType<typeof setTimeout>
+  cleanup: () => void
+}
+
+let pendingPasskeyRotateWindow: PendingPasskeyRotateWindow | null = null
+let activePasskeyRotateFlight: AbortController | null = null
+let passkeyRotateScopeLockCleanup: (() => void) | null = null
+
+function releasePasskeyRotateScopeLockListener(): void {
+  const cleanup = passkeyRotateScopeLockCleanup
+  passkeyRotateScopeLockCleanup = null
+  cleanup?.()
+}
+
+function setPasskeyRotateScopeLockListener(scopeId: string): void {
+  releasePasskeyRotateScopeLockListener()
+  passkeyRotateScopeLockCleanup = watchScopeLockBroadcast(scopeId)
+}
+
+function beginPasskeyRotateFlight(): AbortController {
+  if (activePasskeyRotateFlight) {
+    activePasskeyRotateFlight.abort(new RpcError("authorization_cancelled", "passkey rotation superseded", true))
+  }
+  const controller = new AbortController()
+  activePasskeyRotateFlight = controller
+  return controller
+}
+
+function finishPasskeyRotateFlight(controller: AbortController): void {
+  if (activePasskeyRotateFlight === controller) {
+    activePasskeyRotateFlight = null
+  }
+}
+
+function abortActivePasskeyRotateFlight(reason: string): void {
+  const flight = activePasskeyRotateFlight
+  activePasskeyRotateFlight = null
+  flight?.abort(new RpcError("authorization_cancelled", reason, true))
+}
+
+function closePendingPasskeyRotateWindow(dismissPopup = true): void {
+  const pending = pendingPasskeyRotateWindow
+  pendingPasskeyRotateWindow = null
+  if (!pending) return
+  clearTimeout(pending.timer)
+  pending.cleanup()
+  if (dismissPopup) {
+    pending.handle.dismiss()
+    try {
+      if (!pending.handle.target.closed) pending.handle.target.close()
+    } catch {
+      // Popup may already be closed.
+    }
+  }
+}
+
+function abortPasskeyRotateFlow(reason = "passkey rotation cancelled"): void {
+  abortActivePasskeyRotateFlight(reason)
+  closePendingPasskeyRotateWindow(true)
+  releasePasskeyRotateScopeLockListener()
+  cancelPasskeyRotateSession(reason)
+}
+
+function setPendingPasskeyRotateWindow(rotationId: string, handle: AuthorizationWindowHandle): void {
+  closePendingPasskeyRotateWindow(true)
+  if (!handle.isOpen()) return
+  const sessionSignal = getActivePasskeyRotateSessionSignal(rotationId)
+  const onSessionAbort = (): void => closePendingPasskeyRotateWindow(true)
+  sessionSignal.addEventListener("abort", onSessionAbort, { once: true })
+  const timer = setTimeout(() => {
+    closePendingPasskeyRotateWindow(true)
+    releasePasskeyRotateScopeLockListener()
+    cancelPasskeyRotateSession("passkey rotation handoff timed out")
+  }, PASSKEY_ROTATE_HANDOFF_TTL_MS)
+  pendingPasskeyRotateWindow = {
+    rotationId,
+    handle,
+    timer,
+    cleanup: () => sessionSignal.removeEventListener("abort", onSessionAbort),
+  }
+}
+
+function claimPendingPasskeyRotateWindow(rotationId: string): AuthorizationWindowHandle | undefined {
+  const pending = pendingPasskeyRotateWindow
+  if (!pending) return undefined
+  if (pending.rotationId !== rotationId) {
+    closePendingPasskeyRotateWindow(true)
+    return undefined
+  }
+  pendingPasskeyRotateWindow = null
+  clearTimeout(pending.timer)
+  pending.cleanup()
+  return pending.handle
+}
+
+function assertLegacyRotateVaultHostMatchesParent(vaultHost: string): void {
+  const pinnedOrigin = server.getPinnedParentOrigin()
+  if (!pinnedOrigin) {
+    throw new RpcError("invalid_payload", "legacy root requires a pinned parent origin")
+  }
+  let pinnedHostname: string
+  try {
+    pinnedHostname = new URL(pinnedOrigin).hostname.toLowerCase()
+  } catch {
+    throw new RpcError("invalid_payload", "pinned parent origin is invalid")
+  }
+  if (vaultHost.toLowerCase() !== pinnedHostname) {
+    throw new RpcError("invalid_payload", "legacy root vaultHost does not match parent origin")
+  }
+}
+
+async function handleAuthorizePasskeyRotate(payload: unknown, rpcContext: RpcRequestContext) {
+  let keptWindow: AuthorizationWindowHandle | undefined
+  let flight: AbortController | undefined
+  try {
+    const parsed = parsePasskeyRotateAuthorizePayload(payload, {
+      origin: window.location.origin,
+      hostname: window.location.hostname,
+    })
+    if (parseWrapMeta(parsed.wrapMeta).root_meta === undefined) {
+      assertLegacyRotateVaultHostMatchesParent(parsed.context.vaultHost)
+    }
+
+    // Lock any existing cached VMK session FIRST before establishing custody so
+    // stale VMKs are cleared and pre-lock never aborts the new custody slot.
+    abortPasskeyRotateFlow("passkey rotation superseded")
+    clearAllStandardUpgradeSessions()
+    clearAllStandardUpgradeKeySessions()
+    lockVault({ broadcast: true, reason: "manual-lock" })
+
+    const expectedGeneration = getPasskeyRotateGeneration()
+    flight = beginPasskeyRotateFlight()
+    setPasskeyRotateScopeLockListener(scopeIdFromWrapMeta(parsed.wrapMeta))
+    const keepOpenOnTap1 = !isIosLikeBrowser()
+
+    let unlockResult: Extract<TopLevelAuthorizationResult, { kind: "passkey-rotate-unlock" }> | undefined
+    await runExclusiveOperation(
+      async (signal) => {
+        const merged = mergedAbortSignal([signal, flight!.signal])
+        try {
+          passkeyRotateRemainingMs(parsed.context.expiresAt)
+          const request: PasskeyRotateAuthorizeTopLevelAuthorizationRequest = {
+            kind: "passkey-rotate-authorize",
+            context: parsed.context,
+            wrapMeta: parsed.wrapMeta,
+          }
+          const activate = async (preopenedWindow?: string): Promise<void> => {
+            passkeyRotateRemainingMs(parsed.context.expiresAt)
+            const result = await requestTopLevelAuthorization(
+              request,
+              merged.signal,
+              preopenedWindow,
+              keepOpenOnTap1
+                ? {
+                    onKeepOpen: (handle) => {
+                      keptWindow?.dismiss()
+                      keptWindow = handle
+                    },
+                  }
+                : {},
+            )
+            if (merged.signal.aborted) throw operationAbortReason(merged.signal)
+            if (result.kind !== "passkey-rotate-unlock") {
+              throw new RpcError("authorization_result_invalid", "passkey rotation unlock result is missing")
+            }
+            unlockResult = result
+          }
+          const preopenedWindow = rpcContext.takeAuthorizationWindow()
+          if (preopenedWindow) {
+            await activate(preopenedWindow)
+            return
+          }
+          const card = passkeyRotateAuthorizeCard(parsed.context)
+          await confirmOperationInActiveSlot(
+            card,
+            merged.signal,
+            (target) =>
+              monitorConfirmSurface({
+                uiShowPending: hasPendingUiShow,
+                parentSurface: () => rpcContext.latestSurface(),
+                visibilityTarget: target,
+                requireParentSurface: true,
+              }),
+            () => activate(),
+          )
+        } finally {
+          merged.cleanup()
+        }
+      },
+      { preservePasskeyRotateCustody: true },
+    )
+
+    if (flight.signal.aborted) throw operationAbortReason(flight.signal)
+    if (!unlockResult) {
+      throw new RpcError("authorization_result_invalid", "passkey rotation unlock result is missing")
+    }
+    const prfOutput = base64ToBytes(unlockResult.prfOutput)
+    const prfSalt = base64ToBytes(unlockResult.prfSalt)
+    let authorized: Awaited<ReturnType<typeof beginAuthorizedRotationSession>>
+    try {
+      if (flight.signal.aborted) throw operationAbortReason(flight.signal)
+      authorized = await beginAuthorizedRotationSession({
+        context: parsed.context,
+        wrapMeta: parsed.wrapMeta,
+        assertion: unlockResult.assertion,
+        prfOutput,
+        prfSalt,
+        expectedGeneration,
+      })
+    } finally {
+      prfOutput.fill(0)
+      prfSalt.fill(0)
+    }
+
+    if (flight.signal.aborted) throw operationAbortReason(flight.signal)
+    const sessionSignal = getActivePasskeyRotateSessionSignal(parsed.context.rotationId)
+    sessionSignal.addEventListener("abort", () => releasePasskeyRotateScopeLockListener(), { once: true })
+
+    if (keptWindow) {
+      const handle = keptWindow
+      keptWindow = undefined
+      setPendingPasskeyRotateWindow(parsed.context.rotationId, handle)
+    }
+    return authorized
+  } catch (error) {
+    if (keptWindow) {
+      keptWindow.dismiss()
+      try { if (!keptWindow.target.closed) keptWindow.target.close() } catch { /* ignore */ }
+      keptWindow = undefined
+    }
+    if (flight && activePasskeyRotateFlight === flight) {
+      abortPasskeyRotateFlow("passkey rotation authorize failed")
+    }
+    throw rpcFailure(error, "passkey_rotate_authorize_failed")
+  } finally {
+    if (flight) finishPasskeyRotateFlight(flight)
+  }
+}
+
+async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcRequestContext) {
+  let parsed: ReturnType<typeof parsePasskeyRotateCreatePayload>
+  let verifiedVaultHost: string
+  let sessionSignal: AbortSignal
+  let expiresAtMs: number
+  let waitingHandle: AuthorizationWindowHandle | undefined
+  let completed = false
+
+  try {
+    parsed = parsePasskeyRotateCreatePayload(payload)
+    // Verify active session, non-expiry, and distinct vaultUserHandle +
+    // WebAuthn user.id BEFORE any credentials.create prompt.
+    assertReplacementPasskeyCreationAllowed(parsed)
+    verifiedVaultHost = getActivePasskeyRotateVaultHost(parsed.rotationId)
+    sessionSignal = getActivePasskeyRotateSessionSignal(parsed.rotationId)
+    expiresAtMs = Date.now() + getActivePasskeyRotateRemainingMs(parsed.rotationId)
+    waitingHandle = claimPendingPasskeyRotateWindow(parsed.rotationId)
+  } catch (error) {
+    abortPasskeyRotateFlow("passkey rotation create validation failed")
+    throw rpcFailure(error, "passkey_rotate_create_failed")
+  }
+
+  const flight = beginPasskeyRotateFlight()
+  let createdResult: Extract<TopLevelAuthorizationResult, { kind: "passkey-rotate-created" }> | undefined
+  try {
+    await runExclusiveOperation(
+      async (signal) => {
+        const merged = mergedAbortSignal([signal, sessionSignal, flight.signal])
+        try {
+          assertReplacementPasskeyCreationAllowed(parsed)
+          const request: PasskeyRotateCreateTopLevelAuthorizationRequest = {
+            kind: "passkey-rotate-create",
+            rotationId: parsed.rotationId,
+            vaultHost: verifiedVaultHost,
+            vaultUserHandle: parsed.vaultUserHandle,
+            authzRegistrationOptions: parsed.authzRegistrationOptions,
+            expiresAtMs,
+          }
+          const activate = async (preopenedWindow?: string, knownTarget?: Window): Promise<void> => {
+            assertReplacementPasskeyCreationAllowed(parsed)
+            let posted = false
+            try {
+              const result = await requestTopLevelAuthorization(request, merged.signal, preopenedWindow, {
+                knownTarget,
+                onPosted: () => {
+                  posted = true
+                },
+              })
+              if (merged.signal.aborted) throw operationAbortReason(merged.signal)
+              if (result.kind !== "passkey-rotate-created") {
+                throw new RpcError("authorization_result_invalid", "passkey rotation creation result is missing")
+              }
+              createdResult = result
+            } catch (error) {
+              if (knownTarget && !posted && isAuthorizationWindowClosed(error)) {
+                throw new Error("waiting-window-gone")
+              }
+              throw error
+            }
+          }
+
+          if (waitingHandle?.isOpen()) {
+            try {
+              await activate(waitingHandle.id, waitingHandle.target)
+              return
+            } catch (error) {
+              if (!(error instanceof Error && error.message === "waiting-window-gone")) throw error
+            }
+          }
+          const preopenedWindow = rpcContext.takeAuthorizationWindow()
+          if (preopenedWindow) {
+            await activate(preopenedWindow)
+            return
+          }
+          const card = passkeyRotateCreateCard(verifiedVaultHost)
+          await confirmOperationInActiveSlot(
+            card,
+            merged.signal,
+            (target) =>
+              monitorConfirmSurface({
+                uiShowPending: hasPendingUiShow,
+                parentSurface: () => rpcContext.latestSurface(),
+                visibilityTarget: target,
+                requireParentSurface: true,
+              }),
+            () => activate(),
+          )
+        } finally {
+          merged.cleanup()
+        }
+      },
+      { preservePasskeyRotateCustody: true },
+    )
+
+    if (flight.signal.aborted) throw operationAbortReason(flight.signal)
+    if (!createdResult) {
+      throw new RpcError("authorization_result_invalid", "passkey rotation creation result is missing")
+    }
+    const prfOutput = base64ToBytes(createdResult.prfOutput)
+    const prfSalt = base64ToBytes(createdResult.prfSalt)
+    try {
+      if (flight.signal.aborted) throw operationAbortReason(flight.signal)
+      const result = await completeReplacementPasskeyCreation({
+        rotationId: parsed.rotationId,
+        serverNonce: parsed.serverNonce,
+        vaultUserHandle: parsed.vaultUserHandle,
+        rpId: rpId(),
+        createdCredential: { credentialId: createdResult.credentialId },
+        prfOutput,
+        prfSalt,
+      })
+      // completeReplacementPasskeyCreation aborts sessionSignal even on success;
+      // do not treat that post-completion abort as an error.
+      completed = true
+      return {
+        rotationId: result.rotationId,
+        newWrapMeta: result.newWrapMeta,
+        registration: createdResult.registration,
+        tag1: result.tag1,
+      }
+    } finally {
+      prfOutput.fill(0)
+      prfSalt.fill(0)
+    }
+  } catch (error) {
+    if (!completed && activePasskeyRotateFlight === flight) {
+      abortPasskeyRotateFlow("passkey rotation create failed")
+    }
+    throw rpcFailure(error, "passkey_rotate_create_failed")
+  } finally {
+    finishPasskeyRotateFlight(flight)
+    if (waitingHandle) {
+      waitingHandle.dismiss()
+      try { if (!waitingHandle.target.closed) waitingHandle.target.close() } catch { /* ignore */ }
+    }
+    if (completed) {
+      releasePasskeyRotateScopeLockListener()
+      closePendingPasskeyRotateWindow(true)
+    }
+  }
+}
+
+async function handleVerifyReplacementPasskey(payload: unknown, rpcContext: RpcRequestContext) {
+  let flight: AbortController | undefined
+  try {
+    if (hasActivePasskeyRotateSession()) {
+      throw new RpcError("rotation_fresh_sandbox_required", "verify in a fresh sandbox")
+    }
+    const parsed = parsePasskeyRotateVerifyPayload(payload, {
+      origin: window.location.origin,
+      hostname: window.location.hostname,
+    })
+    if (parseWrapMeta(parsed.stagedNewWrapMeta).root_meta === undefined) {
+      assertLegacyRotateVaultHostMatchesParent(parsed.context.vaultHost)
+    }
+
+    // Lock any cached VMK so Tap 3 never relies on cached state and never leaves
+    // the new root unlocked prior to Avibe's /commit.
+    clearAllStandardUpgradeSessions()
+    clearAllStandardUpgradeKeySessions()
+    lockVault({ broadcast: true, reason: "manual-lock" })
+
+    flight = beginPasskeyRotateFlight()
+    let unlockResult: Extract<TopLevelAuthorizationResult, { kind: "passkey-rotate-unlock" }> | undefined
+    await runExclusiveOperation(
+      async (signal) => {
+        const merged = mergedAbortSignal([signal, flight!.signal])
+        try {
+          passkeyRotateRemainingMs(parsed.context.expiresAt)
+          const request: PasskeyRotateVerifyTopLevelAuthorizationRequest = {
+            kind: "passkey-rotate-verify",
+            context: parsed.context,
+            stagedNewWrapMeta: parsed.stagedNewWrapMeta,
+            sampleRecord: parsed.sampleRecord,
+          }
+          const activate = async (preopenedWindow?: string): Promise<void> => {
+            passkeyRotateRemainingMs(parsed.context.expiresAt)
+            const result = await requestTopLevelAuthorization(request, merged.signal, preopenedWindow)
+            if (merged.signal.aborted) throw operationAbortReason(merged.signal)
+            if (result.kind !== "passkey-rotate-unlock") {
+              throw new RpcError("authorization_result_invalid", "passkey rotation verification result is missing")
+            }
+            unlockResult = result
+          }
+          const preopenedWindow = rpcContext.takeAuthorizationWindow()
+          if (preopenedWindow) {
+            await activate(preopenedWindow)
+            return
+          }
+          const card = passkeyRotateVerifyCard(parsed.context)
+          await confirmOperationInActiveSlot(
+            card,
+            merged.signal,
+            (target) =>
+              monitorConfirmSurface({
+                uiShowPending: hasPendingUiShow,
+                parentSurface: () => rpcContext.latestSurface(),
+                visibilityTarget: target,
+                requireParentSurface: true,
+              }),
+            () => activate(),
+          )
+        } finally {
+          merged.cleanup()
+        }
+      },
+      { preservePasskeyRotateCustody: true },
+    )
+
+    if (flight.signal.aborted) throw operationAbortReason(flight.signal)
+    if (!unlockResult) {
+      throw new RpcError("authorization_result_invalid", "passkey rotation verification result is missing")
+    }
+    const prfOutput = base64ToBytes(unlockResult.prfOutput)
+    const prfSalt = base64ToBytes(unlockResult.prfSalt)
+    try {
+      if (flight.signal.aborted) throw operationAbortReason(flight.signal)
+      return await verifyReplacementPasskeyProof({
+        context: parsed.context,
+        stagedNewWrapMeta: parsed.stagedNewWrapMeta,
+        sampleRecord: parsed.sampleRecord,
+        assertion: unlockResult.assertion,
+        prfOutput,
+        prfSalt,
+      })
+    } finally {
+      prfOutput.fill(0)
+      prfSalt.fill(0)
+    }
+  } catch (error) {
+    throw rpcFailure(error, "passkey_rotate_verify_failed")
+  } finally {
+    if (flight) finishPasskeyRotateFlight(flight)
+  }
+}
+
+function handleCancelPasskeyRotate() {
+  abortPasskeyRotateFlow("passkey rotation cancelled")
+  return { ok: true }
+}
+
 async function handleDeleteAuthzAssertion(payload: unknown) {
   const request = deleteAuthzAssertionRequest(payload)
   try {
@@ -2731,6 +3419,8 @@ function authorizationTopLevelView(): void {
   let started = false
   // After a keepOpen approval: the one follow-up may come only from the same requester.
   let followUp = false
+  let followUpMode: "none" | "legacy" | "passkey-rotate" = "none"
+  let followUpRotationId: string | null = null
   let followUpTimer: ReturnType<typeof setTimeout> | null = null
   let readyTimer: ReturnType<typeof setInterval> | null = null
   const waitingHintTimer = setTimeout(() => setElementText(body, "authorize.waitingLong"), AUTHORIZATION_WINDOW_WAITING_HINT_MS)
@@ -2754,19 +3444,27 @@ function authorizationTopLevelView(): void {
     document.body.classList.add("setup-mode")
     const controller = new AbortController()
     const isFollowUp = followUp
-    // A follow-up is either a display or a passkey-free confirmation, and never
-    // keeps the window open again.
+    // A follow-up is strictly scoped: legacy keepOpen allows only protected-display
+    // or a passkey-free confirmation; passkey-rotate Tap 1 keepOpen allows only
+    // Tap 2 (passkey-rotate-create) for the exact same rotationId.
     const allowed = !isFollowUp
-      || ("kind" in request ? request.kind === "protected-display" : request.passkey === "none" && !request.keepOpen)
+      || (followUpMode === "passkey-rotate"
+        ? "kind" in request && request.kind === "passkey-rotate-create" && request.rotationId === followUpRotationId
+        : "kind" in request
+          ? request.kind === "protected-display"
+          : request.passkey === "none" && !request.keepOpen)
     if (!allowed) {
       reply({ type: "authorization-error", build: BUILD, id, code: "authorization_request_invalid", message: "authorization follow-up is not allowed", retryable: false })
       setTimeout(() => window.close(), 250)
       return
     }
-    const keepOpen = !isFollowUp && !("kind" in request) && request.keepOpen === true
+    const keepOpen = !isFollowUp
+      && (("kind" in request && request.kind === "passkey-rotate-authorize" && request.keepOpen === true)
+        || (!("kind" in request) && request.keepOpen === true))
     // Without a keepOpen approval this window takes no further message.
     if (!keepOpen) window.removeEventListener("message", onMessage)
     const fail = (error: unknown): void => {
+      window.removeEventListener("message", onMessage)
       const failure = rpcFailure(error, error instanceof Error && error.message === "operation-cancelled" ? "authorization_cancelled" : "authorization_failed")
       reply({
         type: "authorization-error", build: BUILD, id,
@@ -2792,21 +3490,38 @@ function authorizationTopLevelView(): void {
     }
     // Stay open on a neutral status and announce readiness to the same requester only.
     const awaitFollowUp = (): void => {
+      const rotateFollowUp = "kind" in request && request.kind === "passkey-rotate-authorize"
       followUp = true
+      followUpMode = rotateFollowUp ? "passkey-rotate" : "legacy"
+      followUpRotationId = rotateFollowUp ? request.context.rotationId : null
       started = false
-      const r = showCard("authorize.continuingTitle", !("kind" in request) ? request.prompt.subtitle : rawText(""))
-      r.body.classList.add("waiting")
-      setElementText(r.body, "authorize.continuing")
-      followUpTimer = setTimeout(() => {
-        // Nothing came: the requesting page is likely frozen behind this window.
-        // Closing lets it resume; it continues in a fresh window from a click.
-        started = true
-        if (readyTimer) clearInterval(readyTimer)
-        window.removeEventListener("message", onMessage)
-        r.body.classList.remove("waiting")
-        setElementText(r.body, "authorize.continueInAvibe")
-        setTimeout(() => window.close(), AUTHORIZATION_FOLLOW_UP_CLOSE_MS)
-      }, AUTHORIZATION_FOLLOW_UP_TIMEOUT_MS)
+      if (rotateFollowUp) {
+        const waiting = passkeyRotateWaitingSpec()
+        const r = showCard(waiting.title, waiting.subtitle)
+        r.body.classList.add("waiting")
+        setElementText(r.body, waiting.status)
+        followUpTimer = setTimeout(() => {
+          started = true
+          if (readyTimer) clearInterval(readyTimer)
+          window.removeEventListener("message", onMessage)
+          r.body.classList.remove("waiting")
+          window.close()
+        }, PASSKEY_ROTATE_HANDOFF_TTL_MS)
+      } else {
+        const r = showCard("authorize.continuingTitle", !("kind" in request) ? request.prompt.subtitle : rawText(""))
+        r.body.classList.add("waiting")
+        setElementText(r.body, "authorize.continuing")
+        followUpTimer = setTimeout(() => {
+          // Nothing came: the requesting page is likely frozen behind this window.
+          // Closing lets it resume; it continues in a fresh window from a click.
+          started = true
+          if (readyTimer) clearInterval(readyTimer)
+          window.removeEventListener("message", onMessage)
+          r.body.classList.remove("waiting")
+          setElementText(r.body, "authorize.continueInAvibe")
+          setTimeout(() => window.close(), AUTHORIZATION_FOLLOW_UP_CLOSE_MS)
+        }, AUTHORIZATION_FOLLOW_UP_TIMEOUT_MS)
+      }
       postReady()
       readyTimer = setInterval(postReady, 500)
     }
@@ -3054,6 +3769,179 @@ function authorizationTopLevelView(): void {
         )
         return
       }
+      if (request.kind === "passkey-rotate-authorize") {
+        let remaining: number
+        try {
+          remaining = passkeyRotateRemainingMs(request.context.expiresAt)
+        } catch (error) {
+          fail(error)
+          return
+        }
+        let unlockResult: TopLevelAuthorizationResult | undefined
+        const card = passkeyRotateAuthorizeCard(request.context, { hideCancel: window.self === window.top })
+        const abortOnUnload = (): void =>
+          controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
+        const expiryTimer = setTimeout(
+          () => controller.abort(new RpcError("context_expired", "passkey rotation expired", true)),
+          remaining,
+        )
+        window.addEventListener("pagehide", abortOnUnload, { once: true })
+        complete(
+          confirmOperationInActiveSlot(
+            card,
+            controller.signal,
+            (target) =>
+              monitorConfirmSurface({
+                uiShowPending: hasPendingUiShow,
+                visibilityTarget: target,
+                requireParentSurface: true,
+              }),
+            async () => {
+              const left = passkeyRotateRemainingMs(request.context.expiresAt)
+              const entries = passkeyPrfSaltEntries(request.wrapMeta)
+              const challenge = passkeyRotateAuthorizeChallengeBytes(request.context)
+              const prf = await assertPasskeyPrfWithAssertion(entries, rpId(), challenge, controller.signal, left)
+              try {
+                unlockResult = {
+                  kind: "passkey-rotate-unlock",
+                  assertion: prf.assertion,
+                  prfOutput: bytesToBase64(prf.prfOutput),
+                  prfSalt: bytesToBase64(prf.prfSalt),
+                }
+              } finally {
+                prf.prfOutput.fill(0)
+              }
+            },
+          ).finally(() => {
+            clearTimeout(expiryTimer)
+            window.removeEventListener("pagehide", abortOnUnload)
+          }),
+          () => {
+            if (!unlockResult) throw new RpcError("authorization_result_invalid", "passkey rotation unlock result is missing")
+            return unlockResult
+          },
+        )
+        return
+      }
+      if (request.kind === "passkey-rotate-create") {
+        const remaining = request.expiresAtMs - Date.now()
+        if (!Number.isFinite(remaining) || remaining <= 0) {
+          fail(new RpcError("context_expired", "passkey rotation expired", true))
+          return
+        }
+        let createdResult: TopLevelAuthorizationResult | undefined
+        const card = passkeyRotateCreateCard(request.vaultHost, { hideCancel: window.self === window.top })
+        const abortOnUnload = (): void =>
+          controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
+        const expiryTimer = setTimeout(
+          () => controller.abort(new RpcError("context_expired", "passkey rotation expired", true)),
+          remaining,
+        )
+        window.addEventListener("pagehide", abortOnUnload, { once: true })
+        complete(
+          confirmOperationInActiveSlot(
+            card,
+            controller.signal,
+            (target) =>
+              monitorConfirmSurface({
+                uiShowPending: hasPendingUiShow,
+                visibilityTarget: target,
+                requireParentSurface: true,
+              }),
+            async () => {
+              if (Date.now() >= request.expiresAtMs) {
+                throw new RpcError("context_expired", "passkey rotation expired", true)
+              }
+              const prfSalt = newPasskeyPrfSalt()
+              try {
+                const created = await createPasskeyCredentialWithPrf({
+                  rpId: rpId(),
+                  vaultUserHandle: request.vaultUserHandle,
+                  displayName: "Avibe Vault",
+                  authzCreationOptions: request.authzRegistrationOptions,
+                  prfSalt,
+                  abortSignal: controller.signal,
+                })
+                try {
+                  createdResult = {
+                    kind: "passkey-rotate-created",
+                    credentialId: created.credentialId,
+                    registration: created.authzRegistration,
+                    prfOutput: bytesToBase64(created.prfOutput),
+                    prfSalt: bytesToBase64(created.prfSalt),
+                  }
+                } finally {
+                  created.prfOutput.fill(0)
+                }
+              } finally {
+                prfSalt.fill(0)
+              }
+            },
+          ).finally(() => {
+            clearTimeout(expiryTimer)
+            window.removeEventListener("pagehide", abortOnUnload)
+          }),
+          () => {
+            if (!createdResult) throw new RpcError("authorization_result_invalid", "passkey rotation creation result is missing")
+            return createdResult
+          },
+        )
+        return
+      }
+      if (request.kind === "passkey-rotate-verify") {
+        let remaining: number
+        try {
+          remaining = passkeyRotateRemainingMs(request.context.expiresAt)
+        } catch (error) {
+          fail(error)
+          return
+        }
+        let unlockResult: TopLevelAuthorizationResult | undefined
+        const card = passkeyRotateVerifyCard(request.context, { hideCancel: window.self === window.top })
+        const abortOnUnload = (): void =>
+          controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
+        const expiryTimer = setTimeout(
+          () => controller.abort(new RpcError("context_expired", "passkey rotation expired", true)),
+          remaining,
+        )
+        window.addEventListener("pagehide", abortOnUnload, { once: true })
+        complete(
+          confirmOperationInActiveSlot(
+            card,
+            controller.signal,
+            (target) =>
+              monitorConfirmSurface({
+                uiShowPending: hasPendingUiShow,
+                visibilityTarget: target,
+                requireParentSurface: true,
+              }),
+            async () => {
+              const left = passkeyRotateRemainingMs(request.context.expiresAt)
+              const entries = passkeyPrfSaltEntries(request.stagedNewWrapMeta)
+              const challenge = passkeyRotateVerifyChallengeBytes(request.context)
+              const prf = await assertPasskeyPrfWithAssertion(entries, rpId(), challenge, controller.signal, left)
+              try {
+                unlockResult = {
+                  kind: "passkey-rotate-unlock",
+                  assertion: prf.assertion,
+                  prfOutput: bytesToBase64(prf.prfOutput),
+                  prfSalt: bytesToBase64(prf.prfSalt),
+                }
+              } finally {
+                prf.prfOutput.fill(0)
+              }
+            },
+          ).finally(() => {
+            clearTimeout(expiryTimer)
+            window.removeEventListener("pagehide", abortOnUnload)
+          }),
+          () => {
+            if (!unlockResult) throw new RpcError("authorization_result_invalid", "passkey rotation verification result is missing")
+            return unlockResult
+          },
+        )
+        return
+      }
       if (request.kind !== "signing-policy-downgrade") {
         fail(new RpcError("authorization_request_invalid", "authorization request kind is invalid"))
         return
@@ -3117,7 +4005,13 @@ function authorizationTopLevelView(): void {
     const message = event.data as AuthorizationChannelMessage | undefined
     if (!message || message.id !== id || !sameBuild(message.build)) return
     if (message.type === "authorization-dismiss") {
-      if (followUp && !started && event.source === requester) window.close()
+      if (followUp && !started && event.source === requester) {
+        started = true
+        if (readyTimer) clearInterval(readyTimer)
+        if (followUpTimer) clearTimeout(followUpTimer)
+        window.removeEventListener("message", onMessage)
+        window.close()
+      }
       return
     }
     if (message.type !== "authorization-request" || started) return
@@ -3206,6 +4100,7 @@ server.register("unlock", handleUnlock)
 server.register("lock", () => {
   clearAllStandardUpgradeSessions()
   clearAllStandardUpgradeKeySessions()
+  abortPasskeyRotateFlow("vault locked")
   const status = lockVault({ broadcast: true, reason: "manual-lock" })
   return { ...status, policy: currentVaultSessionPolicy() }
 })
@@ -3226,6 +4121,17 @@ server.register("authorizeStandardUpgradeKey", handleAuthorizeStandardUpgradeKey
 server.register("completeStandardUpgradeKey", handleCompleteStandardUpgradeKey)
 server.register("cancelStandardUpgradeKey", handleCancelStandardUpgradeKey)
 server.register("verifyStandardUpgradeKey", handleVerifyStandardUpgradeKey)
+server.register("authorizePasskeyRotate", handleAuthorizePasskeyRotate)
+server.register("createReplacementPasskey", handleCreateReplacementPasskey)
+server.register("verifyReplacementPasskey", handleVerifyReplacementPasskey)
+server.register("cancelPasskeyRotate", handleCancelPasskeyRotate)
+
+onVaultLifecycleReset(() => abortPasskeyRotateFlow("vault lifecycle reset"))
+onExclusiveOperationStart((options) => {
+  if (!options.preservePasskeyRotateCustody) {
+    abortPasskeyRotateFlow("superseded by another vault operation")
+  }
+})
 
 setVaultStateEventSink((event) => server.emit("vault.state", event))
 setUiEventSink((event) => server.emit(event))
@@ -3236,7 +4142,11 @@ server.start()
 window.addEventListener("pagehide", () => {
   clearAllStandardUpgradeSessions()
   clearAllStandardUpgradeKeySessions()
+  abortPasskeyRotateFlow("sandbox unloaded")
   clearVaultOnUnload()
+})
+window.addEventListener("beforeunload", () => {
+  abortPasskeyRotateFlow("passkey rotation interrupted by unload")
 })
 
 setupTopLevelView()

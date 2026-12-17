@@ -39,6 +39,7 @@ let vaultLockChannel: BroadcastChannel | null = null
 let vaultLockChannelName: string | null = null
 let vaultEpoch = 0
 const activeVmkCopies = new Set<AbortController>()
+const activeScopeLockSubscriptions = new Set<{ scopeId: string }>()
 let vaultOperationGeneration = 0
 let vaultStateEventSink: ((event: { state: VaultState; expiresAt?: number; reason: VaultStateReason }) => void) | null = null
 
@@ -95,6 +96,27 @@ function closeLockChannel(): void {
   vaultLockChannel?.close()
   vaultLockChannel = null
   vaultLockChannelName = null
+}
+
+/**
+ * Listen for cross-tab `lock` broadcasts for `scopeId` while non-VMK custody
+ * (such as Passkey Change Step 1) is held after this frame locked its own VMK.
+ * Reference-counted: closes the channel when no VMK, operation snapshot, or
+ * other scope subscription remains active.
+ */
+export function watchScopeLockBroadcast(scopeId: string): () => void {
+  const token = { scopeId }
+  activeScopeLockSubscriptions.add(token)
+  configureLockChannel(scopeId)
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    activeScopeLockSubscriptions.delete(token)
+    if (!sessionVault.vmk && activeOperationRoots.size === 0 && activeScopeLockSubscriptions.size === 0) {
+      closeLockChannel()
+    }
+  }
 }
 
 function normalizeScopeToken(value: string): string {
@@ -290,7 +312,7 @@ export function beginVaultOperationSnapshot(wrapMeta: string, options: VaultOper
       if (shouldClearUncommittedFreshRoot) {
         clearFreshSetupRoot()
       }
-      if (!sessionVault.vmk && activeOperationRoots.size === 0) closeLockChannel()
+      if (!sessionVault.vmk && activeOperationRoots.size === 0 && activeScopeLockSubscriptions.size === 0) closeLockChannel()
     },
   }
 }
@@ -313,7 +335,7 @@ function clearVmk(options: { preserveFreshSetupRoot?: boolean; preserveLockChann
   vaultLockExpiresAt = null
   vaultAutoLockOwner = null
   clearAutoLockTimer()
-  if (!options.preserveLockChannel) closeLockChannel()
+  if (!options.preserveLockChannel && activeScopeLockSubscriptions.size === 0) closeLockChannel()
   if (sessionVault.freshSetup && !options.preserveFreshSetupRoot) {
     clearFreshSetupRoot()
   }
@@ -563,6 +585,7 @@ export function clearVaultOnUnload(): void {
 }
 
 export function resetVaultSessionForTests(): void {
+  activeScopeLockSubscriptions.clear()
   clearVaultOnUnload()
   sessionVault.wrapMeta = null
   sessionVault.freshSetup = false

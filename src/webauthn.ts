@@ -149,9 +149,13 @@ function attestation(value: unknown): AttestationConveyancePreference | undefine
   return undefined
 }
 
-function extensions(value: unknown): AuthenticationExtensionsClientInputs {
+function extensions(value: unknown, prfSalt?: Uint8Array): AuthenticationExtensionsClientInputs {
   const record = asRecord(value) ?? {}
-  return { ...record, prf: asRecord(record.prf) ?? {} } as AuthenticationExtensionsClientInputs
+  const prf = asRecord(record.prf) ?? {}
+  return {
+    ...record,
+    prf: prfSalt ? { ...prf, eval: { first: bufferSource(prfSalt) } } : prf,
+  } as AuthenticationExtensionsClientInputs
 }
 
 export function rpId(): string {
@@ -163,6 +167,7 @@ export function passkeyCreationOptions(input: {
   vaultUserHandle: string
   displayName: string
   authzCreationOptions?: unknown
+  prfSalt?: Uint8Array
 }): CreationOptionsResult {
   const raw = input.authzCreationOptions === undefined ? undefined : suppliedOptionsRecord(input.authzCreationOptions)
   const json = raw && Object.prototype.hasOwnProperty.call(raw, "webauthn") ? suppliedOptionsRecord(raw.webauthn) : raw
@@ -185,7 +190,7 @@ export function passkeyCreationOptions(input: {
         challenge: randomChallenge(),
         pubKeyCredParams: pubKeyCredParams(undefined),
         authenticatorSelection: authenticatorSelection(undefined),
-        extensions: { prf: {} } as AuthenticationExtensionsClientInputs,
+        extensions: extensions(undefined, input.prfSalt),
       },
     }
   }
@@ -205,7 +210,7 @@ export function passkeyCreationOptions(input: {
       challenge: bytesFromUnknown(json.challenge),
       pubKeyCredParams: pubKeyCredParams(json.pubKeyCredParams),
       authenticatorSelection: authenticatorSelection(json.authenticatorSelection),
-      extensions: extensions(json.extensions),
+      extensions: extensions(json.extensions, input.prfSalt),
       ...(credentialDescriptors(json.excludeCredentials)
         ? { excludeCredentials: credentialDescriptors(json.excludeCredentials) }
         : {}),
@@ -442,4 +447,58 @@ export function createPasskeyCredential(input: {
         : {}),
     }
   })
+}
+
+/**
+ * Create a new Passkey credential and obtain its PRF output for `prfSalt`.
+ * Prefers WebAuthn L3 create-time PRF evaluation (single tap); if the
+ * authenticator reports PRF without create-time results, falls back to a PRF
+ * assertion for that exact new credential.
+ */
+export async function createPasskeyCredentialWithPrf(input: {
+  rpId: string
+  vaultUserHandle: string
+  displayName: string
+  authzCreationOptions: unknown
+  prfSalt: Uint8Array
+  abortSignal?: AbortSignal
+}): Promise<{
+  credentialId: string
+  authzRegistration: AuthzRegistration
+  prfOutput: Uint8Array
+  prfSalt: Uint8Array
+}> {
+  const { options, challengeId } = passkeyCreationOptions({
+    rpId: input.rpId,
+    vaultUserHandle: input.vaultUserHandle,
+    displayName: input.displayName,
+    authzCreationOptions: input.authzCreationOptions,
+    prfSalt: input.prfSalt,
+  })
+  const credential = (await navigator.credentials.create({
+    publicKey: options,
+    ...(input.abortSignal ? { signal: input.abortSignal } : {}),
+  })) as PublicKeyCredential | null
+  if (!credential) throw new Error("passkey-cancelled")
+  const credentialId = bytesToBase64(credential.rawId)
+  const serialized = serializeAttestationCredential(credential)
+  const authzRegistration: AuthzRegistration = challengeId
+    ? { challenge_id: challengeId, credential: serialized }
+    : serialized
+  const ext = typeof credential.getClientExtensionResults === "function"
+    ? (credential.getClientExtensionResults() as
+        | { prf?: { enabled?: boolean; results?: { first?: ArrayBuffer | ArrayBufferView | ArrayLike<number> } } }
+        | undefined)
+    : undefined
+  const first = ext?.prf?.results?.first
+  if (first) {
+    const prfOutput = copyBytes(first, "passkey PRF output")
+    if (prfOutput.byteLength === 0) throw new Error("passkey-prf-unavailable")
+    return { credentialId, authzRegistration, prfOutput, prfSalt: input.prfSalt }
+  }
+  if (ext?.prf?.enabled === false) {
+    throw new Error("passkey-prf-unavailable")
+  }
+  const prf = await assertPasskeyPrf([{ credentialId, prfSalt: input.prfSalt }], input.rpId, input.abortSignal)
+  return { credentialId, authzRegistration, prfOutput: prf.prfOutput, prfSalt: prf.prfSalt }
 }

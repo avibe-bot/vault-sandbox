@@ -9,6 +9,7 @@ import { renderSigningReview, type SigningReview } from "./signingReview"
 import { renderStandardRevealTarget } from "./standardRevealUi"
 import { renderStandardUpgradeTarget } from "./standardUpgradeUi"
 import { renderStandardUpgradeKeyTarget, type StandardUpgradeKeyCardFacts } from "./standardUpgradeKeyUi"
+import { renderPasskeyRotateTarget, type PasskeyRotateCardFacts } from "./passkeyRotateUi"
 import type { PolicyDowngradeContext } from "./signingPolicyDowngrade"
 import type { StandardRevealContext } from "./standardReveal"
 import type { StandardUpgradeContext } from "./standardUpgrade"
@@ -208,7 +209,17 @@ export function status(text: TextSpec = rawText("")): HTMLParagraphElement {
   return el
 }
 
+export type ExclusiveOperationOptions = {
+  preservePasskeyRotateCustody?: boolean
+}
+
 let activeOperation: AbortController | null = null
+const exclusiveOperationStartListeners = new Set<(options: ExclusiveOperationOptions) => void>()
+
+export function onExclusiveOperationStart(listener: (options: ExclusiveOperationOptions) => void): () => void {
+  exclusiveOperationStartListeners.add(listener)
+  return () => exclusiveOperationStartListeners.delete(listener)
+}
 
 function operationSupersededError(): Error {
   return new Error("operation-superseded")
@@ -220,7 +231,11 @@ function abortReason(signal: AbortSignal): Error {
 }
 
 
-export function runExclusiveOperation<T>(executor: (signal: AbortSignal) => Promise<T> | T): Promise<T> {
+export function runExclusiveOperation<T>(
+  executor: (signal: AbortSignal) => Promise<T> | T,
+  options: ExclusiveOperationOptions = {},
+): Promise<T> {
+  for (const listener of exclusiveOperationStartListeners) listener(options)
   activeOperation?.abort(operationSupersededError())
   const controller = new AbortController()
   activeOperation = controller
@@ -245,6 +260,8 @@ export function confirmOperationInActiveSlot(
     standardUpgrade?: StandardUpgradeContext
     /** Minimal Standard-to-Protected signing key / wallet target (Step 1 or Step 2). */
     standardUpgradeKey?: StandardUpgradeKeyCardFacts
+    /** Compact Passkey Change card (Tap 1, Tap 2, or Tap 3). */
+    passkeyRotate?: PasskeyRotateCardFacts
     /** Compact card sizing for minimal single-purpose prompts. */
     compact?: boolean
     /** Omit the secondary Cancel button when the window chrome provides dismissal. */
@@ -272,6 +289,8 @@ export function confirmOperationInActiveSlot(
     renderStandardUpgradeTarget(r.body, input.standardUpgrade)
   } else if (input.standardUpgradeKey) {
     renderStandardUpgradeKeyTarget(r.body, input.standardUpgradeKey)
+  } else if (input.passkeyRotate) {
+    renderPasskeyRotateTarget(r.body, input.passkeyRotate)
   } else if (input.policyDowngrade) {
     renderPolicyDowngradeReview(r.body, input.policyDowngrade)
   } else if (input.review) {
