@@ -263,6 +263,12 @@ function assertFresh(expires: number, now = Date.now()): void {
   }
 }
 
+export function passkeyRotateRemainingMs(expiresAt: string, now = Date.now(), maxMs = PASSKEY_ROTATE_SESSION_TTL_MS): number {
+  const expiry = Date.parse(expiresAt)
+  assertFresh(expiry, now)
+  return Math.min(maxMs, expiry - now)
+}
+
 function parseContext(value: unknown, location: PasskeyRotateLocation, purpose: SignedContext["purpose"], now: number): SignedContext {
   const c = exact(snapshot(value), [
     "v", "purpose", "rotationId", "challengeId", "nonce", "expiresAt", "rpId", "origin", "vaultHost", "protectedCount", "oldRootSha256",
@@ -406,6 +412,7 @@ async function authenticatedMetadata(context: SignedContext, wrapMeta: string, v
 type RotationSession = {
   rotationId: string
   rpId: string
+  vaultHost: string
   oldCredentialId: string
   oldVaultUserHandle?: string
   oldUserId: string | null
@@ -465,6 +472,15 @@ export function getActivePasskeyRotateSessionSignal(rotationId: string): AbortSi
   return authorized(rotationId).controller.signal
 }
 
+export function getActivePasskeyRotateVaultHost(rotationId: string, now?: number): string {
+  return authorized(rotationId, now).vaultHost
+}
+
+export function getActivePasskeyRotateRemainingMs(rotationId: string, now = Date.now()): number {
+  const session = authorized(rotationId, now)
+  return Math.max(1, session.expiresAtMs - now)
+}
+
 function distinctHandle(session: RotationSession, handle: string): void {
   const next = checked(() => handleBytes(handle))
   const old = session.oldVaultUserHandle
@@ -510,7 +526,7 @@ export async function beginAuthorizedRotationSession(input: PasskeyRotateAuthori
   const oldCredentialId = meta.copies[0].credential_id!
   const assertion = validateAssertion(input.assertion, context, oldCredentialId)
   const session: RotationSession = {
-    rotationId: context.rotationId, rpId: context.rpId, oldCredentialId,
+    rotationId: context.rotationId, rpId: context.rpId, vaultHost: context.vaultHost, oldCredentialId,
     oldVaultUserHandle: meta.vault_user_handle, oldUserId: assertion.response.userHandle as string | null,
     oldVmk: null, existingRootMeta: null, phase: "authorizing", controller: new AbortController(),
     expiresAtMs: Math.min(now + PASSKEY_ROTATE_SESSION_TTL_MS, Date.parse(context.expiresAt)),

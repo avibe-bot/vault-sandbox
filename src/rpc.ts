@@ -40,6 +40,10 @@ export type SandboxOperation =
   | "completeStandardUpgradeKey"
   | "cancelStandardUpgradeKey"
   | "verifyStandardUpgradeKey"
+  | "authorizePasskeyRotate"
+  | "createReplacementPasskey"
+  | "verifyReplacementPasskey"
+  | "cancelPasskeyRotate"
 
 export type AppearanceLocale = "en" | "zh"
 export type AppearanceTheme = "light" | "dark"
@@ -165,6 +169,10 @@ export class RpcServer {
 
   register(op: SandboxOperation, handler: OperationHandler): void {
     this.handlers.set(op, handler)
+  }
+
+  getPinnedParentOrigin(): string | null {
+    return this.pinnedParentOrigin
   }
 
   emit(event: RpcEvent["event"], payload?: unknown): void {
