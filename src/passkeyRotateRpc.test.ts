@@ -32,13 +32,14 @@ import {
   sealProtected,
   unpackProtectedRecord,
   unwrapVmk,
+  verifyDaemonBindingSignature,
   withRootMetadata,
   withWrapMetaMetadata,
   type ProtectedRecordContext,
   type ProtectedRecordEnvelope,
   type VaultRootMetadata,
 } from "./vaultCrypto"
-import { commitUnlockedVmk, resetVaultSessionForTests, scopeIdFromVaultUserHandle } from "./vaultLifecycle"
+import { commitUnlockedVmk, resetVaultSessionForTests, scopeIdFromVaultUserHandle, scopeIdFromWrapMeta } from "./vaultLifecycle"
 import type { AuthzRegistration, SerializedCredential } from "./webauthn"
 
 const sandboxOrigin = "https://sandbox.avibe.bot"
@@ -97,6 +98,47 @@ let decodePopupRequest!: (value: unknown) => unknown
 let openedPopups: PopupMock[] = []
 let inSlotLauncherCalls: Array<{ title: unknown; subtitle: unknown; passkeyRotate?: unknown }> = []
 let simulateTap1PopupCloseImmediately = false
+let deferredTap1Approvals: Array<() => void> = []
+let holdTap1Approval = false
+
+class FakeBroadcastChannel {
+  static channels = new Map<string, Set<FakeBroadcastChannel>>()
+  readonly name: string
+  onmessage: ((event: MessageEvent) => void) | null = null
+  closed = false
+
+  constructor(name: string) {
+    this.name = name
+    let set = FakeBroadcastChannel.channels.get(name)
+    if (!set) {
+      set = new Set()
+      FakeBroadcastChannel.channels.set(name, set)
+    }
+    set.add(this)
+  }
+
+  postMessage(data: unknown): void {
+    if (this.closed) return
+    const peers = FakeBroadcastChannel.channels.get(this.name)
+    if (!peers) return
+    for (const peer of Array.from(peers)) {
+      if (peer === this || peer.closed) continue
+      peer.onmessage?.({ data } as MessageEvent)
+    }
+  }
+
+  close(): void {
+    this.closed = true
+    FakeBroadcastChannel.channels.get(this.name)?.delete(this)
+  }
+
+  static reset(): void {
+    for (const set of FakeBroadcastChannel.channels.values()) {
+      for (const ch of set) ch.closed = true
+    }
+    FakeBroadcastChannel.channels.clear()
+  }
+}
 
 vi.mock("./operationUi", async (original) => {
   const actual = await original<typeof import("./operationUi")>()
@@ -254,7 +296,7 @@ const fakeWindow = {
             prfOutput: bytesToBase64(oldPrfOutput),
             prfSalt: bytesToBase64(oldPrfSalt),
           }
-          queueMicrotask(() => {
+          const approve = () => {
             dispatch(sandboxOrigin, popup, { type: "authorization-approved", build: BUILD, id, result })
             if (request.keepOpen) {
               if (simulateTap1PopupCloseImmediately) {
@@ -264,8 +306,15 @@ const fakeWindow = {
                   if (!popup.closed) dispatch(sandboxOrigin, popup, { type: "authorization-ready", build: BUILD, id })
                 }, 20)
               }
+            } else {
+              popup.close()
             }
-          })
+          }
+          if (holdTap1Approval) {
+            deferredTap1Approvals.push(approve)
+          } else {
+            queueMicrotask(approve)
+          }
           return
         }
 
@@ -376,11 +425,15 @@ beforeAll(async () => {
   modernWrapMeta = withRootMetadata(legacyWrapMeta, await protectRootMetadata(testVmk, daemonRootMeta, legacyWrapMeta))
 
   vi.stubGlobal("window", fakeWindow)
+  vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel)
   vi.stubGlobal("document", {
     body: { classList: { add: vi.fn(), remove: vi.fn() } },
     documentElement: { getAttribute: () => "dark", setAttribute: vi.fn() },
   })
   vi.stubGlobal("navigator", {
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    platform: "MacIntel",
+    maxTouchPoints: 0,
     locks: { request: async (_name: string, _options: unknown, operation: () => unknown) => operation() },
   })
   const mainMod = await import("./main")
@@ -410,6 +463,15 @@ beforeEach(async () => {
   openedPopups = []
   inSlotLauncherCalls = []
   simulateTap1PopupCloseImmediately = false
+  holdTap1Approval = false
+  deferredTap1Approvals = []
+  FakeBroadcastChannel.reset()
+  vi.stubGlobal("navigator", {
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    platform: "MacIntel",
+    maxTouchPoints: 0,
+    locks: { request: async (_name: string, _options: unknown, operation: () => unknown) => operation() },
+  })
   vi.setSystemTime(new Date("2026-12-17T10:00:00.000Z"))
   await rpc("cancelPasskeyRotate", {})
   await rpc("lock", {})
@@ -520,7 +582,7 @@ describe("Passkey Change (1-for-1 Rotation) RPC end-to-end", () => {
     unwrappedNewVmk.fill(0)
   })
 
-  it("supports pre-v3.2.6 legacy roots (sealed on Tap 2 -> verified on Tap 3) and rejects mismatched vaultHost", async () => {
+  it("supports pre-v3.2.6 unpinned legacy roots (stays unpinned on Tap 2 -> verified on Tap 3), rejects caller-supplied rootMetadata, and blocks root_meta strip downgrade (F1 probe)", async () => {
     // Reject Tap 1 if legacy root's vaultHost does not match pinned parent origin hostname
     const badTap1 = await rpc("authorizePasskeyRotate", {
       context: makeAuthorizeContext(legacyWrapMeta, { signed: false, vaultHost: "evil.example.com" }),
@@ -539,37 +601,37 @@ describe("Passkey Change (1-for-1 Rotation) RPC end-to-end", () => {
     })
     expect(tap1.ok).toBe(true)
 
-    // Tap 2 upgrades legacy root by sealing rootMetadata
-    const tap2Promise = rpc("createReplacementPasskey", {
+    // Option A: passing caller-supplied rootMetadata in createReplacementPasskey MUST fail with invalid_payload
+    const attackerPriv = new Uint8Array(32).fill(0xee)
+    const attackerRootMeta: VaultRootMetadata = {
+      daemon: {
+        verificationKeys: [
+          { keyId: "attacker-key", alg: "ed25519", publicKey: bytesToBase64(ed25519.getPublicKey(attackerPriv)) },
+        ],
+      },
+    }
+    const rejectPin = await rpc("createReplacementPasskey", {
       rotationId,
       serverNonce,
       vaultUserHandle: newHandle,
       authzRegistrationOptions: makeRegistrationOptions(newHandle),
-      rootMetadata: daemonRootMeta,
+      rootMetadata: attackerRootMeta,
     })
-    await vi.advanceTimersByTimeAsync(25)
-    const tap2 = await tap2Promise
-    expect(tap2.ok).toBe(true)
-    const { newWrapMeta, tag1 } = tap2.result as { newWrapMeta: string; tag1: string }
-    expect(await openRootMetadata(newWrapMeta, testVmk)).toEqual(daemonRootMeta)
+    expect(rejectPin.ok).toBe(false)
+    expect(rejectPin.error?.code).toBe("invalid_payload")
+    expect(openedPopups[0].requests.map((r) => r.kind)).toEqual(["passkey-rotate-authorize"]) // Never prompted Tap 2!
+    expect(hasActivePasskeyRotateSession()).toBe(false)
 
-    // Tap 3 verifies the newly sealed rootMetadata + daemonSignature
-    const sampleRecord = await makeSampleRecord(legacyWrapMeta, { name: "LEGACY_SECRET", kind: "static" }, utf8.encode("legacy-val"))
-    const tap3 = await rpc("verifyReplacementPasskey", {
-      context: makeVerifyContext(legacyWrapMeta, newWrapMeta, { signed: true, vaultHost: parentHost, rotationId, serverNonce }),
-      stagedNewWrapMeta: newWrapMeta,
-      sampleRecord,
-    })
-    expect(tap3.ok).toBe(true)
-    expect((tap3.result as { tag2: string }).tag2).toBe(tag1)
-
-    // Also test legacy staying legacy (no rootMetadata supplied on Tap 2): Tap 3 rejects mismatched vaultHost
+    // F1 probe: stripping root_meta from a modern root yields ONLY an unpinned newWrapMeta (zero signing authority)
+    const strippedModernObj = JSON.parse(modernWrapMeta) as Record<string, unknown>
+    delete strippedModernObj.root_meta
+    const strippedModernWrap = JSON.stringify(strippedModernObj)
     const rot2 = "rotation_legacy_stay_1234"
     const nonce2 = "server_nonce_legacy_stay_12345"
     expect(
       (await rpc("authorizePasskeyRotate", {
-        context: makeAuthorizeContext(legacyWrapMeta, { signed: false, vaultHost: parentHost, rotationId: rot2 }),
-        wrapMeta: legacyWrapMeta,
+        context: makeAuthorizeContext(strippedModernWrap, { signed: false, vaultHost: parentHost, rotationId: rot2 }),
+        wrapMeta: strippedModernWrap,
       })).ok,
     ).toBe(true)
     const tap2StayPromise = rpc("createReplacementPasskey", {
@@ -581,15 +643,36 @@ describe("Passkey Change (1-for-1 Rotation) RPC end-to-end", () => {
     await vi.advanceTimersByTimeAsync(25)
     const tap2Stay = await tap2StayPromise
     expect(tap2Stay.ok).toBe(true)
-    const stayNewWrapMeta = (tap2Stay.result as { newWrapMeta: string }).newWrapMeta
+    const { newWrapMeta: stayNewWrapMeta, tag1: stayTag1 } = tap2Stay.result as { newWrapMeta: string; tag1: string }
+    // New wrap stays strictly unpinned: openRootMetadata returns null and verifyDaemonBindingSignature fails closed!
+    const reopenedMeta = await openRootMetadata(stayNewWrapMeta, testVmk)
+    expect(reopenedMeta).toBeNull()
+    expect(() =>
+      verifyDaemonBindingSignature({
+        rootMetadata: reopenedMeta,
+        keyId: "attacker-key",
+        signature: bytesToBase64(ed25519.sign(utf8.encode("forged"), attackerPriv)),
+        message: "forged",
+      }),
+    ).toThrow()
 
+    // Tap 3 rejects mismatched vaultHost on unpinned root, and succeeds with real DEK continuity on matching host
+    const sampleRecord = await makeSampleRecord(legacyWrapMeta, { name: "LEGACY_SECRET", kind: "static" }, utf8.encode("legacy-val"))
     const badTap3 = await rpc("verifyReplacementPasskey", {
-      context: makeVerifyContext(legacyWrapMeta, stayNewWrapMeta, { signed: false, vaultHost: "spoofed.avibe.bot", rotationId: rot2, serverNonce: nonce2 }),
+      context: makeVerifyContext(strippedModernWrap, stayNewWrapMeta, { signed: false, vaultHost: "spoofed.avibe.bot", rotationId: rot2, serverNonce: nonce2 }),
       stagedNewWrapMeta: stayNewWrapMeta,
       sampleRecord,
     })
     expect(badTap3.ok).toBe(false)
     expect(badTap3.error?.code).toBe("invalid_payload")
+
+    const goodTap3 = await rpc("verifyReplacementPasskey", {
+      context: makeVerifyContext(strippedModernWrap, stayNewWrapMeta, { signed: false, vaultHost: parentHost, rotationId: rot2, serverNonce: nonce2 }),
+      stagedNewWrapMeta: stayNewWrapMeta,
+      sampleRecord,
+    })
+    expect(goodTap3.ok).toBe(true)
+    expect((goodTap3.result as { tag2: string }).tag2).toBe(stayTag1)
   })
 
   it("closes waiting popup and cancels custody cleanly on 30s handoff timeout", async () => {
@@ -877,5 +960,164 @@ describe("Passkey Change (1-for-1 Rotation) RPC end-to-end", () => {
     expect(inSlotLauncherCalls).toHaveLength(0)
     expect(preopenedPopup.requests.map((r) => r.kind)).toEqual(["passkey-rotate-authorize", "passkey-rotate-create"])
     expect(preopenedPopup.closed).toBe(true)
+  })
+
+  it("beforeunload cancels active rotation & waiting popup WITHOUT locking an ordinary unlocked vault (Product Condition #1)", async () => {
+    // Ordinary unlocked vault MUST survive beforeunload (downloads, avibe://, mailto:, cancelled prompts)
+    commitUnlockedVmk({
+      vmk: new Uint8Array(testVmk),
+      wrapMeta: modernWrapMeta,
+      freshSetup: false,
+      scopeId: scopeIdFromVaultUserHandle(oldHandle),
+    })
+    const begunUpgrade = await rpc("beginStandardUpgrade", {})
+    expect(begunUpgrade.ok).toBe(true)
+
+    messages.dispatchEvent(new Event("beforeunload"))
+    expect(((await rpc("status", { wrapMeta: modernWrapMeta })).result as { state: string }).state).toBe("unlocked")
+
+    // Active rotation + waiting popup IS cancelled by beforeunload
+    expect((await rpc("authorizePasskeyRotate", { context: makeAuthorizeContext(modernWrapMeta, { rotationId: "rotation_beforeunload_2" }), wrapMeta: modernWrapMeta })).ok).toBe(true)
+    expect(hasActivePasskeyRotateSession()).toBe(true)
+    expect(openedPopups[0].closed).toBe(false)
+    messages.dispatchEvent(new Event("beforeunload"))
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+    expect(openedPopups[0].dismissed).toBe(true)
+    expect(openedPopups[0].closed).toBe(true)
+  })
+
+  it("F-life-a probe: cancelPasskeyRotate and lock arriving during an in-flight Tap 1 prompt abort the popup and prevent late custody", async () => {
+    // 1. cancelPasskeyRotate while Tap 1 is awaiting user approval
+    holdTap1Approval = true
+    const tap1CancelPromise = rpc("authorizePasskeyRotate", {
+      context: makeAuthorizeContext(modernWrapMeta, { rotationId: "rotation_inflight_cancel" }),
+      wrapMeta: modernWrapMeta,
+    })
+    await vi.waitFor(() => expect(deferredTap1Approvals).toHaveLength(1))
+    expect(openedPopups[0].closed).toBe(false)
+
+    const cancelRes = await rpc("cancelPasskeyRotate", {})
+    expect(cancelRes).toMatchObject({ ok: true, result: { ok: true } })
+    const tap1CancelRes = await tap1CancelPromise
+    expect(tap1CancelRes.ok).toBe(false)
+    expect(tap1CancelRes.error?.code).toBe("authorization_cancelled")
+    expect(openedPopups[0].closed).toBe(true)
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+
+    // Even if a late approval message fires after cancel, custody MUST stay empty
+    deferredTap1Approvals.shift()!()
+    await Promise.resolve()
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+
+    // 2. lock RPC while Tap 1 is awaiting user approval
+    const tap1LockPromise = rpc("authorizePasskeyRotate", {
+      context: makeAuthorizeContext(modernWrapMeta, { rotationId: "rotation_inflight_lock_1" }),
+      wrapMeta: modernWrapMeta,
+    })
+    await vi.waitFor(() => expect(deferredTap1Approvals).toHaveLength(1))
+    expect(openedPopups[1].closed).toBe(false)
+
+    const lockRes = await rpc("lock", {})
+    expect(lockRes.ok).toBe(true)
+    const tap1LockRes = await tap1LockPromise
+    expect(tap1LockRes.ok).toBe(false)
+    expect(tap1LockRes.error?.code).toBe("authorization_cancelled")
+    expect(openedPopups[1].closed).toBe(true)
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+
+    deferredTap1Approvals.shift()!()
+    await Promise.resolve()
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+  })
+
+  it("skips Tap 1 keepOpen on iOS browsers so the popup closes immediately and Tap 2 completes via launcher", async () => {
+    vi.stubGlobal("navigator", {
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+      platform: "iPhone",
+      maxTouchPoints: 5,
+      locks: { request: async (_name: string, _options: unknown, operation: () => unknown) => operation() },
+    })
+
+    const rotationId = "rotation_ios_no_spinner1"
+    const serverNonce = "server_nonce_ios_1234567890"
+    const tap1 = await rpc("authorizePasskeyRotate", {
+      context: makeAuthorizeContext(modernWrapMeta, { rotationId, vaultHost: "ios-app.avibe.bot" }),
+      wrapMeta: modernWrapMeta,
+    })
+    expect(tap1.ok).toBe(true)
+    expect(openedPopups).toHaveLength(1)
+    expect(openedPopups[0].requests[0].keepOpen).toBeUndefined()
+    expect(openedPopups[0].closed).toBe(true)
+    expect(hasActivePasskeyRotateSession()).toBe(true)
+
+    inSlotLauncherCalls = []
+    const tap2 = await rpc("createReplacementPasskey", {
+      rotationId,
+      serverNonce,
+      vaultUserHandle: newHandle,
+      authzRegistrationOptions: makeRegistrationOptions(newHandle),
+    })
+    expect(tap2.ok).toBe(true)
+    expect(inSlotLauncherCalls).toHaveLength(1)
+    expect(openedPopups).toHaveLength(2)
+    expect(openedPopups[1].requests[0]).toMatchObject({ kind: "passkey-rotate-create", vaultHost: "ios-app.avibe.bot" })
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+  })
+
+  it("F-life-b probe: superseding exclusive operation wipes rotation custody even when no waiting popup exists", async () => {
+    simulateTap1PopupCloseImmediately = true
+    const tap1 = await rpc("authorizePasskeyRotate", {
+      context: makeAuthorizeContext(modernWrapMeta, { rotationId: "rotation_no_popup_super" }),
+      wrapMeta: modernWrapMeta,
+    })
+    expect(tap1.ok).toBe(true)
+    expect(openedPopups[0].closed).toBe(true)
+    expect(hasActivePasskeyRotateSession()).toBe(true)
+
+    // Another exclusive operation (unlock) runs while pendingPasskeyRotateWindow is null -> MUST wipe custody immediately!
+    const competing = await rpc("unlock", { wrapMeta: modernWrapMeta })
+    expect(competing.ok).toBe(false)
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+  })
+
+  it("cross-tab BroadcastChannel lock wipes active rotation custody, closes waiting popup, and aborts in-flight Tap 1", async () => {
+    const scopeId = scopeIdFromWrapMeta(modernWrapMeta)
+    const channelName = `avibe-vault-lock:v1:${scopeId}`
+
+    // 1. Cross-tab lock while Step-1 custody is held with waiting popup open
+    const tap1 = await rpc("authorizePasskeyRotate", {
+      context: makeAuthorizeContext(modernWrapMeta, { rotationId: "rotation_xtab_lock_1234" }),
+      wrapMeta: modernWrapMeta,
+    })
+    expect(tap1.ok).toBe(true)
+    expect(hasActivePasskeyRotateSession()).toBe(true)
+    expect(openedPopups[0].closed).toBe(false)
+
+    const otherTab = new FakeBroadcastChannel(channelName)
+    otherTab.postMessage({ type: "lock", scopeId })
+    otherTab.close()
+
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+    expect(openedPopups[0].dismissed).toBe(true)
+    expect(openedPopups[0].closed).toBe(true)
+
+    // 2. Cross-tab lock while Tap 1 is in-flight awaiting user approval
+    holdTap1Approval = true
+    const tap1InFlight = rpc("authorizePasskeyRotate", {
+      context: makeAuthorizeContext(modernWrapMeta, { rotationId: "rotation_xtab_inflight1" }),
+      wrapMeta: modernWrapMeta,
+    })
+    await vi.waitFor(() => expect(deferredTap1Approvals).toHaveLength(1))
+    expect(openedPopups[1].closed).toBe(false)
+
+    const otherTab2 = new FakeBroadcastChannel(channelName)
+    otherTab2.postMessage({ type: "lock", scopeId })
+    otherTab2.close()
+
+    const inflightRes = await tap1InFlight
+    expect(inflightRes.ok).toBe(false)
+    expect(inflightRes.error?.code).toBe("authorization_cancelled")
+    expect(openedPopups[1].closed).toBe(true)
+    expect(hasActivePasskeyRotateSession()).toBe(false)
   })
 })

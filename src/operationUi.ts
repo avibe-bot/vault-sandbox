@@ -209,10 +209,14 @@ export function status(text: TextSpec = rawText("")): HTMLParagraphElement {
   return el
 }
 
-let activeOperation: AbortController | null = null
-const exclusiveOperationStartListeners = new Set<() => void>()
+export type ExclusiveOperationOptions = {
+  preservePasskeyRotateCustody?: boolean
+}
 
-export function onExclusiveOperationStart(listener: () => void): () => void {
+let activeOperation: AbortController | null = null
+const exclusiveOperationStartListeners = new Set<(options: ExclusiveOperationOptions) => void>()
+
+export function onExclusiveOperationStart(listener: (options: ExclusiveOperationOptions) => void): () => void {
   exclusiveOperationStartListeners.add(listener)
   return () => exclusiveOperationStartListeners.delete(listener)
 }
@@ -227,8 +231,11 @@ function abortReason(signal: AbortSignal): Error {
 }
 
 
-export function runExclusiveOperation<T>(executor: (signal: AbortSignal) => Promise<T> | T): Promise<T> {
-  for (const listener of exclusiveOperationStartListeners) listener()
+export function runExclusiveOperation<T>(
+  executor: (signal: AbortSignal) => Promise<T> | T,
+  options: ExclusiveOperationOptions = {},
+): Promise<T> {
+  for (const listener of exclusiveOperationStartListeners) listener(options)
   activeOperation?.abort(operationSupersededError())
   const controller = new AbortController()
   activeOperation = controller
