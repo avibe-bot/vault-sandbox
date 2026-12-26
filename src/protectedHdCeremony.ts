@@ -1,19 +1,41 @@
 import { exactHdFields, hdObject, type HdPublicRow } from "./protectedHd"
 import { parseSealedHdWallet, sealHdWalletLocally, validateHdBaseRoot, type SealedHdWallet } from "./protectedHdCustody"
 import { assertPasskeyPrf, rpId } from "./webauthn"
-import { passkeyPrfSaltEntries, unwrapVmk } from "./vaultCrypto"
+import { base64ToBytes, isValidCopyId, passkeyPrfSaltEntries, unwrapVmkWithCopy } from "./vaultCrypto"
 import { stableJson } from "./operationContext"
 import { RpcError } from "./rpc"
+import {
+  classifyUnlockErrorForDiagnostic,
+  evaluatePostUnlockDrift,
+  type DriftSuppressionHint,
+  type PasskeyDiagnosticEvent,
+  type StorageLike,
+} from "./unlockDiagnostics"
 
 export const HD_OPERATION_MS = 2_100_000
 export type HdSealRequest = { name: string; mode: "create" | "import"; wrapMeta: string }
 export type HdAuthorizationRequest = HdSealRequest & { kind: "protected-hd-wallet"; deadlineAt: number }
-export type HdAuthorizationResult = SealedHdWallet & { kind: "sealed-hd-wallet" }
+export type HdAuthorizationResult = SealedHdWallet & {
+  kind: "sealed-hd-wallet"
+  matchedCopyId?: string
+  copyCount?: number
+}
 /** Popup-local only. This type must NEVER become a channel or ordinary RPC field. */
 export type HdConfirmedInput = { words: string; passphrase: string; reviewedAccounts: HdPublicRow[] }
 /** The UI must call this synchronously from its final click so WebAuthn keeps the user activation. */
 export type HdFinalize = (input: HdConfirmedInput) => Promise<void>
 export type CollectHdInput = (request: HdAuthorizationRequest, signal: AbortSignal, finalize: HdFinalize) => Promise<void>
+export type HdCeremonyDiagnosticsOptions = {
+  vaultHost?: string | null
+  driftSuppressionHint?: DriftSuppressionHint
+  storage?: StorageLike | null
+  onDiagnostic?: (event: PasskeyDiagnosticEvent) => void
+  onDriftHintConsumed?: (hint: DriftSuppressionHint) => void
+  now?: number
+}
+
+const HD_RESULT_BASE_KEYS = new Set(["kind", "envelope", "accounts", "expectedAccount0"])
+const HD_RESULT_ALLOWED_KEYS = new Set(["kind", "envelope", "accounts", "expectedAccount0", "matchedCopyId", "copyCount"])
 
 export function parseHdSealRequest(payload: unknown): HdSealRequest {
   try {
@@ -43,10 +65,34 @@ export function parseHdAuthorizationRequest(payload: unknown): HdAuthorizationRe
 export function parseHdAuthorizationResult(value: unknown, request: HdAuthorizationRequest): HdAuthorizationResult {
   try {
     const input = hdObject(value)
-    exactHdFields(input, ["kind", "envelope", "accounts", "expectedAccount0"])
+    for (const required of HD_RESULT_BASE_KEYS) {
+      if (!Object.hasOwn(input, required)) throw new Error("missing protected HD result field")
+    }
+    for (const key of Object.keys(input)) {
+      if (!HD_RESULT_ALLOWED_KEYS.has(key)) throw new Error("unexpected protected HD result field")
+    }
     if (input.kind !== "sealed-hd-wallet") throw new Error("invalid result kind")
+    let matchedCopyId: string | undefined
+    if (input.matchedCopyId !== undefined) {
+      if (typeof input.matchedCopyId !== "string" || (input.matchedCopyId !== "primary" && !isValidCopyId(input.matchedCopyId))) {
+        throw new Error("invalid matchedCopyId")
+      }
+      matchedCopyId = input.matchedCopyId
+    }
+    let copyCount: number | undefined
+    if (input.copyCount !== undefined) {
+      if (typeof input.copyCount !== "number" || !Number.isInteger(input.copyCount) || input.copyCount < 1 || input.copyCount > 5) {
+        throw new Error("invalid copyCount")
+      }
+      copyCount = input.copyCount
+    }
     hdRemainingMs(request)
-    return { kind: "sealed-hd-wallet", ...parseSealedHdWallet({ envelope: input.envelope, accounts: input.accounts, expectedAccount0: input.expectedAccount0 }, request.name, request.wrapMeta) }
+    return {
+      kind: "sealed-hd-wallet",
+      ...parseSealedHdWallet({ envelope: input.envelope, accounts: input.accounts, expectedAccount0: input.expectedAccount0 }, request.name, request.wrapMeta),
+      ...(matchedCopyId !== undefined ? { matchedCopyId } : {}),
+      ...(copyCount !== undefined ? { copyCount } : {}),
+    }
   } catch (error) {
     if (error instanceof RpcError) throw error
     throw new RpcError("authorization_result_invalid", "protected HD result is invalid")
@@ -54,7 +100,12 @@ export function parseHdAuthorizationResult(value: unknown, request: HdAuthorizat
 }
 
 /** Entire secret flow stays in this top-level popup, including late PRF/unwrap. */
-export async function runHdPopupCeremony(request: HdAuthorizationRequest, signal: AbortSignal, collect: CollectHdInput): Promise<HdAuthorizationResult> {
+export async function runHdPopupCeremony(
+  request: HdAuthorizationRequest,
+  signal: AbortSignal,
+  collect: CollectHdInput,
+  options: HdCeremonyDiagnosticsOptions = {},
+): Promise<HdAuthorizationResult> {
   // UI cancellation must abort custody too, even after the final click. Await
   // any outstanding WebCrypto work before returning an error so no late-owned
   // VMK/payload buffers outlive this ceremony's cleanup.
@@ -76,6 +127,7 @@ export async function runHdPopupCeremony(request: HdAuthorizationRequest, signal
     pendingFinalize = (async () => {
       let prfOutput: Uint8Array | undefined
       let prfSalt: Uint8Array | undefined
+      let credentialIdBytes: Uint8Array | undefined
       let vmk: Uint8Array | undefined
       let entries: ReturnType<typeof passkeyPrfSaltEntries> = []
       try {
@@ -84,16 +136,57 @@ export async function runHdPopupCeremony(request: HdAuthorizationRequest, signal
         const assertion = await assertPasskeyPrf(entries, rpId(), controller.signal)
         prfOutput = assertion.prfOutput
         prfSalt = assertion.prfSalt
+        if (typeof assertion.credentialId === "string" && assertion.credentialId.length > 0) {
+          credentialIdBytes = base64ToBytes(assertion.credentialId)
+        }
         assertCurrent()
-        vmk = await unwrapVmk(request.wrapMeta, { kind: "passkey", prfOutput, prfSalt })
+        const unwrapped = await unwrapVmkWithCopy(request.wrapMeta, {
+          kind: "passkey",
+          prfOutput,
+          prfSalt,
+          ...(typeof assertion.credentialId === "string" && assertion.credentialId.length > 0
+            ? { credentialId: assertion.credentialId }
+            : {}),
+          ...(credentialIdBytes ? { credentialIdBytes } : {}),
+          ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
+        })
+        vmk = unwrapped.vmk
         assertCurrent()
         const sealed = await sealHdWalletLocally({ name: request.name, words: final.words, passphrase: final.passphrase, vmk, wrapMeta: request.wrapMeta, assertCurrent })
         assertCurrent()
         if (stableJson(sealed.accounts) !== stableJson(final.reviewedAccounts)) throw new RpcError("authorization_result_invalid", "protected HD reviewed account table changed")
-        result = parseHdAuthorizationResult({ kind: "sealed-hd-wallet", ...sealed }, request)
+        if (options.vaultHost) {
+          const drift = evaluatePostUnlockDrift({
+            wrapMeta: request.wrapMeta,
+            matchedCopyId: unwrapped.matchedCopyId,
+            copyCount: unwrapped.copyCount,
+            vaultHost: options.vaultHost,
+            driftSuppressionHint: options.driftSuppressionHint,
+            storage: options.storage,
+            now: options.now,
+          })
+          if (drift.diagnostic) options.onDiagnostic?.(drift.diagnostic)
+          if (drift.clearDriftSuppressionHint && options.driftSuppressionHint) {
+            options.onDriftHintConsumed?.(options.driftSuppressionHint)
+          }
+        }
+        result = parseHdAuthorizationResult(
+          {
+            kind: "sealed-hd-wallet",
+            ...sealed,
+            matchedCopyId: unwrapped.matchedCopyId,
+            copyCount: unwrapped.copyCount,
+          },
+          request,
+        )
+      } catch (error) {
+        const diagnostic = classifyUnlockErrorForDiagnostic(error, request.wrapMeta)
+        if (diagnostic) options.onDiagnostic?.(diagnostic)
+        throw error
       } finally {
         prfOutput?.fill(0)
         prfSalt?.fill(0)
+        credentialIdBytes?.fill(0)
         vmk?.fill(0)
         entries.forEach((entry) => entry.prfSalt.fill(0))
         final.words = ""

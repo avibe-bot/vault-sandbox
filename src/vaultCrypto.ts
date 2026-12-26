@@ -2,7 +2,7 @@ import { Aes256Gcm, CipherSuite, HkdfSha256 } from "@hpke/core"
 import { DhkemX25519HkdfSha256 } from "@hpke/dhkem-x25519"
 import { ed25519 } from "@noble/curves/ed25519.js"
 import { secp256k1, schnorr } from "@noble/curves/secp256k1.js"
-import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
+import { bytesToHex, equalBytes, hexToBytes } from "@noble/curves/utils.js"
 import { ripemd160 } from "@noble/hashes/legacy.js"
 import { sha256 } from "@noble/hashes/sha2.js"
 import { keccak_256 } from "@noble/hashes/sha3.js"
@@ -15,6 +15,50 @@ export const BLIND_BOX_HPKE_INFO = "avault:blind-box:v1"
 export const BLIND_BOX_AAD_DOMAIN = "avault:blind-box:aad:v1"
 export const WRAP_SCHEME = "machine-aesgcm-v1"
 export const WRAP_META_VERSION = 1
+export const PASSKEY_COMPAT_AAD_DOMAIN = "avault:protected-vmk:passkey-compat:v1"
+export const PASSKEY_COMPAT_MAX_ENTRIES = 4
+export const PASSKEY_COMPAT_DEVICE_CLASSES = [
+  "ios",
+  "ipados",
+  "macos",
+  "windows",
+  "linux",
+  "android",
+  "other",
+] as const
+export type PasskeyCompatDeviceClass = (typeof PASSKEY_COMPAT_DEVICE_CLASSES)[number]
+const PASSKEY_COMPAT_READER_DEVICE_CLASS_PATTERN = /^[a-z0-9_-]{1,32}$/
+
+export type VaultUnlockFailureCode =
+  | "passkey_cancelled"
+  | "passkey_timeout"
+  | "passkey_transport_error"
+  | "passkey_prf_unavailable"
+  | "passkey_prf_weak_key"
+  | "passkey_uv_missing"
+  | "passkey_wrong_credential"
+  | "passkey_unwrap_failed_legacy"
+  | "passkey_copy_auth_failed"
+  | "staged_passkey_unwrap_failed"
+  | "vault_root_corrupted"
+
+export class VaultUnlockError extends Error {
+  readonly code: VaultUnlockFailureCode
+  readonly retryable: boolean
+  readonly copyCount?: number
+
+  constructor(
+    code: VaultUnlockFailureCode,
+    message: string,
+    options: { retryable?: boolean; copyCount?: number } = {},
+  ) {
+    super(message)
+    this.name = "VaultUnlockError"
+    this.code = code
+    this.retryable = options.retryable ?? false
+    if (options.copyCount !== undefined) this.copyCount = options.copyCount
+  }
+}
 export const SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE = "ecdsa-secp256k1-recoverable"
 export const SIGN_SCHEME_ED25519 = "ed25519"
 export const SIGN_SCHEME_ECDSA_SECP256K1_DER = "ecdsa-secp256k1-der"
@@ -50,6 +94,28 @@ export type PasskeyUnlockFactor = {
   kind: "passkey"
   prfOutput: BytesLike
   prfSalt?: BytesLike
+  credentialId?: string
+  credentialIdBytes?: BytesLike
+  uv?: boolean
+}
+
+export type PasskeyCompatEntry = {
+  v: 1
+  kdf: "webauthn-prf-hkdf-sha256"
+  copy_id: string
+  credential_id: string
+  prf_salt: string
+  nonce: string
+  wrapped: string
+  created_at: string
+  device_class: string
+}
+
+export type UnwrapVmkResult = {
+  vmk: Uint8Array
+  matchedCopyId: string
+  matchedCompatEntry?: PasskeyCompatEntry
+  copyCount: number
 }
 
 export type PasskeyPrfCopy = {
@@ -64,6 +130,7 @@ export type PasskeyPrfCopy = {
 export type WrapMeta = {
   v: typeof WRAP_META_VERSION
   copies: PasskeyPrfCopy[]
+  passkey_compat?: PasskeyCompatEntry[]
   rp_id?: string
   vault_user_handle?: string
   root_meta?: RootMetaBox
@@ -269,6 +336,7 @@ export type WebAuthnPrfExtensionInput = {
   prf: {
     eval: {
       first: ArrayBuffer
+      second?: ArrayBuffer
     }
   }
 }
@@ -491,13 +559,23 @@ export function newPasskeyPrfSalt(): Uint8Array {
   return randomBytes(PASSKEY_PRF_SALT_BYTES)
 }
 
-export function webAuthnPrfExtensionInput(prfSalt: BytesLike): WebAuthnPrfExtensionInput {
+export function webAuthnPrfExtensionInput(prfSalt: BytesLike, probeSalt?: BytesLike): WebAuthnPrfExtensionInput {
   const salt = toUint8Array(prfSalt, "passkey PRF salt")
+  let probe: Uint8Array | undefined
   try {
     assertLength(salt, PASSKEY_PRF_SALT_BYTES, "passkey PRF salt")
+    if (probeSalt !== undefined) {
+      probe = toUint8Array(probeSalt, "passkey PRF probe salt")
+      assertLength(probe, PASSKEY_PRF_SALT_BYTES, "passkey PRF probe salt")
+      if (equalBytes(salt, probe)) {
+        throw new Error("passkey PRF probe salt must differ from primary salt")
+      }
+      return { prf: { eval: { first: toArrayBuffer(salt), second: toArrayBuffer(probe) } } }
+    }
     return { prf: { eval: { first: toArrayBuffer(salt) } } }
   } finally {
     salt.fill(0)
+    probe?.fill(0)
   }
 }
 
@@ -552,40 +630,423 @@ export async function buildWrapMeta(vmk: BytesLike, factors: PasskeyWrapFactor[]
   }
 }
 
-async function unwrapPasskeyCopy(copy: PasskeyPrfCopy, factor: PasskeyUnlockFactor): Promise<Uint8Array> {
-  const prfSalt = base64ToBytes(copy.prf_salt)
-  if (factor.prfSalt && bytesToBase64(factor.prfSalt) !== copy.prf_salt) {
-    prfSalt.fill(0)
-    throw new Error("passkey PRF salt does not match copy")
+const PASSKEY_COMPAT_EXACT_KEYS = [
+  "v",
+  "kdf",
+  "copy_id",
+  "credential_id",
+  "prf_salt",
+  "nonce",
+  "wrapped",
+  "created_at",
+  "device_class",
+] as const
+const COPY_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/
+const UTC_ISO_SECONDS_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/
+const CANONICAL_BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function isAllZeroBytes(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] !== 0) return false
   }
-  const kek = await derivePasskeyKek(factor.prfOutput, prfSalt)
+  return true
+}
+
+function isOperationError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "OperationError"
+}
+
+export function decodeCanonicalPaddedBase64(value: unknown, minBytes: number, maxBytes = minBytes, field = "base64"): Uint8Array {
+  if (typeof value !== "string" || value.length === 0 || value.length > Math.ceil(maxBytes / 3) * 4 || !CANONICAL_BASE64_PATTERN.test(value)) {
+    throw new Error(`invalid ${field}`)
+  }
+  let bytes: Uint8Array
   try {
-    return await aesgcmDecrypt(kek, base64ToBytes(copy.nonce), base64ToBytes(copy.wrapped))
-  } finally {
-    kek.fill(0)
-    prfSalt.fill(0)
+    bytes = Uint8Array.from(atob(value), (ch) => ch.charCodeAt(0))
+  } catch {
+    throw new Error(`invalid ${field}`)
+  }
+  if (bytes.length < minBytes || bytes.length > maxBytes || bytesToBase64(bytes) !== value) {
+    throw new Error(`invalid ${field}`)
+  }
+  return bytes
+}
+
+export function isValidCopyId(value: unknown): value is string {
+  if (typeof value !== "string" || value === "primary" || !COPY_ID_PATTERN.test(value)) return false
+  try {
+    const decoded = base64ToBytes(value)
+    if (decoded.length !== 16) return false
+    const canonical = bytesToBase64(decoded).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+    return canonical === value
+  } catch {
+    return false
   }
 }
 
-export async function unwrapVmk(wrapMeta: string | WrapMeta, factor: PasskeyUnlockFactor): Promise<Uint8Array> {
-  const meta = parseWrapMeta(wrapMeta)
-  for (const copy of meta.copies) {
+export function isValidUtcIsoSeconds(value: unknown): value is string {
+  if (typeof value !== "string" || value.length !== 20 || !UTC_ISO_SECONDS_PATTERN.test(value)) return false
+  const parsed = Date.parse(value)
+  if (!Number.isFinite(parsed)) return false
+  return new Date(parsed).toISOString() === `${value.slice(0, 19)}.000Z`
+}
+
+export function isValidDeviceClass(value: unknown): value is PasskeyCompatDeviceClass {
+  return typeof value === "string" && (PASSKEY_COMPAT_DEVICE_CLASSES as readonly string[]).includes(value)
+}
+
+export function isValidReaderDeviceClass(value: unknown): value is string {
+  return typeof value === "string" && PASSKEY_COMPAT_READER_DEVICE_CLASS_PATTERN.test(value)
+}
+
+export function passkeyCompatAad(entry: Omit<PasskeyCompatEntry, "nonce" | "wrapped">): Uint8Array {
+  return utf8(
+    stableJson({
+      domain: PASSKEY_COMPAT_AAD_DOMAIN,
+      v: 1,
+      kdf: "webauthn-prf-hkdf-sha256",
+      copy_id: entry.copy_id,
+      credential_id: entry.credential_id,
+      prf_salt: entry.prf_salt,
+      created_at: entry.created_at,
+      device_class: entry.device_class,
+    }),
+  )
+}
+
+export function validatePasskeyCompatEntryV1(value: unknown): PasskeyCompatEntry {
+  if (!isPlainObject(value)) throw new Error("invalid passkey_compat entry: expected object")
+  const keys = Object.keys(value)
+  if (
+    keys.length !== PASSKEY_COMPAT_EXACT_KEYS.length ||
+    PASSKEY_COMPAT_EXACT_KEYS.some((key) => !Object.prototype.hasOwnProperty.call(value, key))
+  ) {
+    throw new Error("invalid passkey_compat entry: unexpected or missing keys")
+  }
+  if (value.v !== 1) throw new Error("invalid passkey_compat entry: unsupported version")
+  if (value.kdf !== "webauthn-prf-hkdf-sha256") throw new Error("invalid passkey_compat entry: unsupported kdf")
+  if (!isValidCopyId(value.copy_id)) throw new Error("invalid passkey_compat entry: invalid copy_id")
+  decodeCanonicalPaddedBase64(value.credential_id, 1, 1023, "passkey_compat.credential_id")
+  decodeCanonicalPaddedBase64(value.prf_salt, PASSKEY_PRF_SALT_BYTES, PASSKEY_PRF_SALT_BYTES, "passkey_compat.prf_salt")
+  decodeCanonicalPaddedBase64(value.nonce, NONCE_BYTES, NONCE_BYTES, "passkey_compat.nonce")
+  decodeCanonicalPaddedBase64(value.wrapped, KEY_BYTES + 16, KEY_BYTES + 16, "passkey_compat.wrapped")
+  if (!isValidUtcIsoSeconds(value.created_at)) throw new Error("invalid passkey_compat entry: invalid created_at")
+  if (!isValidReaderDeviceClass(value.device_class)) throw new Error("invalid passkey_compat entry: invalid device_class")
+  return {
+    v: 1,
+    kdf: "webauthn-prf-hkdf-sha256",
+    copy_id: value.copy_id,
+    credential_id: value.credential_id as string,
+    prf_salt: value.prf_salt as string,
+    nonce: value.nonce as string,
+    wrapped: value.wrapped as string,
+    created_at: value.created_at,
+    device_class: value.device_class,
+  }
+}
+
+export function validatePasskeyCompatArray(value: unknown, primaryCopy: PasskeyPrfCopy): PasskeyCompatEntry[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > PASSKEY_COMPAT_MAX_ENTRIES) {
+    throw new Error("invalid passkey_compat array")
+  }
+  if (typeof primaryCopy.credential_id !== "string" || primaryCopy.credential_id.length === 0) {
+    throw new Error("passkey_compat requires primary credential_id")
+  }
+  const seenIds = new Set<string>()
+  const entries: PasskeyCompatEntry[] = []
+  for (const raw of value) {
+    const entry = validatePasskeyCompatEntryV1(raw)
+    if (seenIds.has(entry.copy_id)) throw new Error("duplicate passkey_compat copy_id")
+    if (entry.credential_id !== primaryCopy.credential_id || entry.prf_salt !== primaryCopy.prf_salt) {
+      throw new Error("passkey_compat selector mismatch with primary copy")
+    }
+    seenIds.add(entry.copy_id)
+    entries.push(entry)
+  }
+  return entries
+}
+
+export async function derivePasskeyCompatKek(prfOutput: BytesLike, prfSalt: BytesLike): Promise<Uint8Array> {
+  const output = toUint8Array(prfOutput, "passkey PRF output")
+  try {
+    const salt = toUint8Array(prfSalt, "passkey PRF salt")
     try {
-      if (copy.kind === "passkey") {
-        const vmk = await unwrapPasskeyCopy(copy, factor)
-        try {
-          assertLength(vmk, KEY_BYTES, "VMK")
-          return vmk
-        } catch (error) {
-          vmk.fill(0)
-          throw error
-        }
+      if (output.length !== KEY_BYTES || isAllZeroBytes(output)) {
+        throw new Error("invalid passkey PRF output for compat KEK")
       }
-    } catch {
-      // Wrong factor or corrupt copy; try the next independent VMK copy.
+      assertLength(salt, PASSKEY_PRF_SALT_BYTES, "passkey PRF salt")
+      return await hkdfSha256(output, salt, utf8(PASSKEY_HKDF_INFO), KEY_BYTES)
+    } finally {
+      salt.fill(0)
+    }
+  } finally {
+    output.fill(0)
+  }
+}
+
+function parsePrimaryCopy(raw: unknown): {
+  copy: PasskeyPrfCopy
+  prfSalt: Uint8Array
+  nonce: Uint8Array
+  wrapped: Uint8Array
+  credentialIdBytes?: Uint8Array
+} {
+  if (!isPlainObject(raw)) throw new Error("invalid primary VMK copy")
+  if (raw.kind !== "passkey" || raw.kdf !== "webauthn-prf-hkdf-sha256") {
+    throw new Error("unsupported primary VMK copy")
+  }
+  if (typeof raw.prf_salt !== "string" || typeof raw.nonce !== "string" || typeof raw.wrapped !== "string") {
+    throw new Error("invalid primary VMK copy fields")
+  }
+  const prfSalt = base64ToBytes(raw.prf_salt)
+  assertLength(prfSalt, PASSKEY_PRF_SALT_BYTES, "primary passkey PRF salt")
+  const nonce = base64ToBytes(raw.nonce)
+  assertLength(nonce, NONCE_BYTES, "primary passkey nonce")
+  const wrapped = base64ToBytes(raw.wrapped)
+  assertLength(wrapped, KEY_BYTES + 16, "primary passkey wrapped VMK")
+  let credentialIdBytes: Uint8Array | undefined
+  if (raw.credential_id !== undefined) {
+    if (typeof raw.credential_id !== "string" || raw.credential_id.length === 0) {
+      throw new Error("invalid primary passkey credential_id")
+    }
+    credentialIdBytes = base64ToBytes(raw.credential_id)
+    if (credentialIdBytes.length === 0 || credentialIdBytes.length > 1023) {
+      throw new Error("invalid primary passkey credential_id length")
     }
   }
-  throw new Error("no protected VMK copy could be unwrapped")
+  return {
+    copy: raw as PasskeyPrfCopy,
+    prfSalt,
+    nonce,
+    wrapped,
+    ...(credentialIdBytes ? { credentialIdBytes } : {}),
+  }
+}
+
+function validBoundedCopyCount(meta: WrapMeta): number | undefined {
+  if (!Object.prototype.hasOwnProperty.call(meta, "passkey_compat") || meta.passkey_compat === undefined) {
+    return 1
+  }
+  if (
+    Array.isArray(meta.passkey_compat) &&
+    meta.passkey_compat.length >= 1 &&
+    meta.passkey_compat.length <= PASSKEY_COMPAT_MAX_ENTRIES
+  ) {
+    return 1 + meta.passkey_compat.length
+  }
+  return undefined
+}
+
+export async function unwrapVmkWithCopy(
+  wrapMeta: string | WrapMeta,
+  factor: PasskeyUnlockFactor,
+  options: { stagedVerification?: boolean } = {},
+): Promise<UnwrapVmkResult> {
+  const prfOutput = toUint8Array(factor.prfOutput, "passkey PRF output")
+  let copy0Salt: Uint8Array | undefined
+  let factorSalt: Uint8Array | undefined
+  let assertionCredBytes: Uint8Array | undefined
+  try {
+    // 1. Pre-unwrap check: reject only empty (0-byte) PRF before trying copies[0]
+    //    (matching 06c70f76 primary parity). Non-32B non-empty PRF may still open copies[0];
+    //    exact 32B PRF is enforced when attempting passkey_compat entries.
+    if (prfOutput.length === 0) {
+      throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
+    }
+
+    // 2. Parse & validate copies[0] strictly FIRST (never collapse malformed copies[0] into auth failure).
+    const meta = parseWrapMeta(wrapMeta)
+    if (meta.copies.length === 0) throw new Error("passkey-not-configured")
+    if (meta.copies.length > 1) throw new Error("passkey-multiple-not-supported")
+    const primary = parsePrimaryCopy(meta.copies[0])
+    copy0Salt = primary.prfSalt
+    const boundedCopyCount = validBoundedCopyCount(meta)
+
+    // Record credential_id mismatch for post-failure classification ONLY; never pre-reject
+    // an ordinary unlock whose PRF decrypts cleanly (preserves 06c70f76 single-copy parity).
+    let credentialIdMismatch = false
+    if (primary.credentialIdBytes && (factor.credentialIdBytes !== undefined || factor.credentialId !== undefined)) {
+      assertionCredBytes =
+        factor.credentialIdBytes !== undefined
+          ? toUint8Array(factor.credentialIdBytes, "assertion credential id")
+          : base64ToBytes(factor.credentialId as string)
+      if (!equalBytes(assertionCredBytes, primary.credentialIdBytes)) {
+        credentialIdMismatch = true
+      }
+    }
+
+    if (factor.prfSalt !== undefined) {
+      factorSalt = toUint8Array(factor.prfSalt, "passkey PRF salt")
+      if (!equalBytes(factorSalt, copy0Salt)) {
+        throw new Error("no protected VMK copy could be unwrapped")
+      }
+    }
+
+    // 3. Try copies[0] WebCrypto subtle.decrypt() FIRST (exact no-AAD codec verbatim).
+    const kek0 = await derivePasskeyKek(prfOutput, copy0Salt)
+    let primaryAuthFailed = false
+    try {
+      const vmk = await aesgcmDecrypt(kek0, primary.nonce, primary.wrapped)
+      try {
+        assertLength(vmk, KEY_BYTES, "VMK")
+        // Preserve existing primary unlock behavior: do NOT newly require root_meta on primary,
+        // and succeed even if uv === false, credentialId differed, or PRF length wasn't 32B.
+        return { vmk, matchedCopyId: "primary", copyCount: boundedCopyCount ?? 1 }
+      } catch (error) {
+        vmk.fill(0)
+        throw error
+      }
+    } catch (error) {
+      if (isOperationError(error)) {
+        primaryAuthFailed = true
+      } else {
+        throw error
+      }
+    } finally {
+      kek0.fill(0)
+    }
+
+    // 4. ONLY after copies[0] rejected with OperationError, lazily evaluate passkey_compat.
+    let firstCompatMalformedError: Error | null = null
+    let compatAttempted = 0
+    let compatSkippedNon32Prf = false
+    if (primaryAuthFailed && Object.prototype.hasOwnProperty.call(meta, "passkey_compat") && meta.passkey_compat !== undefined) {
+      const rawCompat = meta.passkey_compat as unknown
+      if (!Array.isArray(rawCompat)) {
+        firstCompatMalformedError = new Error("invalid passkey_compat: expected array")
+      } else if (rawCompat.length === 0 || rawCompat.length > PASSKEY_COMPAT_MAX_ENTRIES) {
+        firstCompatMalformedError = new Error("invalid passkey_compat: length must be 1..4")
+      } else {
+        const seenCopyIds = new Set<string>()
+        for (const rawEntry of rawCompat) {
+          if (!isPlainObject(rawEntry)) {
+            firstCompatMalformedError ??= new Error("invalid passkey_compat entry: expected plain object")
+            continue
+          }
+          const version = rawEntry.v
+          if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+            firstCompatMalformedError ??= new Error("invalid passkey_compat entry: invalid version")
+            continue
+          }
+          if (version > 1) {
+            // Well-formed future-version entry: silently skip for forward compatibility.
+            continue
+          }
+          let entry: PasskeyCompatEntry
+          try {
+            entry = validatePasskeyCompatEntryV1(rawEntry)
+          } catch (error) {
+            firstCompatMalformedError ??= error instanceof Error ? error : new Error("invalid passkey_compat v1 entry")
+            continue
+          }
+          if (seenCopyIds.has(entry.copy_id)) {
+            firstCompatMalformedError ??= new Error("invalid passkey_compat entry: duplicate copy_id")
+            continue
+          }
+          seenCopyIds.add(entry.copy_id)
+          if (
+            primary.copy.credential_id === undefined ||
+            entry.credential_id !== primary.copy.credential_id ||
+            entry.prf_salt !== primary.copy.prf_salt
+          ) {
+            // Well-formed v1 entry for another credential/salt: silently skip as foreign.
+            continue
+          }
+          if (prfOutput.length !== KEY_BYTES) {
+            // Exact 32-byte PRF is required for passkey_compat entries.
+            compatSkippedNon32Prf = true
+            continue
+          }
+          compatAttempted += 1
+          if (isAllZeroBytes(prfOutput)) {
+            continue
+          }
+          const kek = await derivePasskeyCompatKek(prfOutput, copy0Salt)
+          try {
+            const vmk = await aesgcmDecrypt(
+              kek,
+              base64ToBytes(entry.nonce),
+              base64ToBytes(entry.wrapped),
+              passkeyCompatAad(entry),
+            )
+            try {
+              assertLength(vmk, KEY_BYTES, "VMK")
+              // On compat match, if root_meta is present it MUST open and authenticate before returning.
+              if (meta.root_meta !== undefined) {
+                try {
+                  const opened = await openRootMetadata(meta, vmk)
+                  if (!opened) throw new Error("root metadata missing")
+                } catch {
+                  throw new VaultUnlockError("vault_root_corrupted", "vault-root-corrupted", {
+                    copyCount: boundedCopyCount ?? 1,
+                  })
+                }
+              }
+              return {
+                vmk,
+                matchedCopyId: entry.copy_id,
+                matchedCompatEntry: entry,
+                copyCount: boundedCopyCount ?? 1,
+              }
+            } catch (error) {
+              vmk.fill(0)
+              throw error
+            }
+          } catch (error) {
+            if (isOperationError(error)) {
+              continue
+            }
+            throw error
+          } finally {
+            kek.fill(0)
+          }
+        }
+      }
+    }
+
+    // 5. Terminal precedence when ALL applicable copies failed with OperationError:
+    //    local malformed compat error wins over any diagnostic failure (NO audit event).
+    if (firstCompatMalformedError !== null) {
+      throw firstCompatMalformedError
+    }
+    const copyCount = boundedCopyCount ?? 1
+    if (compatSkippedNon32Prf) {
+      throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable", { copyCount })
+    }
+    if (credentialIdMismatch) {
+      throw new VaultUnlockError("passkey_wrong_credential", "passkey-wrong-credential", { copyCount })
+    }
+    if (factor.uv === false) {
+      throw new VaultUnlockError("passkey_uv_missing", "passkey-uv-missing", { copyCount })
+    }
+    if (options.stagedVerification) {
+      throw new VaultUnlockError("staged_passkey_unwrap_failed", "staged-passkey-unwrap-failed", { copyCount })
+    }
+    if (primary.copy.credential_id === undefined && compatAttempted === 0) {
+      throw new VaultUnlockError("passkey_unwrap_failed_legacy", "passkey-unwrap-failed-legacy", { copyCount })
+    }
+    throw new VaultUnlockError("passkey_copy_auth_failed", "passkey-copy-auth-failed", { copyCount })
+  } finally {
+    prfOutput.fill(0)
+    copy0Salt?.fill(0)
+    factorSalt?.fill(0)
+    assertionCredBytes?.fill(0)
+  }
+}
+
+export async function unwrapVmk(
+  wrapMeta: string | WrapMeta,
+  factor: PasskeyUnlockFactor,
+  options?: { stagedVerification?: boolean },
+): Promise<Uint8Array> {
+  const result = await unwrapVmkWithCopy(wrapMeta, factor, options)
+  return result.vmk
 }
 
 export function passkeyPrfSalts(wrapMeta: string | WrapMeta): Uint8Array[] {

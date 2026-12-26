@@ -19,6 +19,7 @@ export const BUILD = {
 export type SandboxOperation =
   | "handshake"
   | "set-appearance"
+  | "set-drift-suppression-hint"
   | "status"
   | "setup"
   | "unlock"
@@ -28,7 +29,6 @@ export type SandboxOperation =
   | "reveal"
   | "sign"
   | "approveRelease"
-  | "deleteAuthzAssertion"
   | "authorizeSigningPolicyDowngrade"
   | "authorizeStandardReveal"
   | "beginStandardUpgrade"
@@ -82,7 +82,7 @@ interface RpcEvent {
   channel: typeof CHANNEL
   version: typeof VERSION
   kind: "event"
-  event: "vault.state" | "ui.show" | "ui.hide"
+  event: "vault.state" | "vault.diagnostic" | "vault.driftHintConsumed" | "ui.show" | "ui.hide"
   payload?: unknown
 }
 

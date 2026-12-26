@@ -51,7 +51,12 @@ function metadata(key = daemon) {
   return { daemon: { verificationKeys: [{ keyId, alg: "ed25519" as const, publicKey: b64(ed25519.getPublicKey(key)) }] } }
 }
 const oldPrf = () => ({ kind: "passkey" as const, prfOutput: bytes(3), prfSalt: bytes(4), credentialId: oldFactor.credentialId })
-const newPrf = () => ({ kind: "passkey" as const, prfOutput: bytes(5), prfSalt: bytes(6), credentialId: newFactor.credentialId })
+const newPrf = () => ({
+  kind: "passkey" as const,
+  prfOutput: Uint8Array.from({ length: 32 }, (_, i) => (i * 11 + 5) & 0xff),
+  prfSalt: bytes(6),
+  credentialId: newFactor.credentialId,
+})
 function creation() {
   return {
     rotationId, serverNonce, vaultUserHandle: newHandle, rpId: location.hostname, createdCredential: newFactor, ...newPrf(),

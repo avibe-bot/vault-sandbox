@@ -132,17 +132,20 @@ describe("supplied server registration identity at the real create adapter", () 
 
   it("createPasskeyCredentialWithPrf evaluates PRF at create time in one tap, rejects prf.enabled=false, and falls back to get() when create omits results", async () => {
     const salt = new Uint8Array(32).fill(0x5a)
-    const prfBytes = new Uint8Array(32).fill(0x7e)
+    const prfBytes = Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 0x23) & 0xff)
+    const probeBytes = Uint8Array.from({ length: 32 }, (_, i) => (i * 19 + 0x41) & 0xff)
+    const authDataUv = new Uint8Array(37)
+    authDataUv[32] = 0x05
     const get = vi.fn()
     vi.stubGlobal("navigator", { credentials: { create, get } })
 
-    // 1. Single-tap WebAuthn L3 create-time PRF result
+    // 1. Single-tap WebAuthn L3 create-time two-salt PRF result
     create.mockResolvedValueOnce({
       id: "public-credential",
       rawId: new Uint8Array([1, 2, 3]).buffer,
       type: "public-key",
       response: { clientDataJSON: new Uint8Array([4]).buffer, attestationObject: new Uint8Array([5]).buffer },
-      getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: prfBytes.buffer } } }),
+      getClientExtensionResults: () => ({ prf: { enabled: true, results: { first: prfBytes.buffer, second: probeBytes.buffer } } }),
     })
     const directRes = await createPasskeyCredentialWithPrf({
       ...input,
@@ -150,7 +153,8 @@ describe("supplied server registration identity at the real create adapter", () 
       prfSalt: salt,
     })
     const opts = create.mock.calls.at(-1)![0].publicKey as PublicKeyCredentialCreationOptions
-    expect(new Uint8Array((opts.extensions as { prf: { eval: { first: ArrayBuffer } } }).prf.eval.first)).toEqual(salt)
+    expect(new Uint8Array((opts.extensions as { prf: { eval: { first: ArrayBuffer; second: ArrayBuffer } } }).prf.eval.first)).toEqual(salt)
+    expect(new Uint8Array((opts.extensions as { prf: { eval: { first: ArrayBuffer; second: ArrayBuffer } } }).prf.eval.second).byteLength).toBe(32)
     expect(directRes.prfOutput).toEqual(prfBytes)
     expect(directRes.credentialId).toBe("AQID")
     expect(get).not.toHaveBeenCalled()
@@ -168,7 +172,7 @@ describe("supplied server registration identity at the real create adapter", () 
     ).rejects.toThrow("passkey-prf-unavailable")
     expect(get).not.toHaveBeenCalled()
 
-    // 3. prf.enabled === true without create-time results falls back to assertPasskeyPrf
+    // 3. prf.enabled === true without create-time results falls back once to two-salt assertPasskeyPrf
     create.mockResolvedValueOnce({
       id: "public-credential",
       rawId: new Uint8Array([1, 2, 3]).buffer,
@@ -180,8 +184,8 @@ describe("supplied server registration identity at the real create adapter", () 
       id: "public-credential",
       rawId: new Uint8Array([1, 2, 3]).buffer,
       type: "public-key",
-      response: { clientDataJSON: new Uint8Array([4]).buffer, authenticatorData: new Uint8Array(37).buffer, signature: new Uint8Array([5]).buffer, userHandle: null },
-      getClientExtensionResults: () => ({ prf: { results: { first: prfBytes.buffer } } }),
+      response: { clientDataJSON: new Uint8Array([4]).buffer, authenticatorData: authDataUv.buffer, signature: new Uint8Array([5]).buffer, userHandle: null },
+      getClientExtensionResults: () => ({ prf: { results: { first: prfBytes.buffer, second: probeBytes.buffer } } }),
     })
     const fallbackRes = await createPasskeyCredentialWithPrf({
       ...input,

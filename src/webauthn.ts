@@ -1,7 +1,11 @@
+import { equalBytes } from "@noble/curves/utils.js"
+import { assertStrongPasskeyPrfOutput } from "./prfWeakKey"
 import {
   base64ToBytes,
   bytesToBase64,
   copyBytes,
+  newPasskeyPrfSalt,
+  VaultUnlockError,
   webAuthnPrfExtensionInput,
   type PasskeyPrfSalt,
 } from "./vaultCrypto"
@@ -149,12 +153,26 @@ function attestation(value: unknown): AttestationConveyancePreference | undefine
   return undefined
 }
 
-function extensions(value: unknown, prfSalt?: Uint8Array): AuthenticationExtensionsClientInputs {
+function extensions(
+  value: unknown,
+  prfSalt?: Uint8Array,
+  probeSalt?: Uint8Array,
+): AuthenticationExtensionsClientInputs {
   const record = asRecord(value) ?? {}
   const prf = asRecord(record.prf) ?? {}
+  if (!prfSalt) {
+    return { ...record, prf } as AuthenticationExtensionsClientInputs
+  }
+  const evalInput: { first: ArrayBuffer; second?: ArrayBuffer } = { first: bufferSource(prfSalt) }
+  if (probeSalt) {
+    if (probeSalt.byteLength !== 32 || equalBytes(prfSalt, probeSalt)) {
+      throw new Error("passkey PRF probe salt must be 32 bytes distinct from primary salt")
+    }
+    evalInput.second = bufferSource(probeSalt)
+  }
   return {
     ...record,
-    prf: prfSalt ? { ...prf, eval: { first: bufferSource(prfSalt) } } : prf,
+    prf: { ...prf, eval: evalInput },
   } as AuthenticationExtensionsClientInputs
 }
 
@@ -168,6 +186,7 @@ export function passkeyCreationOptions(input: {
   displayName: string
   authzCreationOptions?: unknown
   prfSalt?: Uint8Array
+  probeSalt?: Uint8Array
 }): CreationOptionsResult {
   const raw = input.authzCreationOptions === undefined ? undefined : suppliedOptionsRecord(input.authzCreationOptions)
   const json = raw && Object.prototype.hasOwnProperty.call(raw, "webauthn") ? suppliedOptionsRecord(raw.webauthn) : raw
@@ -190,7 +209,7 @@ export function passkeyCreationOptions(input: {
         challenge: randomChallenge(),
         pubKeyCredParams: pubKeyCredParams(undefined),
         authenticatorSelection: authenticatorSelection(undefined),
-        extensions: extensions(undefined, input.prfSalt),
+        extensions: extensions(undefined, input.prfSalt, input.probeSalt),
       },
     }
   }
@@ -210,7 +229,7 @@ export function passkeyCreationOptions(input: {
       challenge: bytesFromUnknown(json.challenge),
       pubKeyCredParams: pubKeyCredParams(json.pubKeyCredParams),
       authenticatorSelection: authenticatorSelection(json.authenticatorSelection),
-      extensions: extensions(json.extensions, input.prfSalt),
+      extensions: extensions(json.extensions, input.prfSalt, input.probeSalt),
       ...(credentialDescriptors(json.excludeCredentials)
         ? { excludeCredentials: credentialDescriptors(json.excludeCredentials) }
         : {}),
@@ -231,13 +250,14 @@ export function passkeyPrfAssertionOptions(
   entries: PasskeyPrfSalt[],
   currentRpId: string,
   challenge?: Uint8Array,
+  probeSalt?: Uint8Array,
 ): PublicKeyCredentialRequestOptions {
   const entry = singlePasskeyEntry(entries)
   const options: PublicKeyCredentialRequestOptions = {
     challenge: challenge ? bufferSource(challenge) : randomChallenge(),
     rpId: currentRpId,
     userVerification: "required",
-    extensions: webAuthnPrfExtensionInput(entry.prfSalt) as AuthenticationExtensionsClientInputs,
+    extensions: webAuthnPrfExtensionInput(entry.prfSalt, probeSalt) as AuthenticationExtensionsClientInputs,
   }
   if (entry.credentialId) {
     options.allowCredentials = [
@@ -324,30 +344,172 @@ export function serializeAssertionCredential(credential: PublicKeyCredential): S
   }
 }
 
+export class PasskeyTimeoutError extends VaultUnlockError {
+  constructor(message = "passkey-timeout") {
+    super("passkey_timeout", message, { retryable: true })
+    this.name = "PasskeyTimeoutError"
+  }
+}
+
+const WEBAUTHN_TRANSPORT_ERROR_NAMES = new Set([
+  "AbortError",
+  "UnknownError",
+  "InvalidStateError",
+  "NetworkError",
+  "NotReadableError",
+  "NotSupportedError",
+  "SecurityError",
+  "ConstraintError",
+])
+
+function classifyWebAuthnGetError(error: unknown, abortSignal?: AbortSignal): unknown {
+  if (abortSignal?.aborted) {
+    const reason = (abortSignal as AbortSignal & { reason?: unknown }).reason
+    if (reason instanceof Error) return reason
+  }
+  if (error instanceof VaultUnlockError) return error
+  if (isWebAuthnCancellationError(error)) {
+    return new VaultUnlockError("passkey_cancelled", "passkey-cancelled", { retryable: true })
+  }
+  const name = errorName(error)
+  if (WEBAUTHN_TRANSPORT_ERROR_NAMES.has(name)) {
+    return new VaultUnlockError("passkey_transport_error", errorMessage(error) || "passkey-transport-error", {
+      retryable: true,
+    })
+  }
+  return error
+}
+
+export function readAssertionUv(credential: PublicKeyCredential | null): boolean | undefined {
+  if (!credential) return undefined
+  const response = (credential as { response?: { authenticatorData?: unknown } }).response
+  if (!response || response.authenticatorData === undefined || response.authenticatorData === null) {
+    return undefined
+  }
+  const authData = copyBytes(response.authenticatorData as ArrayBuffer | ArrayBufferView | ArrayLike<number>, "authenticatorData")
+  if (authData.byteLength < 33) return false
+  return (authData[32] & 0x04) !== 0
+}
+
 export function readPasskeyPrfResult(credential: PublicKeyCredential | null): Uint8Array {
   const ext = credential?.getClientExtensionResults() as
     | { prf?: { results?: { first?: ArrayBuffer | ArrayBufferView | ArrayLike<number> } } }
     | undefined
   const first = ext?.prf?.results?.first
-  if (!first) throw new Error("passkey-prf-unavailable")
+  if (!first) throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
   const prfOutput = copyBytes(first, "passkey PRF output")
-  if (prfOutput.byteLength === 0) throw new Error("passkey-prf-unavailable")
+  if (prfOutput.byteLength === 0) throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
   return prfOutput
+}
+
+function readPasskeyPrfPair(
+  credential: PublicKeyCredential | null,
+  requireSecond: boolean,
+  strictLength: "exact32" | "nonEmpty" | "deferToWeakKey" = "exact32",
+): { first: Uint8Array; second?: Uint8Array } {
+  const ext = credential?.getClientExtensionResults() as
+    | {
+        prf?: {
+          results?: {
+            first?: ArrayBuffer | ArrayBufferView | ArrayLike<number>
+            second?: ArrayBuffer | ArrayBufferView | ArrayLike<number>
+          }
+        }
+      }
+    | undefined
+  const firstRaw = ext?.prf?.results?.first
+  if (!firstRaw) throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
+  const first = copyBytes(firstRaw, "passkey PRF output")
+  if (first.byteLength === 0 || (strictLength === "exact32" && first.byteLength !== 32)) {
+    first.fill(0)
+    throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
+  }
+  if (!requireSecond) return { first }
+  const secondRaw = ext?.prf?.results?.second
+  if (!secondRaw) {
+    first.fill(0)
+    throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
+  }
+  const second = copyBytes(secondRaw, "passkey PRF probe output")
+  if (second.byteLength === 0 || (strictLength === "exact32" && second.byteLength !== 32)) {
+    first.fill(0)
+    second.fill(0)
+    throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
+  }
+  return { first, second }
+}
+
+function distinctProbeSalt(primarySalt: Uint8Array): Uint8Array {
+  let probe = newPasskeyPrfSalt()
+  while (equalBytes(probe, primarySalt)) {
+    probe.fill(0)
+    probe = newPasskeyPrfSalt()
+  }
+  return probe
 }
 
 export async function assertPasskeyPrf(
   entries: PasskeyPrfSalt[],
   currentRpId: string,
   abortSignal?: AbortSignal,
-): Promise<{ prfOutput: Uint8Array; prfSalt: Uint8Array; credentialId: string }> {
-  const assertion = (await navigator.credentials.get(
-    credentialRequestOptions(passkeyPrfAssertionOptions(entries, currentRpId), abortSignal),
-  )) as PublicKeyCredential | null
-  if (!assertion) throw new Error("passkey-cancelled")
-  const prfOutput = readPasskeyPrfResult(assertion)
+  options?: { probeSalt?: Uint8Array; checkWeakKey?: boolean; requireUv?: boolean },
+): Promise<{
+  prfOutput: Uint8Array
+  prfSalt: Uint8Array
+  credentialId: string
+  uv?: boolean
+  probeOutput?: Uint8Array
+}> {
+  let assertion: PublicKeyCredential | null
+  try {
+    assertion = (await navigator.credentials.get(
+      credentialRequestOptions(
+        passkeyPrfAssertionOptions(entries, currentRpId, undefined, options?.probeSalt),
+        abortSignal,
+      ),
+    )) as PublicKeyCredential | null
+  } catch (error) {
+    throw classifyWebAuthnGetError(error, abortSignal)
+  }
+  if (!assertion) throw new VaultUnlockError("passkey_cancelled", "passkey-cancelled", { retryable: true })
+  const uv = readAssertionUv(assertion)
+  // On strict new-wrap / explicit requireUv paths, enforce UV === true before returning.
+  // On ordinary unlock paths, propagate uv into unwrapVmkWithCopy so working vaults never
+  // lock out and uv === false is classified as passkey_uv_missing only if all copies fail.
+  const strictNewWrap = options?.checkWeakKey === true
+  if ((strictNewWrap || options?.requireUv === true) && uv === false) {
+    throw new VaultUnlockError("passkey_uv_missing", "passkey-uv-missing")
+  }
+  const { first: prfOutput, second: probeOutput } = readPasskeyPrfPair(
+    assertion,
+    options?.probeSalt !== undefined,
+    strictNewWrap ? "deferToWeakKey" : "nonEmpty",
+  )
   const credentialId = bytesToBase64(assertion.rawId)
   const used = entries.find((entry) => entry.credentialId === credentialId)
-  return { prfOutput, prfSalt: used?.prfSalt ?? entries[0].prfSalt, credentialId }
+  const prfSalt = used?.prfSalt ?? entries[0].prfSalt
+  if (strictNewWrap) {
+    try {
+      assertStrongPasskeyPrfOutput({
+        prfOutput,
+        prfSalt,
+        ...(probeOutput && options.probeSalt ? { probeOutput, probeSalt: options.probeSalt } : {}),
+        credentialId,
+        rpId: currentRpId,
+      })
+    } catch (error) {
+      prfOutput.fill(0)
+      probeOutput?.fill(0)
+      throw error
+    }
+  }
+  return {
+    prfOutput,
+    prfSalt,
+    credentialId,
+    ...(uv !== undefined ? { uv } : {}),
+    ...(probeOutput ? { probeOutput } : {}),
+  }
 }
 
 /**
@@ -364,21 +526,32 @@ export async function assertPasskeyPrfWithAssertion(
   prfOutput: Uint8Array
   prfSalt: Uint8Array
   credentialId: string
+  uv?: boolean
   assertion: SerializedCredential
 }> {
   const publicKey = passkeyPrfAssertionOptions(entries, currentRpId, challenge)
   if (timeout !== undefined) publicKey.timeout = timeout
-  const credential = (await navigator.credentials.get(
-    credentialRequestOptions(publicKey, abortSignal),
-  )) as PublicKeyCredential | null
-  if (!credential) throw new Error("passkey-cancelled")
-  const prfOutput = readPasskeyPrfResult(credential)
+  let credential: PublicKeyCredential | null
+  try {
+    credential = (await navigator.credentials.get(
+      credentialRequestOptions(publicKey, abortSignal),
+    )) as PublicKeyCredential | null
+  } catch (error) {
+    throw classifyWebAuthnGetError(error, abortSignal)
+  }
+  if (!credential) throw new VaultUnlockError("passkey_cancelled", "passkey-cancelled", { retryable: true })
+  const uv = readAssertionUv(credential)
+  if (uv === false) {
+    throw new VaultUnlockError("passkey_uv_missing", "passkey-uv-missing")
+  }
+  const { first: prfOutput } = readPasskeyPrfPair(credential, false, "exact32")
   const credentialId = bytesToBase64(credential.rawId)
   const used = entries.find((entry) => entry.credentialId === credentialId)
   return {
     prfOutput,
     prfSalt: used?.prfSalt ?? entries[0].prfSalt,
     credentialId,
+    ...(uv !== undefined ? { uv } : {}),
     assertion: serializeAssertionCredential(credential),
   }
 }
@@ -393,14 +566,6 @@ export async function confirmWithPasskeyUv(
     credentialRequestOptions(passkeyUserVerificationOptions(entries, currentRpId, challenge), abortSignal),
   )) as PublicKeyCredential | null
   if (!assertion) throw new Error("passkey-cancelled")
-}
-
-export async function produceAssertionCredential(webauthn: unknown): Promise<SerializedCredential> {
-  const assertion = (await navigator.credentials.get({
-    publicKey: passkeyAssertionOptionsFromJson(webauthn),
-  })) as PublicKeyCredential | null
-  if (!assertion) throw new Error("passkey-cancelled")
-  return serializeAssertionCredential(assertion)
 }
 
 const CROSS_ORIGIN_ANCESTOR_WEBAUTHN_ERROR = /ancestor|not the same as its|cross-?origin|different origin/i
@@ -451,9 +616,10 @@ export function createPasskeyCredential(input: {
 
 /**
  * Create a new Passkey credential and obtain its PRF output for `prfSalt`.
- * Prefers WebAuthn L3 create-time PRF evaluation (single tap); if the
- * authenticator reports PRF without create-time results, falls back to a PRF
- * assertion for that exact new credential.
+ * Prefers WebAuthn L3 create-time two-salt PRF evaluation (single tap); if the
+ * authenticator reports PRF without create-time results, falls back once to a
+ * two-salt PRF assertion for that exact new credential. Partial or weak results
+ * fail closed without silently falling back.
  */
 export async function createPasskeyCredentialWithPrf(input: {
   rpId: string
@@ -461,6 +627,7 @@ export async function createPasskeyCredentialWithPrf(input: {
   displayName: string
   authzCreationOptions: unknown
   prfSalt: Uint8Array
+  probeSalt?: Uint8Array
   abortSignal?: AbortSignal
 }): Promise<{
   credentialId: string
@@ -468,37 +635,87 @@ export async function createPasskeyCredentialWithPrf(input: {
   prfOutput: Uint8Array
   prfSalt: Uint8Array
 }> {
-  const { options, challengeId } = passkeyCreationOptions({
-    rpId: input.rpId,
-    vaultUserHandle: input.vaultUserHandle,
-    displayName: input.displayName,
-    authzCreationOptions: input.authzCreationOptions,
-    prfSalt: input.prfSalt,
-  })
-  const credential = (await navigator.credentials.create({
-    publicKey: options,
-    ...(input.abortSignal ? { signal: input.abortSignal } : {}),
-  })) as PublicKeyCredential | null
-  if (!credential) throw new Error("passkey-cancelled")
-  const credentialId = bytesToBase64(credential.rawId)
-  const serialized = serializeAttestationCredential(credential)
-  const authzRegistration: AuthzRegistration = challengeId
-    ? { challenge_id: challengeId, credential: serialized }
-    : serialized
-  const ext = typeof credential.getClientExtensionResults === "function"
-    ? (credential.getClientExtensionResults() as
-        | { prf?: { enabled?: boolean; results?: { first?: ArrayBuffer | ArrayBufferView | ArrayLike<number> } } }
-        | undefined)
-    : undefined
-  const first = ext?.prf?.results?.first
-  if (first) {
-    const prfOutput = copyBytes(first, "passkey PRF output")
-    if (prfOutput.byteLength === 0) throw new Error("passkey-prf-unavailable")
-    return { credentialId, authzRegistration, prfOutput, prfSalt: input.prfSalt }
+  const probeSalt = input.probeSalt ? copyBytes(input.probeSalt, "passkey PRF probe salt") : distinctProbeSalt(input.prfSalt)
+  try {
+    const { options, challengeId } = passkeyCreationOptions({
+      rpId: input.rpId,
+      vaultUserHandle: input.vaultUserHandle,
+      displayName: input.displayName,
+      authzCreationOptions: input.authzCreationOptions,
+      prfSalt: input.prfSalt,
+      probeSalt,
+    })
+    let credential: PublicKeyCredential | null
+    try {
+      credential = (await navigator.credentials.create({
+        publicKey: options,
+        ...(input.abortSignal ? { signal: input.abortSignal } : {}),
+      })) as PublicKeyCredential | null
+    } catch (error) {
+      throw classifyWebAuthnGetError(error, input.abortSignal)
+    }
+    if (!credential) throw new VaultUnlockError("passkey_cancelled", "passkey-cancelled", { retryable: true })
+    const credentialId = bytesToBase64(credential.rawId)
+    const serialized = serializeAttestationCredential(credential)
+    const authzRegistration: AuthzRegistration = challengeId
+      ? { challenge_id: challengeId, credential: serialized }
+      : serialized
+    const ext = typeof credential.getClientExtensionResults === "function"
+      ? (credential.getClientExtensionResults() as
+          | {
+              prf?: {
+                enabled?: boolean
+                results?: {
+                  first?: ArrayBuffer | ArrayBufferView | ArrayLike<number>
+                  second?: ArrayBuffer | ArrayBufferView | ArrayLike<number>
+                }
+              }
+            }
+          | undefined)
+      : undefined
+    if (ext?.prf?.enabled === false) {
+      throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
+    }
+    const results = ext?.prf?.results
+    const hasFirst = results?.first !== undefined
+    const hasSecond = results?.second !== undefined
+    if (!hasFirst && !hasSecond) {
+      // Empty create-time PRF results: fall back once to two-salt get() assertion.
+      const prf = await assertPasskeyPrf(
+        [{ credentialId, prfSalt: input.prfSalt }],
+        input.rpId,
+        input.abortSignal,
+        { probeSalt, checkWeakKey: true },
+      )
+      prf.probeOutput?.fill(0)
+      return { credentialId, authzRegistration, prfOutput: prf.prfOutput, prfSalt: prf.prfSalt }
+    }
+    // Partial create-time PRF result (only one of first/second returned): fail cleanly without fallback.
+    if (!hasFirst || !hasSecond) {
+      throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
+    }
+    const prfOutput = copyBytes(results.first!, "passkey PRF output")
+    const probeOutput = copyBytes(results.second!, "passkey PRF probe output")
+    try {
+      if (prfOutput.byteLength === 0 || probeOutput.byteLength === 0) {
+        throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
+      }
+      assertStrongPasskeyPrfOutput({
+        prfOutput,
+        prfSalt: input.prfSalt,
+        probeOutput,
+        probeSalt,
+        credentialId,
+        rpId: input.rpId,
+      })
+      return { credentialId, authzRegistration, prfOutput, prfSalt: input.prfSalt }
+    } catch (error) {
+      prfOutput.fill(0)
+      throw error
+    } finally {
+      probeOutput.fill(0)
+    }
+  } finally {
+    probeSalt.fill(0)
   }
-  if (ext?.prf?.enabled === false) {
-    throw new Error("passkey-prf-unavailable")
-  }
-  const prf = await assertPasskeyPrf([{ credentialId, prfSalt: input.prfSalt }], input.rpId, input.abortSignal)
-  return { credentialId, authzRegistration, prfOutput: prf.prfOutput, prfSalt: prf.prfSalt }
 }

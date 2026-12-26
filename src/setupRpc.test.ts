@@ -154,9 +154,14 @@ it("registers in the top-level window and finishes setup with PRF in the Desktop
   r.newVmk.mockRestore()
   const rawId = Uint8Array.of(1, 2, 3)
   const registration = { challenge_id: "public-challenge-id", credential: { id: "AQID" } }
+  const firstPrf = Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + 13) & 0xff)
+  const secondPrf = Uint8Array.from({ length: 32 }, (_, i) => (i * 11 + 29) & 0xff)
+  const authData = new Uint8Array(37)
+  authData[32] = 0x05
   r.get.mockResolvedValue({
     rawId: rawId.buffer,
-    getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(32).fill(7).buffer } } }),
+    response: { authenticatorData: authData.buffer },
+    getClientExtensionResults: () => ({ prf: { results: { first: firstPrf.buffer, second: secondPrf.buffer } } }),
   })
   const popup = { closed: false, focus: vi.fn(), close: vi.fn() }
   r.open.mockReturnValue(popup)
@@ -183,6 +188,6 @@ it("registers in the top-level window and finishes setup with PRF in the Desktop
     rpId: "sandbox.avibe.bot",
     allowCredentials: [{ type: "public-key", id: rawId.buffer }],
     userVerification: "required",
-    extensions: { prf: { eval: { first: expect.any(ArrayBuffer) } } },
+    extensions: { prf: { eval: { first: expect.any(ArrayBuffer), second: expect.any(ArrayBuffer) } } },
   })
 })
