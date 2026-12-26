@@ -2,9 +2,14 @@ import { createHash } from "node:crypto"
 import { ed25519 } from "@noble/curves/ed25519.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { unlockVmkFromPasskeyPrf, unlockVmkFromPasskeyPrfAssertion } from "./approvalUnlock"
+import hdVectors from "./fixtures/protected-hd-codec-vectors.json"
 import { signedOperationContextMessage } from "./operationContext"
+import { HD_PROFILE, deriveHdAccounts, encodeHdSeedOnlyPayload, hdPayloadFromWords, wipeHdPayload } from "./protectedHd"
+import { HD_OPERATION_MS, runHdPopupCeremony } from "./protectedHdCeremony"
 import { revealEnvelopeHash } from "./revealRequest"
 import { BUILD, CHANNEL, RpcError, VERSION } from "./rpc"
+import { standardUpgradeChallenge, type StandardUpgradeContext } from "./standardUpgrade"
+import { computeStagedEnvelopeSha256, expectedVerifySlotsForMode } from "./standardUpgradeKey"
 import { installCardDocument } from "./testDom"
 import {
   buildWrapMeta,
@@ -492,5 +497,349 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
     await expect(
       unlockVmkFromPasskeyPrf({ wrapMeta, currentRpId: "sandbox.avibe.bot" }),
     ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_wrong_credential")
+  })
+
+  it("P2-1: valid PRF + unreadable/invalid/throwing authenticatorData still unlocks cleanly (zero lockout)", async () => {
+    const f = makeFixture()
+    const wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+
+    // 1. Non-buffer string authenticatorData
+    vi.stubGlobal("navigator", {
+      credentials: {
+        get: vi.fn().mockResolvedValueOnce({
+          rawId: f.storedCredRaw.buffer,
+          response: { authenticatorData: "not-bytes" },
+          getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfGood).buffer } } }),
+        }),
+      },
+    })
+    expect((await unlockVmkFromPasskeyPrf({ wrapMeta, currentRpId: "sandbox.avibe.bot" })).state).toBe("unlocked")
+    resetVaultSessionForTests()
+
+    // 2. Throwing getter on response.authenticatorData
+    const throwingResponse = {}
+    Object.defineProperty(throwingResponse, "authenticatorData", {
+      get() {
+        throw new Error("unreadable authenticatorData")
+      },
+    })
+    vi.stubGlobal("navigator", {
+      credentials: {
+        get: vi.fn().mockResolvedValueOnce({
+          rawId: f.storedCredRaw.buffer,
+          response: throwingResponse,
+          getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfGood).buffer } } }),
+        }),
+      },
+    })
+    expect((await unlockVmkFromPasskeyPrf({ wrapMeta, currentRpId: "sandbox.avibe.bot" })).state).toBe("unlocked")
+  })
+
+  it("P3-1: HKDF OperationError is NOT misclassified as wrong_credential / uv_missing / prf_mismatch", async () => {
+    const f = makeFixture()
+    const wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+    vi.spyOn(crypto.subtle, "deriveBits").mockRejectedValueOnce(new DOMException("hkdf runtime failure", "OperationError"))
+    let caught: unknown
+    try {
+      await unwrapVmk(wrapMeta, {
+        kind: "passkey",
+        prfOutput: f.prfWrong,
+        prfSalt: f.prfSalt,
+        credentialId: f.wrongCredId,
+        uv: false,
+      })
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught).not.toBeInstanceOf(RpcError)
+    expect((caught as Error).message).toBe("no protected VMK copy could be unwrapped")
+  })
+
+  it("P3-3a: real authorizationTopLevelView popup omits empty credentialId when rawId is empty", async () => {
+    vi.resetModules()
+    const f = makeFixture()
+    const wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+    const events = new EventTarget()
+    const postedToOpener: Array<Record<string, unknown>> = []
+    const popupId = "popup-empty-cred-123456"
+    const opener = {
+      frames: [],
+      postMessage: vi.fn((msg: Record<string, unknown>) => {
+        postedToOpener.push(msg)
+      }),
+    }
+    const nav = {
+      credentials: {
+        get: vi.fn().mockResolvedValueOnce({
+          rawId: new Uint8Array(0).buffer,
+          response: { authenticatorData: authDataWithFlags(0x05) },
+          getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfGood).buffer } } }),
+        }),
+        create: vi.fn(),
+      },
+      userAgent: "Macintosh",
+      platform: "MacIntel",
+      maxTouchPoints: 0,
+    }
+    const popupWin: Record<string, unknown> = {
+      location: {
+        origin: SANDBOX_ORIGIN,
+        hostname: "sandbox.avibe.bot",
+        href: `${SANDBOX_ORIGIN}/index.html#mode=authorize&id=${popupId}&locale=en&theme=dark`,
+        hash: `#mode=authorize&id=${popupId}&locale=en&theme=dark`,
+        search: "",
+      },
+      navigator: nav,
+      opener,
+      addEventListener: events.addEventListener.bind(events),
+      removeEventListener: events.removeEventListener.bind(events),
+      open: vi.fn(),
+      close: vi.fn(),
+    }
+    popupWin.self = popupWin
+    popupWin.top = popupWin
+    popupWin.parent = popupWin
+    vi.stubGlobal("window", popupWin)
+    vi.stubGlobal("navigator", nav)
+    vi.stubGlobal("BroadcastChannel", undefined)
+    const dom = installCardDocument(vi.stubGlobal)
+    const mainMod = await import("./main")
+
+    // Popup posts authorization-ready; send an unlock authorization-request from opener
+    await vi.waitFor(() => expect(postedToOpener.some((m) => m.type === "authorization-ready")).toBe(true))
+    const reqEvent = new Event("message")
+    Object.assign(reqEvent, {
+      origin: SANDBOX_ORIGIN,
+      source: opener,
+      data: {
+        type: "authorization-request",
+        build: BUILD,
+        id: popupId,
+        request: mainMod.serializeAuthorizationRequest({
+          prompt: { title: { text: "Unlock" }, subtitle: { text: "Confirm" }, label: { text: "Continue" } },
+          wrapMeta,
+          passkey: "unlock",
+        }),
+      },
+    })
+    events.dispatchEvent(reqEvent)
+
+    await vi.waitFor(
+      () => {
+        const btn = dom.card.querySelectorAll("button").find((b) => !b.classList.contains("secondary") && !b.disabled)
+        expect(btn).toBeTruthy()
+      },
+      { timeout: 2_000, interval: 10 },
+    )
+    dom.card.querySelectorAll("button").find((b) => !b.classList.contains("secondary") && !b.disabled)!.click()
+
+    await vi.waitFor(() => expect(postedToOpener.some((m) => m.type === "authorization-approved")).toBe(true))
+    const approved = postedToOpener.find((m) => m.type === "authorization-approved")!
+    const result = approved.result as Record<string, unknown>
+    expect(result.kind).toBe("unlock")
+    expect(Object.prototype.hasOwnProperty.call(result, "credentialId")).toBe(false)
+    expect(result.uv).toBe(true)
+    await vi.waitFor(() => expect(popupWin.close).toHaveBeenCalled(), { timeout: 1_000 })
+  })
+
+  it("P3-3b: Standard Upgrade unlock (authorizeStandardUpgrade + verifyStandardUpgradeKey) surfaces all 3 codes cleanly", async () => {
+    const f = makeFixture()
+    let wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+    wrapMeta = withWrapMetaMetadata(wrapMeta, { rpId: "sandbox.avibe.bot", vaultUserHandle: "std-upgrade-test" })
+    wrapMeta = withRootMetadata(wrapMeta, await protectRootMetadata(f.vmk, f.daemonRootMeta, wrapMeta))
+
+    const rt = await bootMainRuntime()
+
+    // 1. authorizeStandardUpgrade (Step 1 locked unlock): wrong credential (2nd factor) -> passkey_wrong_credential;
+    //    matching credential + wrong PRF -> passkey_prf_mismatch
+    for (const [credRaw, credId, expectedCode] of [
+      [f.wrongCredRaw, f.wrongCredId, "passkey_wrong_credential"],
+      [f.storedCredRaw, f.storedCredId, "passkey_prf_mismatch"],
+    ] as const) {
+      const beginRes = await rt.rpc("beginStandardUpgrade", {})
+      expect(beginRes.ok).toBe(true)
+      const { upgradeSessionId, recipientPublicKeySha256 } = beginRes.result as {
+        upgradeSessionId: string
+        recipientPublicKeySha256: string
+      }
+      const ctx: StandardUpgradeContext = {
+        v: 1,
+        purpose: "vault-standard-upgrade",
+        challengeId: `ch_upg_${expectedCode}`,
+        nonce: bytesToBase64(Uint8Array.from({ length: 32 }, (_, i) => i + 1)),
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        rpId: "sandbox.avibe.bot",
+        origin: SANDBOX_ORIGIN,
+        target: {
+          secretId: "sec_upg_1",
+          name: "UPG_SECRET",
+          fields: ["value"],
+        },
+        recipientPublicKeySha256,
+        factors: [
+          { factorId: "fac_other", credentialId: f.wrongCredId },
+          { factorId: "fac_stored", credentialId: f.storedCredId },
+        ],
+      }
+      const chB64Url = Buffer.from(standardUpgradeChallenge(ctx)).toString("base64url")
+      const clientData = utf8.encode(JSON.stringify({ type: "webauthn.get", origin: SANDBOX_ORIGIN, challenge: chB64Url }))
+      const assertion = {
+        id: Buffer.from(credRaw).toString("base64url"),
+        rawId: credId,
+        type: "public-key",
+        response: {
+          clientDataJSON: bytesToBase64(clientData),
+          authenticatorData: bytesToBase64(new Uint8Array(authDataWithFlags(0x05))),
+          signature: bytesToBase64(new Uint8Array(64).fill(0x2a)),
+          userHandle: null,
+        },
+      }
+      const winId = `auth-upg-${expectedCode}-1234`
+      const popup = {
+        closed: false,
+        focus: vi.fn(),
+        close: vi.fn(() => {
+          popup.closed = true
+        }),
+        postMessage: vi.fn((msg: Record<string, unknown>) => {
+          if (msg.type !== "authorization-request") return
+          queueMicrotask(() =>
+            rt.dispatch(popup, {
+              type: "authorization-approved",
+              build: BUILD,
+              id: winId,
+              result: {
+                kind: "standard-upgrade-unlock",
+                assertion,
+                prfOutput: bytesToBase64(f.prfWrong),
+                prfSalt: bytesToBase64(f.prfSalt),
+              },
+            }),
+          )
+        }),
+      }
+      const authPromise = rt.rpc("authorizeStandardUpgrade", { upgradeSessionId, context: ctx, wrapMeta }, winId)
+      queueMicrotask(() => rt.dispatch(popup, { type: "authorization-ready", build: BUILD, id: winId }))
+      expect(await authPromise).toMatchObject({ ok: false, error: { code: expectedCode } })
+    }
+
+    // 2. verifyStandardUpgradeKey (Step 2 unlock): surfaces all 3 codes cleanly (incl. passkey_uv_missing!)
+    const seed = Uint8Array.from({ length: 64 }, (_, i) => (i * 5 + 3) & 0xff)
+    const accounts = deriveHdAccounts(seed)
+    const hdCtx = { name: "UPG_KEY_VFY", kind: "hd-seed" as const, hd: { kind: "hd-seed" as const, profile: HD_PROFILE, accounts } }
+    const stagedEnvelope = packProtectedRecord(
+      await sealProtected(encodeHdSeedOnlyPayload(seed), f.vmk, hdCtx),
+      wrapMeta,
+      hdCtx,
+    )
+    const digest = computeStagedEnvelopeSha256(stagedEnvelope)
+    for (const [credId, uv, expectedCode] of [
+      [f.wrongCredId, true, "passkey_wrong_credential"],
+      [f.storedCredId, false, "passkey_uv_missing"],
+      [f.storedCredId, true, "passkey_prf_mismatch"],
+    ] as const) {
+      const winId = `auth-vfy-${expectedCode}-1234`
+      const popup = {
+        closed: false,
+        focus: vi.fn(),
+        close: vi.fn(() => {
+          popup.closed = true
+        }),
+        postMessage: vi.fn((msg: Record<string, unknown>) => {
+          if (msg.type !== "authorization-request") return
+          queueMicrotask(() =>
+            rt.dispatch(popup, {
+              type: "authorization-approved",
+              build: BUILD,
+              id: winId,
+              result: {
+                kind: "unlock",
+                prfOutput: bytesToBase64(f.prfWrong),
+                prfSalt: bytesToBase64(f.prfSalt),
+                credentialId: credId,
+                uv,
+              },
+            }),
+          )
+        }),
+      }
+      const vfyPromise = rt.rpc(
+        "verifyStandardUpgradeKey",
+        {
+          context: {
+            v: 1,
+            purpose: "vault-standard-upgrade-key-verify",
+            verifyChallengeId: `vfy_${expectedCode}`,
+            secretId: "sec_vfy_1",
+            name: "UPG_KEY_VFY",
+            mode: "hd-seed",
+            proofNonce: "77".repeat(32),
+            stagedEnvelopeSha256: digest,
+            expiresAt: new Date(Date.now() + 120_000).toISOString(),
+            rpId: "sandbox.avibe.bot",
+            origin: SANDBOX_ORIGIN,
+            slots: expectedVerifySlotsForMode("hd-seed", 1),
+            expectedAccounts: accounts,
+            enabledAccountCount: 1,
+          },
+          stagedEnvelope,
+        },
+        winId,
+      )
+      queueMicrotask(() => rt.dispatch(popup, { type: "authorization-ready", build: BUILD, id: winId }))
+      expect(await vfyPromise).toMatchObject({ ok: false, error: { code: expectedCode } })
+    }
+  }, 15_000)
+
+  it("P3-3c: seed-wallet creation (protectedHdCeremony) surfaces all 3 codes cleanly", async () => {
+    const f = makeFixture()
+    const wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+    const vec = hdVectors.cases[0]
+    const makeConfirmed = () => {
+      const payload = hdPayloadFromWords(vec.words, vec.passphrase)
+      try {
+        return { words: vec.words, passphrase: vec.passphrase, reviewedAccounts: deriveHdAccounts(payload.seed) }
+      } finally {
+        wipeHdPayload(payload)
+      }
+    }
+    const hdReq = {
+      kind: "protected-hd-wallet" as const,
+      name: "HD_WRONG_CRED",
+      mode: "import" as const,
+      wrapMeta,
+      deadlineAt: Date.now() + HD_OPERATION_MS,
+    }
+    vi.stubGlobal("window", { location: { hostname: "sandbox.avibe.bot", origin: SANDBOX_ORIGIN } })
+
+    for (const [rawId, flags, expectedCode] of [
+      [f.wrongCredRaw, 0x05, "passkey_wrong_credential"],
+      [f.storedCredRaw, 0x01, "passkey_uv_missing"],
+      [f.storedCredRaw, 0x05, "passkey_prf_mismatch"],
+    ] as const) {
+      vi.stubGlobal("navigator", {
+        credentials: {
+          get: vi.fn().mockResolvedValueOnce({
+            rawId: rawId.buffer,
+            response: { authenticatorData: authDataWithFlags(flags) },
+            getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfWrong).buffer } } }),
+          }),
+        },
+      })
+      await expect(
+        runHdPopupCeremony(hdReq, new AbortController().signal, async (_req, _sig, finalize) => finalize(makeConfirmed())),
+      ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === expectedCode)
+    }
   })
 })

@@ -337,13 +337,18 @@ export function readPasskeyPrfResult(credential: PublicKeyCredential | null): Ui
 
 function readAssertionUv(credential: PublicKeyCredential | null): boolean | undefined {
   if (!credential) return undefined
-  const response = (credential as { response?: { authenticatorData?: unknown } }).response
-  if (!response || response.authenticatorData === undefined || response.authenticatorData === null) {
+  try {
+    const response = (credential as { response?: { authenticatorData?: unknown } }).response
+    if (!response || response.authenticatorData === undefined || response.authenticatorData === null) {
+      return undefined
+    }
+    const authData = copyBytes(response.authenticatorData as ArrayBuffer | ArrayBufferView | ArrayLike<number>, "authenticatorData")
+    if (authData.byteLength < 33) return false
+    return (authData[32] & 0x04) !== 0
+  } catch {
+    // Diagnostic metadata must never throw or block an otherwise valid unlock.
     return undefined
   }
-  const authData = copyBytes(response.authenticatorData as ArrayBuffer | ArrayBufferView | ArrayLike<number>, "authenticatorData")
-  if (authData.byteLength < 33) return false
-  return (authData[32] & 0x04) !== 0
 }
 
 export async function assertPasskeyPrf(
@@ -356,14 +361,19 @@ export async function assertPasskeyPrf(
   )) as PublicKeyCredential | null
   if (!assertion) throw new Error("passkey-cancelled")
   const prfOutput = readPasskeyPrfResult(assertion)
-  const credentialId = bytesToBase64(assertion.rawId)
-  const uv = readAssertionUv(assertion)
-  const used = entries.find((entry) => entry.credentialId === credentialId)
-  return {
-    prfOutput,
-    prfSalt: used?.prfSalt ?? entries[0].prfSalt,
-    credentialId,
-    ...(uv !== undefined ? { uv } : {}),
+  try {
+    const credentialId = bytesToBase64(assertion.rawId)
+    const uv = readAssertionUv(assertion)
+    const used = entries.find((entry) => entry.credentialId === credentialId)
+    return {
+      prfOutput,
+      prfSalt: used?.prfSalt ?? entries[0].prfSalt,
+      credentialId,
+      ...(uv !== undefined ? { uv } : {}),
+    }
+  } catch (error) {
+    prfOutput.fill(0)
+    throw error
   }
 }
 

@@ -3787,7 +3787,7 @@ function authorizationTopLevelView(): void {
                   kind: "unlock",
                   prfOutput: bytesToBase64(prf.prfOutput),
                   prfSalt: bytesToBase64(prf.prfSalt),
-                  credentialId: prf.credentialId,
+                  ...(prf.credentialId ? { credentialId: prf.credentialId } : {}),
                   ...(prf.uv !== undefined ? { uv: prf.uv } : {}),
                 }
               } finally {
@@ -4030,7 +4030,7 @@ function authorizationTopLevelView(): void {
         kind: "unlock",
         prfOutput: bytesToBase64(assertion.prfOutput),
         prfSalt: bytesToBase64(assertion.prfSalt),
-        credentialId: assertion.credentialId,
+        ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
         ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
       }
       assertion.prfOutput.fill(0)

@@ -556,15 +556,31 @@ export async function buildWrapMeta(vmk: BytesLike, factors: PasskeyWrapFactor[]
   }
 }
 
+class CopyDecryptAuthError extends Error {
+  constructor() {
+    super("passkey copy authentication failed")
+    this.name = "CopyDecryptAuthError"
+  }
+}
+
 async function unwrapPasskeyCopy(copy: PasskeyPrfCopy, factor: PasskeyUnlockFactor): Promise<Uint8Array> {
   const prfSalt = base64ToBytes(copy.prf_salt)
   if (factor.prfSalt && bytesToBase64(factor.prfSalt) !== copy.prf_salt) {
     prfSalt.fill(0)
     throw new Error("passkey PRF salt does not match copy")
   }
+  const nonce = base64ToBytes(copy.nonce)
+  const wrapped = base64ToBytes(copy.wrapped)
   const kek = await derivePasskeyKek(factor.prfOutput, prfSalt)
   try {
-    return await aesgcmDecrypt(kek, base64ToBytes(copy.nonce), base64ToBytes(copy.wrapped))
+    return await aesgcmDecrypt(kek, nonce, wrapped)
+  } catch (error) {
+    // Narrow OperationError classification strictly to subtle.decrypt() itself,
+    // never HKDF derivation or base64 decoding.
+    if (typeof error === "object" && error !== null && (error as { name?: unknown }).name === "OperationError") {
+      throw new CopyDecryptAuthError()
+    }
+    throw error
   } finally {
     kek.fill(0)
     prfSalt.fill(0)
@@ -618,13 +634,7 @@ export async function unwrapVmk(wrapMeta: string | WrapMeta, factor: PasskeyUnlo
         }
       }
     } catch (error) {
-      if (
-        copy.kind === "passkey" &&
-        typeof error === "object" &&
-        error !== null &&
-        (error as { name?: unknown }).name === "OperationError" &&
-        isWellSizedPasskeyCopy(copy)
-      ) {
+      if (copy.kind === "passkey" && error instanceof CopyDecryptAuthError && isWellSizedPasskeyCopy(copy)) {
         sawValidCopyAuthError = true
         if (isCredentialIdMismatchAfterAuthFailure(copy, factor)) {
           wrongCredential = true

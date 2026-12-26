@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "buildHash": "d5384aa2b4dd8f4c4234c781415fa2af8d48be7a8243d5a86496cf485d4cf094",
+  "buildHash": "8ad8e3c61b977c9c410b52eaca3451e26ef515d14afe861b93adca917217eaee",
   "inputs": {
     "index.html": "sha256-9l3JbbT1sU+VTxfxRpMTYnBD3nY71SNO3TSlArsA3uc=",
     "package-lock.json": "sha256-I4aPy+X06EHJSb/z/0mnRpJrlJ65G7azpMEle+VTPRs=",
@@ -65,7 +65,7 @@
     "src/hdPhrase.test.ts": "sha256-XK7T/4H+iB/nhjNVfBJ0thpoRSWyrdHyiP02XjZzoq0=",
     "src/hdPhrase.ts": "sha256-GGanflG8+aJjdsSUiYM3PU2O0bul+o6Bqle3SeWg4yA=",
     "src/i18n.ts": "sha256-t/hodyNDsNx1UpwlWIyqFVo8SYdu8u8w+HsBg8O25Eg=",
-    "src/main.ts": "sha256-YUkIeZ992KnrKcglR2Lm97v0usufNLlOL+GtY4I4xoo=",
+    "src/main.ts": "sha256-TkyEolJrM28w/vuXDV2NKeB/oXOM6eX99dhsJUV62j0=",
     "src/nodeCryptoShim.ts": "sha256-n6seFIMDKWKJe+3FSg86OHyDUaCO/txOsykd/MjB9M0=",
     "src/operationContext.ts": "sha256-j0HrwP/h5DoOoVH1eueStknh1IIErFD+h9g4hyHo6Ow=",
     "src/operationUi.test.ts": "sha256-GPxrKctGJ0IF53cV0f2wnBnSKN6lfnBSAwJbTsv0WeQ=",
@@ -162,13 +162,13 @@
     "src/totp.ts": "sha256-dQCRSulaGcaysV1AfGizIPfKA1Ublg0oMwNADlh24o8=",
     "src/typedReviewFallback.test.ts": "sha256-7/hCOxwFSha0dGsWBT9xXGzH9nAAaJpv8mMo5aSFo7s=",
     "src/vaultCrypto.test.ts": "sha256-GO1i9BO8104sbhCuZhFlzI38AlX3vgeq7L9Hs4L7ubw=",
-    "src/vaultCrypto.ts": "sha256-4WjnVKCVPbXBOxRIsE/Y0amHInQJ005Y0nVfrn2NoaQ=",
+    "src/vaultCrypto.ts": "sha256-jHdvBioBMJpwm6bLwtH7VmzvFda5Sl+8rQVxHoylQ28=",
     "src/vaultLifecycle.test.ts": "sha256-99L9o0GR/MLDvpDA4R237fVsSviretD0Qe8hTzxziYk=",
     "src/vaultLifecycle.ts": "sha256-wy51CsZ+hsrsPGrpWvT7y4FMkBt3xN9v/vUu2sI0qNM=",
     "src/vite-env.d.ts": "sha256-fVbxB7TGu91x15c44JK1L7fyLz4vP2MRXBfApxeqssE=",
     "src/webauthn.test.ts": "sha256-ZC5Cmz/3g9yTf4dSED4rY8EPB9+vGGmyy6nNxqKtmfc=",
-    "src/webauthn.ts": "sha256-+6ntM6p21Lzzmi4GdJwEfnTpCnKfN6vW0lSR6cn9tNY=",
-    "src/wrongCredentialUnlock.test.ts": "sha256-+D2jaHSZFclVmXrvRYIXzwnJZwPv7Sl1zXBWrqnQc/Q=",
+    "src/webauthn.ts": "sha256-GDZz0dmPuSkMgiehwqMbQ/GR0llQWp7og0z7LRob1so=",
+    "src/wrongCredentialUnlock.test.ts": "sha256-oIC1lam0mz7wc1VAfKOz9QsNcQ5XW/snebRMrhuMDeE=",
     "tsconfig.json": "sha256-finv83OFMgP56McE32EjFIfhBWmr/7hEK3f5xgBxQVA=",
     "vite.config.ts": "sha256-2o4a4cn81Z4w6hKu93NyRMOJAlTRI9cqEuvXmkXB/hE="
   }
