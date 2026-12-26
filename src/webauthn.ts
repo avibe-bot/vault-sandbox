@@ -405,7 +405,7 @@ export function readPasskeyPrfResult(credential: PublicKeyCredential | null): Ui
 function readPasskeyPrfPair(
   credential: PublicKeyCredential | null,
   requireSecond: boolean,
-  deferNon32ToWeakKeyCheck = false,
+  strictLength: "exact32" | "nonEmpty" | "deferToWeakKey" = "exact32",
 ): { first: Uint8Array; second?: Uint8Array } {
   const ext = credential?.getClientExtensionResults() as
     | {
@@ -420,7 +420,7 @@ function readPasskeyPrfPair(
   const firstRaw = ext?.prf?.results?.first
   if (!firstRaw) throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
   const first = copyBytes(firstRaw, "passkey PRF output")
-  if (first.byteLength === 0 || (!deferNon32ToWeakKeyCheck && first.byteLength !== 32)) {
+  if (first.byteLength === 0 || (strictLength === "exact32" && first.byteLength !== 32)) {
     first.fill(0)
     throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
   }
@@ -431,7 +431,7 @@ function readPasskeyPrfPair(
     throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
   }
   const second = copyBytes(secondRaw, "passkey PRF probe output")
-  if (second.byteLength === 0 || (!deferNon32ToWeakKeyCheck && second.byteLength !== 32)) {
+  if (second.byteLength === 0 || (strictLength === "exact32" && second.byteLength !== 32)) {
     first.fill(0)
     second.fill(0)
     throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
@@ -452,7 +452,7 @@ export async function assertPasskeyPrf(
   entries: PasskeyPrfSalt[],
   currentRpId: string,
   abortSignal?: AbortSignal,
-  options?: { probeSalt?: Uint8Array; checkWeakKey?: boolean },
+  options?: { probeSalt?: Uint8Array; checkWeakKey?: boolean; requireUv?: boolean },
 ): Promise<{
   prfOutput: Uint8Array
   prfSalt: Uint8Array
@@ -473,18 +473,22 @@ export async function assertPasskeyPrf(
   }
   if (!assertion) throw new VaultUnlockError("passkey_cancelled", "passkey-cancelled", { retryable: true })
   const uv = readAssertionUv(assertion)
-  if (uv === false) {
+  // On strict new-wrap / explicit requireUv paths, enforce UV === true before returning.
+  // On ordinary unlock paths, propagate uv into unwrapVmkWithCopy so working vaults never
+  // lock out and uv === false is classified as passkey_uv_missing only if all copies fail.
+  const strictNewWrap = options?.checkWeakKey === true
+  if ((strictNewWrap || options?.requireUv === true) && uv === false) {
     throw new VaultUnlockError("passkey_uv_missing", "passkey-uv-missing")
   }
   const { first: prfOutput, second: probeOutput } = readPasskeyPrfPair(
     assertion,
     options?.probeSalt !== undefined,
-    options?.checkWeakKey === true,
+    strictNewWrap ? "deferToWeakKey" : "nonEmpty",
   )
   const credentialId = bytesToBase64(assertion.rawId)
   const used = entries.find((entry) => entry.credentialId === credentialId)
   const prfSalt = used?.prfSalt ?? entries[0].prfSalt
-  if (options?.checkWeakKey) {
+  if (strictNewWrap) {
     try {
       assertStrongPasskeyPrfOutput({
         prfOutput,
@@ -540,7 +544,7 @@ export async function assertPasskeyPrfWithAssertion(
   if (uv === false) {
     throw new VaultUnlockError("passkey_uv_missing", "passkey-uv-missing")
   }
-  const { first: prfOutput } = readPasskeyPrfPair(credential, false)
+  const { first: prfOutput } = readPasskeyPrfPair(credential, false, "exact32")
   const credentialId = bytesToBase64(credential.rawId)
   const used = entries.find((entry) => entry.credentialId === credentialId)
   return {
@@ -562,14 +566,6 @@ export async function confirmWithPasskeyUv(
     credentialRequestOptions(passkeyUserVerificationOptions(entries, currentRpId, challenge), abortSignal),
   )) as PublicKeyCredential | null
   if (!assertion) throw new Error("passkey-cancelled")
-}
-
-export async function produceAssertionCredential(webauthn: unknown): Promise<SerializedCredential> {
-  const assertion = (await navigator.credentials.get({
-    publicKey: passkeyAssertionOptionsFromJson(webauthn),
-  })) as PublicKeyCredential | null
-  if (!assertion) throw new Error("passkey-cancelled")
-  return serializeAssertionCredential(assertion)
 }
 
 const CROSS_ORIGIN_ANCESTOR_WEBAUTHN_ERROR = /ancestor|not the same as its|cross-?origin|different origin/i
@@ -649,10 +645,15 @@ export async function createPasskeyCredentialWithPrf(input: {
       prfSalt: input.prfSalt,
       probeSalt,
     })
-    const credential = (await navigator.credentials.create({
-      publicKey: options,
-      ...(input.abortSignal ? { signal: input.abortSignal } : {}),
-    })) as PublicKeyCredential | null
+    let credential: PublicKeyCredential | null
+    try {
+      credential = (await navigator.credentials.create({
+        publicKey: options,
+        ...(input.abortSignal ? { signal: input.abortSignal } : {}),
+      })) as PublicKeyCredential | null
+    } catch (error) {
+      throw classifyWebAuthnGetError(error, input.abortSignal)
+    }
     if (!credential) throw new VaultUnlockError("passkey_cancelled", "passkey-cancelled", { retryable: true })
     const credentialId = bytesToBase64(credential.rawId)
     const serialized = serializeAttestationCredential(credential)

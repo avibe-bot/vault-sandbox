@@ -618,26 +618,27 @@ export async function wrapPasskeyCompatEntry(input: {
   vmk: Uint8Array
   prfOutput: Uint8Array
   prfSalt: Uint8Array
+  probeOutput: Uint8Array
+  probeSalt: Uint8Array
   credentialId: string
+  rpId: string
   deviceClass: PasskeyCompatDeviceClass
   copyId?: string
   nonce?: Uint8Array
   createdAt?: string
-  probeOutput?: Uint8Array
-  probeSalt?: Uint8Array
-  rpId?: string
 }): Promise<PasskeyCompatEntry> {
   if (input.vmk.byteLength !== 32) throw new Error("VMK must be 32 bytes")
   if (input.prfSalt.byteLength !== 32) throw new Error("prfSalt must be 32 bytes")
   decodeCanonicalPaddedBase64(input.credentialId, 1, 1023, "credentialId")
+  assertNonEmptyText(input.rpId, 253, "rpId")
   if (!isValidDeviceClass(input.deviceClass)) throw new Error("invalid device_class")
   assertStrongPasskeyPrfOutput({
     prfOutput: input.prfOutput,
     prfSalt: input.prfSalt,
-    ...(input.probeOutput !== undefined ? { probeOutput: input.probeOutput } : {}),
-    ...(input.probeSalt !== undefined ? { probeSalt: input.probeSalt } : {}),
+    probeOutput: input.probeOutput,
+    probeSalt: input.probeSalt,
     credentialId: input.credentialId,
-    ...(input.rpId !== undefined ? { rpId: input.rpId } : {}),
+    rpId: input.rpId,
   })
   const copyId = input.copyId ?? newCompatCopyId()
   if (!isValidCopyId(copyId)) throw new Error("invalid copy_id")

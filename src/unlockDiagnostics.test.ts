@@ -42,7 +42,10 @@ async function buildTwoCopyRoot(createdAt = "2026-12-26T10:05:00Z") {
     vmk,
     prfOutput: prfB,
     prfSalt,
+    probeOutput: strongPrf(22),
+    probeSalt: newPasskeyPrfSalt(),
     credentialId: credId,
+    rpId: "sandbox.avibe.bot",
     deviceClass: "ios",
     createdAt,
   })

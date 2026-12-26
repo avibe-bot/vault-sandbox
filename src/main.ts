@@ -5,6 +5,7 @@ import { RpcServer, RpcError, BUILD, CHANNEL, VERSION, type Appearance, type Rpc
 import { PasskeyPrfWeakKeyError } from "./prfWeakKey"
 import {
   classifyUnlockErrorForDiagnostic,
+  evaluatePostUnlockDrift,
   parseDriftSuppressionHint,
   type DriftSuppressionHint,
   type PasskeyDiagnosticEvent,
@@ -48,6 +49,7 @@ import {
   type VaultState,
 } from "./vaultLifecycle"
 import {
+  PasskeyTimeoutError,
   assertPasskeyPrf,
   assertPasskeyPrfWithAssertion,
   confirmWithPasskeyUv,
@@ -378,9 +380,11 @@ const AUTHORIZATION_WINDOW_WAITING_HINT_MS = 8 * 1000
 // so that page resumes, and the follow-up opens a fresh window from a click.
 const AUTHORIZATION_FOLLOW_UP_TIMEOUT_MS = 5 * 1000
 const AUTHORIZATION_FOLLOW_UP_CLOSE_MS = 1500
+const PASSKEY_UNLOCK_TIMEOUT_MS = 120 * 1000
 
 const server = new RpcServer()
 let handshakePolicyPinned = false
+let pendingDriftSuppressionHint: DriftSuppressionHint | null = null
 
 function isAppearance(value: unknown): value is Appearance {
   if (typeof value !== "object" || value === null) return false
@@ -507,6 +511,57 @@ function pinnedVaultHost(): string | null {
 
 function emitPasskeyDiagnostic(event: PasskeyDiagnosticEvent): void {
   server.emit("vault.diagnostic", event)
+}
+
+function activeDriftSuppressionHint(explicit?: DriftSuppressionHint): DriftSuppressionHint | undefined {
+  return explicit ?? pendingDriftSuppressionHint ?? undefined
+}
+
+function consumeDriftSuppressionHint(matchedHint: DriftSuppressionHint | undefined): void {
+  if (!matchedHint) return
+  if (
+    pendingDriftSuppressionHint &&
+    pendingDriftSuppressionHint.expectedCopyId === matchedHint.expectedCopyId &&
+    pendingDriftSuppressionHint.expectedRootSha256 === matchedHint.expectedRootSha256
+  ) {
+    pendingDriftSuppressionHint = null
+  }
+  server.emit("vault.driftHintConsumed", {
+    expectedCopyId: matchedHint.expectedCopyId,
+    expectedRootSha256: matchedHint.expectedRootSha256,
+  })
+}
+
+async function withPasskeyTimeout<T>(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController()
+  const onParentAbort = (): void => {
+    if (!controller.signal.aborted) {
+      const reason = (parentSignal as (AbortSignal & { reason?: unknown }) | undefined)?.reason
+      controller.abort(reason instanceof Error ? reason : new Error("operation-superseded"))
+    }
+  }
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      onParentAbort()
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      controller.abort(new PasskeyTimeoutError())
+    }
+  }, Math.max(1, timeoutMs))
+  try {
+    return await run(controller.signal)
+  } finally {
+    clearTimeout(timer)
+    parentSignal?.removeEventListener("abort", onParentAbort)
+  }
 }
 
 function extractSerializedAssertionMeta(assertion: SerializedCredential): {
@@ -644,7 +699,8 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
         if (input.passkey === "unlock") {
           if (result.kind !== "unlock") throw new Error("authorization unlock result is missing")
           enteredUnwrap = true
-          await unlockVmkFromPasskeyPrfAssertion({
+          const hint = activeDriftSuppressionHint()
+          const unlocked = await unlockVmkFromPasskeyPrfAssertion({
             wrapMeta: input.wrapMeta,
             currentRpId: rpId(),
             assertion: {
@@ -660,10 +716,12 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
             },
             abortSignal: merged.signal,
             vaultHost: pinnedVaultHost(),
+            ...(hint ? { driftSuppressionHint: hint } : {}),
             onDiagnostic: emitPasskeyDiagnostic,
             ...(input.policy ? { policy: input.policy } : {}),
             ...(input.onUnlocked ? { onCommitted: input.onUnlocked } : {}),
           })
+          if (unlocked.clearDriftSuppressionHint) consumeDriftSuppressionHint(hint)
         } else if (result.kind !== "confirmed") {
           throw new Error("authorization result is invalid")
         }
@@ -1366,14 +1424,19 @@ function shouldRetryAfterAuthorizationLockRace(error: unknown, wrapMeta: string)
 }
 
 async function unlockForOperation(wrapMeta: string, policy: VaultSessionPolicy = currentVaultSessionPolicy(), abortSignal?: AbortSignal): Promise<void> {
-  await unlockVmkFromPasskeyPrf({
-    wrapMeta,
-    currentRpId: rpId(),
-    policy,
-    abortSignal,
-    vaultHost: pinnedVaultHost(),
-    onDiagnostic: emitPasskeyDiagnostic,
-  })
+  const hint = activeDriftSuppressionHint()
+  const unlocked = await withPasskeyTimeout(abortSignal, PASSKEY_UNLOCK_TIMEOUT_MS, (signal) =>
+    unlockVmkFromPasskeyPrf({
+      wrapMeta,
+      currentRpId: rpId(),
+      policy,
+      abortSignal: signal,
+      vaultHost: pinnedVaultHost(),
+      ...(hint ? { driftSuppressionHint: hint } : {}),
+      onDiagnostic: emitPasskeyDiagnostic,
+    }),
+  )
+  if (unlocked.clearDriftSuppressionHint) consumeDriftSuppressionHint(hint)
 }
 
 async function unlockForOperationExclusive(wrapMeta: string, policy: VaultSessionPolicy = currentVaultSessionPolicy()): Promise<void> {
@@ -1991,6 +2054,7 @@ async function handleSetup(payload: unknown) {
 
 async function handleUnlock(payload: unknown) {
   const request = unlockRequest(payload)
+  const hint = activeDriftSuppressionHint(request.driftSuppressionHint)
   try {
     const currentRpId = rpId()
     const policy = request.policy ?? currentVaultSessionPolicy()
@@ -2008,20 +2072,23 @@ async function handleUnlock(payload: unknown) {
         signal,
         undefined,
         async () => {
-          result = await unlockVmkFromPasskeyPrf({
-            wrapMeta: request.wrapMeta,
-            currentRpId,
-            abortSignal: signal,
-            policy,
-            vaultHost: pinnedVaultHost(),
-            ...(request.driftSuppressionHint ? { driftSuppressionHint: request.driftSuppressionHint } : {}),
-            onDiagnostic: emitPasskeyDiagnostic,
-          })
+          result = await withPasskeyTimeout(signal, PASSKEY_UNLOCK_TIMEOUT_MS, (webAuthnSignal) =>
+            unlockVmkFromPasskeyPrf({
+              wrapMeta: request.wrapMeta,
+              currentRpId,
+              abortSignal: webAuthnSignal,
+              policy,
+              vaultHost: pinnedVaultHost(),
+              ...(hint ? { driftSuppressionHint: hint } : {}),
+              onDiagnostic: emitPasskeyDiagnostic,
+            }),
+          )
         },
       )
       if (!result) throw new Error("vault unlock did not complete")
       return result
     })
+    if (unlocked.clearDriftSuppressionHint) consumeDriftSuppressionHint(hint)
     // The requested policy drives this unlock's window, then becomes the
     // current policy only after the PRF unlock has succeeded.
     const committedPolicy = request.policy ? setVaultSessionPolicy(policy) : currentVaultSessionPolicy()
@@ -2032,6 +2099,7 @@ async function handleUnlock(payload: unknown) {
       policy: committedPolicy,
       ...(unlocked.copySwitched ? { copySwitched: true } : {}),
       ...(unlocked.clearDriftSuppressionHint ? { clearDriftSuppressionHint: true } : {}),
+      ...(unlocked.clearDriftSuppressionHint && hint ? { driftHintConsumed: hint } : {}),
     }
   } catch (error) {
     throw rpcFailure(error, "unlock_failed")
@@ -2074,13 +2142,29 @@ async function handleSealHdWallet(payload: unknown, rpcContext: RpcRequestContex
           snapshot.assertCurrent()
           const sealed = parseHdAuthorizationResult(result, channelRequest)
           snapshot.assertCurrent()
+          if (sealed.matchedCopyId !== undefined && sealed.copyCount !== undefined) {
+            const hint = activeDriftSuppressionHint()
+            const drift = evaluatePostUnlockDrift({
+              wrapMeta: request.wrapMeta,
+              matchedCopyId: sealed.matchedCopyId,
+              copyCount: sealed.copyCount,
+              vaultHost: pinnedVaultHost(),
+              ...(hint ? { driftSuppressionHint: hint } : {}),
+            })
+            if (drift.diagnostic) emitPasskeyDiagnostic(drift.diagnostic)
+            if (drift.clearDriftSuppressionHint) consumeDriftSuppressionHint(hint)
+          }
           return { envelope: sealed.envelope, accounts: sealed.accounts, expectedAccount0: sealed.expectedAccount0, establishingVmk: snapshot.freshSetup }
         } finally { merged.cleanup() }
       })
       completed = true
       return result
     } finally { snapshot.release({ completed }) }
-  } catch (error) { throw rpcFailure(error, "seal_hd_failed") }
+  } catch (error) {
+    const diagnostic = classifyUnlockErrorForDiagnostic(error, (payload as { wrapMeta?: string } | null)?.wrapMeta)
+    if (diagnostic) emitPasskeyDiagnostic(diagnostic)
+    throw rpcFailure(error, "seal_hd_failed")
+  }
 }
 
 async function handleReveal(payload: unknown, rpcContext: RpcRequestContext) {
@@ -2536,8 +2620,9 @@ async function requestStandardUpgradeAuthorization(
             }
             const validated = validateStandardUpgradeAssertion(result.assertion, context)
             const assertionMeta = extractSerializedAssertionMeta(validated)
+            const hint = activeDriftSuppressionHint()
             await withStandardUpgradeSessionUnlocking(upgradeSessionId, wrapMeta, async () => {
-              await unlockVmkFromPasskeyPrfAssertion({
+              const unlocked = await unlockVmkFromPasskeyPrfAssertion({
                 wrapMeta,
                 currentRpId: rpId(),
                 assertion: {
@@ -2547,11 +2632,13 @@ async function requestStandardUpgradeAuthorization(
                 },
                 abortSignal: merged.signal,
                 vaultHost: pinnedVaultHost(),
+                ...(hint ? { driftSuppressionHint: hint } : {}),
                 onDiagnostic: emitPasskeyDiagnostic,
                 onCommitted: (owner) => {
                   unlockSnapshot = owner
                 },
               })
+              if (unlocked.clearDriftSuppressionHint) consumeDriftSuppressionHint(hint)
             })
             if (merged.signal.aborted) throw operationAbortReason(merged.signal)
             unlockSnapshot?.assertCurrent()
@@ -2711,8 +2798,9 @@ async function requestStandardUpgradeKeyAuthorization(
             }
             const validated = validateStandardUpgradeKeyAssertion(result.assertion, context)
             const assertionMeta = extractSerializedAssertionMeta(validated)
+            const hint = activeDriftSuppressionHint()
             await withStandardUpgradeKeySessionUnlocking(upgradeSessionId, wrapMeta, async () => {
-              await unlockVmkFromPasskeyPrfAssertion({
+              const unlocked = await unlockVmkFromPasskeyPrfAssertion({
                 wrapMeta,
                 currentRpId: rpId(),
                 assertion: {
@@ -2722,11 +2810,13 @@ async function requestStandardUpgradeKeyAuthorization(
                 },
                 abortSignal: merged.signal,
                 vaultHost: pinnedVaultHost(),
+                ...(hint ? { driftSuppressionHint: hint } : {}),
                 onDiagnostic: emitPasskeyDiagnostic,
                 onCommitted: (owner) => {
                   unlockSnapshot = owner
                 },
               })
+              if (unlocked.clearDriftSuppressionHint) consumeDriftSuppressionHint(hint)
             })
             if (merged.signal.aborted) throw operationAbortReason(merged.signal)
             unlockSnapshot?.assertCurrent()
@@ -2860,7 +2950,8 @@ async function handleVerifyStandardUpgradeKey(payload: unknown, rpcContext: RpcR
         if (result.kind !== "unlock") {
           throw new RpcError("authorization_result_invalid", "standard upgrade key verification unlock is missing")
         }
-        await unlockVmkFromPasskeyPrfAssertion({
+        const hint = activeDriftSuppressionHint()
+        const unlocked = await unlockVmkFromPasskeyPrfAssertion({
           wrapMeta: vmkWrapMeta,
           currentRpId: rpId(),
           assertion: {
@@ -2877,11 +2968,13 @@ async function handleVerifyStandardUpgradeKey(payload: unknown, rpcContext: RpcR
           abortSignal: signal,
           stagedVerification: true,
           vaultHost: pinnedVaultHost(),
+          ...(hint ? { driftSuppressionHint: hint } : {}),
           onDiagnostic: emitPasskeyDiagnostic,
           onCommitted: (owner) => {
             unlockSnapshot = owner
           },
         })
+        if (unlocked.clearDriftSuppressionHint) consumeDriftSuppressionHint(hint)
       }
       const preopenedWindow = rpcContext.takeAuthorizationWindow()
       if (preopenedWindow) {
@@ -3790,11 +3883,17 @@ function authorizationTopLevelView(): void {
           return
         }
         let upgradeResult: TopLevelAuthorizationResult | undefined
+        let webAuthnInFlight = false
         const card = standardUpgradeAuthorizationCard(request.context, { hideCancel: window.self === window.top })
         const abortOnUnload = (): void =>
           controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
         const expiryTimer = setTimeout(
-          () => controller.abort(new RpcError("standard_upgrade_context_expired", "upgrade authorization has expired", true)),
+          () =>
+            controller.abort(
+              webAuthnInFlight
+                ? new PasskeyTimeoutError()
+                : new RpcError("standard_upgrade_context_expired", "upgrade authorization has expired", true),
+            ),
           remaining,
         )
         window.addEventListener("pagehide", abortOnUnload, { once: true })
@@ -3810,7 +3909,12 @@ function authorizationTopLevelView(): void {
               }),
             async () => {
               standardUpgradeRemainingMs(request.context)
-              upgradeResult = await requestStandardUpgradeAssertion(request.context, controller.signal, request.prfUnlock)
+              webAuthnInFlight = true
+              try {
+                upgradeResult = await requestStandardUpgradeAssertion(request.context, controller.signal, request.prfUnlock)
+              } finally {
+                webAuthnInFlight = false
+              }
             },
           ).finally(() => {
             clearTimeout(expiryTimer)
@@ -3832,11 +3936,17 @@ function authorizationTopLevelView(): void {
           return
         }
         let upgradeResult: TopLevelAuthorizationResult | undefined
+        let webAuthnInFlight = false
         const card = standardUpgradeKeyAuthorizationCard(request.context, { hideCancel: window.self === window.top })
         const abortOnUnload = (): void =>
           controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
         const expiryTimer = setTimeout(
-          () => controller.abort(new RpcError("standard_upgrade_context_expired", "upgrade authorization has expired", true)),
+          () =>
+            controller.abort(
+              webAuthnInFlight
+                ? new PasskeyTimeoutError()
+                : new RpcError("standard_upgrade_context_expired", "upgrade authorization has expired", true),
+            ),
           remaining,
         )
         window.addEventListener("pagehide", abortOnUnload, { once: true })
@@ -3852,7 +3962,12 @@ function authorizationTopLevelView(): void {
               }),
             async () => {
               standardUpgradeKeyRemainingMs(request.context.expiresAt)
-              upgradeResult = await requestStandardUpgradeKeyAssertion(request.context, controller.signal, request.prfUnlock)
+              webAuthnInFlight = true
+              try {
+                upgradeResult = await requestStandardUpgradeKeyAssertion(request.context, controller.signal, request.prfUnlock)
+              } finally {
+                webAuthnInFlight = false
+              }
             },
           ).finally(() => {
             clearTimeout(expiryTimer)
@@ -3876,11 +3991,17 @@ function authorizationTopLevelView(): void {
           return
         }
         let unlockResult: TopLevelAuthorizationResult | undefined
+        let webAuthnInFlight = false
         const card = standardUpgradeKeyVerifyAuthorizationCard(request.context, { hideCancel: window.self === window.top })
         const abortOnUnload = (): void =>
           controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
         const expiryTimer = setTimeout(
-          () => controller.abort(new RpcError("standard_upgrade_context_expired", "upgrade verification has expired", true)),
+          () =>
+            controller.abort(
+              webAuthnInFlight
+                ? new PasskeyTimeoutError()
+                : new RpcError("standard_upgrade_context_expired", "upgrade verification has expired", true),
+            ),
           remaining,
         )
         window.addEventListener("pagehide", abortOnUnload, { once: true })
@@ -3897,7 +4018,13 @@ function authorizationTopLevelView(): void {
             async () => {
               standardUpgradeKeyRemainingMs(request.context.expiresAt, Date.now(), 330_000)
               const entries = passkeyPrfSaltEntries(vmkWrapMeta)
-              const prf = await assertPasskeyPrf(entries, rpId(), controller.signal)
+              webAuthnInFlight = true
+              let prf: Awaited<ReturnType<typeof assertPasskeyPrf>>
+              try {
+                prf = await assertPasskeyPrf(entries, rpId(), controller.signal)
+              } finally {
+                webAuthnInFlight = false
+              }
               try {
                 unlockResult = {
                   kind: "unlock",
@@ -3930,11 +4057,17 @@ function authorizationTopLevelView(): void {
           return
         }
         let unlockResult: TopLevelAuthorizationResult | undefined
+        let webAuthnInFlight = false
         const card = passkeyRotateAuthorizeCard(request.context, { hideCancel: window.self === window.top })
         const abortOnUnload = (): void =>
           controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
         const expiryTimer = setTimeout(
-          () => controller.abort(new RpcError("context_expired", "passkey rotation expired", true)),
+          () =>
+            controller.abort(
+              webAuthnInFlight
+                ? new PasskeyTimeoutError()
+                : new RpcError("context_expired", "passkey rotation expired", true),
+            ),
           remaining,
         )
         window.addEventListener("pagehide", abortOnUnload, { once: true })
@@ -3952,7 +4085,13 @@ function authorizationTopLevelView(): void {
               const left = passkeyRotateRemainingMs(request.context.expiresAt)
               const entries = passkeyPrfSaltEntries(request.wrapMeta)
               const challenge = passkeyRotateAuthorizeChallengeBytes(request.context)
-              const prf = await assertPasskeyPrfWithAssertion(entries, rpId(), challenge, controller.signal, left)
+              webAuthnInFlight = true
+              let prf: Awaited<ReturnType<typeof assertPasskeyPrfWithAssertion>>
+              try {
+                prf = await assertPasskeyPrfWithAssertion(entries, rpId(), challenge, controller.signal, left)
+              } finally {
+                webAuthnInFlight = false
+              }
               try {
                 unlockResult = {
                   kind: "passkey-rotate-unlock",
@@ -3982,11 +4121,17 @@ function authorizationTopLevelView(): void {
           return
         }
         let createdResult: TopLevelAuthorizationResult | undefined
+        let webAuthnInFlight = false
         const card = passkeyRotateCreateCard(request.vaultHost, { hideCancel: window.self === window.top })
         const abortOnUnload = (): void =>
           controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
         const expiryTimer = setTimeout(
-          () => controller.abort(new RpcError("context_expired", "passkey rotation expired", true)),
+          () =>
+            controller.abort(
+              webAuthnInFlight
+                ? new PasskeyTimeoutError()
+                : new RpcError("context_expired", "passkey rotation expired", true),
+            ),
           remaining,
         )
         window.addEventListener("pagehide", abortOnUnload, { once: true })
@@ -4006,14 +4151,20 @@ function authorizationTopLevelView(): void {
               }
               const prfSalt = newPasskeyPrfSalt()
               try {
-                const created = await createPasskeyCredentialWithPrf({
-                  rpId: rpId(),
-                  vaultUserHandle: request.vaultUserHandle,
-                  displayName: "Avibe Vault",
-                  authzCreationOptions: request.authzRegistrationOptions,
-                  prfSalt,
-                  abortSignal: controller.signal,
-                })
+                webAuthnInFlight = true
+                let created: Awaited<ReturnType<typeof createPasskeyCredentialWithPrf>>
+                try {
+                  created = await createPasskeyCredentialWithPrf({
+                    rpId: rpId(),
+                    vaultUserHandle: request.vaultUserHandle,
+                    displayName: "Avibe Vault",
+                    authzCreationOptions: request.authzRegistrationOptions,
+                    prfSalt,
+                    abortSignal: controller.signal,
+                  })
+                } finally {
+                  webAuthnInFlight = false
+                }
                 try {
                   createdResult = {
                     kind: "passkey-rotate-created",
@@ -4049,11 +4200,17 @@ function authorizationTopLevelView(): void {
           return
         }
         let unlockResult: TopLevelAuthorizationResult | undefined
+        let webAuthnInFlight = false
         const card = passkeyRotateVerifyCard(request.context, { hideCancel: window.self === window.top })
         const abortOnUnload = (): void =>
           controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
         const expiryTimer = setTimeout(
-          () => controller.abort(new RpcError("context_expired", "passkey rotation expired", true)),
+          () =>
+            controller.abort(
+              webAuthnInFlight
+                ? new PasskeyTimeoutError()
+                : new RpcError("context_expired", "passkey rotation expired", true),
+            ),
           remaining,
         )
         window.addEventListener("pagehide", abortOnUnload, { once: true })
@@ -4071,7 +4228,13 @@ function authorizationTopLevelView(): void {
               const left = passkeyRotateRemainingMs(request.context.expiresAt)
               const entries = passkeyPrfSaltEntries(request.stagedNewWrapMeta)
               const challenge = passkeyRotateVerifyChallengeBytes(request.context)
-              const prf = await assertPasskeyPrfWithAssertion(entries, rpId(), challenge, controller.signal, left)
+              webAuthnInFlight = true
+              let prf: Awaited<ReturnType<typeof assertPasskeyPrfWithAssertion>>
+              try {
+                prf = await assertPasskeyPrfWithAssertion(entries, rpId(), challenge, controller.signal, left)
+              } finally {
+                webAuthnInFlight = false
+              }
               try {
                 unlockResult = {
                   kind: "passkey-rotate-unlock",
@@ -4141,7 +4304,9 @@ function authorizationTopLevelView(): void {
         })
         return
       }
-      const assertion = await assertPasskeyPrf(passkeyPrfSaltEntries(request.wrapMeta), rpId(), controller.signal)
+      const assertion = await withPasskeyTimeout(controller.signal, PASSKEY_UNLOCK_TIMEOUT_MS, (webAuthnSignal) =>
+        assertPasskeyPrf(passkeyPrfSaltEntries(request.wrapMeta), rpId(), webAuthnSignal),
+      )
       result = {
         kind: "unlock",
         prfOutput: bytesToBase64(assertion.prfOutput),
@@ -4212,6 +4377,10 @@ server.register("handshake", (payload) => {
   }
   const appearance = optionalAppearance(p.appearance)
   if (appearance) applyAppearance(appearance)
+  if (p.driftSuppressionHint !== undefined) {
+    pendingDriftSuppressionHint =
+      p.driftSuppressionHint === null ? null : parseDriftSuppressionHint(p.driftSuppressionHint)
+  }
   const policy = handshakePolicyPinned
     ? currentVaultSessionPolicy()
     : setVaultSessionPolicy(p.policy === undefined ? undefined : parseVaultSessionPolicy(p.policy))
@@ -4228,6 +4397,24 @@ server.register("handshake", (payload) => {
 
 server.register("set-appearance", (payload) => {
   applyAppearance(appearanceRequest(payload))
+  return { accepted: true }
+})
+
+server.register("set-drift-suppression-hint", (payload) => {
+  if (payload === null) {
+    pendingDriftSuppressionHint = null
+    return { accepted: true }
+  }
+  const record = asRecord(payload)
+  if (Object.prototype.hasOwnProperty.call(record, "driftSuppressionHint")) {
+    if (Object.keys(record).length !== 1) {
+      throw new RpcError("invalid_payload", "set-drift-suppression-hint has unexpected fields")
+    }
+    pendingDriftSuppressionHint =
+      record.driftSuppressionHint === null ? null : parseDriftSuppressionHint(record.driftSuppressionHint)
+    return { accepted: true }
+  }
+  pendingDriftSuppressionHint = parseDriftSuppressionHint(record)
   return { accepted: true }
 })
 

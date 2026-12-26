@@ -363,13 +363,30 @@ describe("passkeyCompatWire byte-for-byte parity with Python vectors (v3 + locke
       vmk,
       prfOutput: base64ToBytes(v.prf_b),
       prfSalt: base64ToBytes(stagedCompat.prf_salt),
+      probeOutput: Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 91) & 0xff),
+      probeSalt: newPasskeyPrfSalt(),
       credentialId: stagedCompat.credential_id,
-      deviceClass: stagedCompat.device_class,
+      rpId: "sandbox.avibe.bot",
+      deviceClass: "ios",
       copyId: stagedCompat.copy_id,
       nonce: base64ToBytes(stagedCompat.nonce),
       createdAt: stagedCompat.created_at,
     })
     expect(rewrapped).toEqual(stagedCompat)
+
+    // P3-2: wrapPasskeyCompatEntry MUST reject salt-insensitive probe (first === second)
+    await expect(
+      wrapPasskeyCompatEntry({
+        vmk,
+        prfOutput: base64ToBytes(v.prf_b),
+        prfSalt: base64ToBytes(stagedCompat.prf_salt),
+        probeOutput: base64ToBytes(v.prf_b),
+        probeSalt: newPasskeyPrfSalt(),
+        credentialId: stagedCompat.credential_id,
+        rpId: "sandbox.avibe.bot",
+        deviceClass: "ios",
+      }),
+    ).rejects.toThrow("passkey-prf-weak-key")
 
     // Verify metadata-only DEK verifier on Python vector sample_record (absent legacy record_meta)
     const sampleRes = await verifySampleRecordDek({

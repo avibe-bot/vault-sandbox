@@ -4,13 +4,18 @@ import { stableJson } from "./operationContext"
 import { PasskeyPrfWeakKeyError } from "./prfWeakKey"
 import { RpcError } from "./rpc"
 import {
+  PASSKEY_COMPAT_DEVICE_CLASSES,
   PASSKEY_COMPAT_MAX_ENTRIES,
   VaultUnlockError,
   isValidCopyId,
+  isValidDeviceClass,
   parseWrapMeta,
   validatePasskeyCompatEntryV1,
+  type PasskeyCompatDeviceClass,
   type WrapMeta,
 } from "./vaultCrypto"
+
+export { PASSKEY_COMPAT_DEVICE_CLASSES, isValidDeviceClass, type PasskeyCompatDeviceClass }
 import { isWebAuthnCancellationError } from "./webauthn"
 
 const utf8 = new TextEncoder()

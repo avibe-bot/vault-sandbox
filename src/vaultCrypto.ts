@@ -17,8 +17,17 @@ export const WRAP_SCHEME = "machine-aesgcm-v1"
 export const WRAP_META_VERSION = 1
 export const PASSKEY_COMPAT_AAD_DOMAIN = "avault:protected-vmk:passkey-compat:v1"
 export const PASSKEY_COMPAT_MAX_ENTRIES = 4
-export const PASSKEY_COMPAT_DEVICE_CLASSES = ["ios", "macos", "windows", "linux", "android", "other"] as const
+export const PASSKEY_COMPAT_DEVICE_CLASSES = [
+  "ios",
+  "ipados",
+  "macos",
+  "windows",
+  "linux",
+  "android",
+  "other",
+] as const
 export type PasskeyCompatDeviceClass = (typeof PASSKEY_COMPAT_DEVICE_CLASSES)[number]
+const PASSKEY_COMPAT_READER_DEVICE_CLASS_PATTERN = /^[a-z0-9_-]{1,32}$/
 
 export type VaultUnlockFailureCode =
   | "passkey_cancelled"
@@ -99,7 +108,7 @@ export type PasskeyCompatEntry = {
   nonce: string
   wrapped: string
   created_at: string
-  device_class: PasskeyCompatDeviceClass
+  device_class: string
 }
 
 export type UnwrapVmkResult = {
@@ -692,6 +701,10 @@ export function isValidDeviceClass(value: unknown): value is PasskeyCompatDevice
   return typeof value === "string" && (PASSKEY_COMPAT_DEVICE_CLASSES as readonly string[]).includes(value)
 }
 
+export function isValidReaderDeviceClass(value: unknown): value is string {
+  return typeof value === "string" && PASSKEY_COMPAT_READER_DEVICE_CLASS_PATTERN.test(value)
+}
+
 export function passkeyCompatAad(entry: Omit<PasskeyCompatEntry, "nonce" | "wrapped">): Uint8Array {
   return utf8(
     stableJson({
@@ -724,7 +737,7 @@ export function validatePasskeyCompatEntryV1(value: unknown): PasskeyCompatEntry
   decodeCanonicalPaddedBase64(value.nonce, NONCE_BYTES, NONCE_BYTES, "passkey_compat.nonce")
   decodeCanonicalPaddedBase64(value.wrapped, KEY_BYTES + 16, KEY_BYTES + 16, "passkey_compat.wrapped")
   if (!isValidUtcIsoSeconds(value.created_at)) throw new Error("invalid passkey_compat entry: invalid created_at")
-  if (!isValidDeviceClass(value.device_class)) throw new Error("invalid passkey_compat entry: invalid device_class")
+  if (!isValidReaderDeviceClass(value.device_class)) throw new Error("invalid passkey_compat entry: invalid device_class")
   return {
     v: 1,
     kdf: "webauthn-prf-hkdf-sha256",
@@ -835,16 +848,15 @@ export async function unwrapVmkWithCopy(
   factor: PasskeyUnlockFactor,
   options: { stagedVerification?: boolean } = {},
 ): Promise<UnwrapVmkResult> {
-  // 1. Pre-unwrap checks before touching any copy.
-  if (factor.uv === false) {
-    throw new VaultUnlockError("passkey_uv_missing", "passkey-uv-missing")
-  }
   const prfOutput = toUint8Array(factor.prfOutput, "passkey PRF output")
   let copy0Salt: Uint8Array | undefined
   let factorSalt: Uint8Array | undefined
   let assertionCredBytes: Uint8Array | undefined
   try {
-    if (prfOutput.length !== KEY_BYTES) {
+    // 1. Pre-unwrap check: reject only empty (0-byte) PRF before trying copies[0]
+    //    (matching 06c70f76 primary parity). Non-32B non-empty PRF may still open copies[0];
+    //    exact 32B PRF is enforced when attempting passkey_compat entries.
+    if (prfOutput.length === 0) {
       throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable")
     }
 
@@ -856,17 +868,16 @@ export async function unwrapVmkWithCopy(
     copy0Salt = primary.prfSalt
     const boundedCopyCount = validBoundedCopyCount(meta)
 
-    // Pre-unwrap credential ID check whenever copies[0].credential_id is present;
-    // when absent (read-only legacy primary path), skip ONLY the impossible stored-ID comparison.
+    // Record credential_id mismatch for post-failure classification ONLY; never pre-reject
+    // an ordinary unlock whose PRF decrypts cleanly (preserves 06c70f76 single-copy parity).
+    let credentialIdMismatch = false
     if (primary.credentialIdBytes && (factor.credentialIdBytes !== undefined || factor.credentialId !== undefined)) {
       assertionCredBytes =
         factor.credentialIdBytes !== undefined
           ? toUint8Array(factor.credentialIdBytes, "assertion credential id")
           : base64ToBytes(factor.credentialId as string)
       if (!equalBytes(assertionCredBytes, primary.credentialIdBytes)) {
-        throw new VaultUnlockError("passkey_wrong_credential", "passkey-wrong-credential", {
-          ...(boundedCopyCount !== undefined ? { copyCount: boundedCopyCount } : {}),
-        })
+        credentialIdMismatch = true
       }
     }
 
@@ -884,7 +895,8 @@ export async function unwrapVmkWithCopy(
       const vmk = await aesgcmDecrypt(kek0, primary.nonce, primary.wrapped)
       try {
         assertLength(vmk, KEY_BYTES, "VMK")
-        // Preserve existing primary unlock behavior: do NOT newly require root_meta on primary.
+        // Preserve existing primary unlock behavior: do NOT newly require root_meta on primary,
+        // and succeed even if uv === false, credentialId differed, or PRF length wasn't 32B.
         return { vmk, matchedCopyId: "primary", copyCount: boundedCopyCount ?? 1 }
       } catch (error) {
         vmk.fill(0)
@@ -903,6 +915,7 @@ export async function unwrapVmkWithCopy(
     // 4. ONLY after copies[0] rejected with OperationError, lazily evaluate passkey_compat.
     let firstCompatMalformedError: Error | null = null
     let compatAttempted = 0
+    let compatSkippedNon32Prf = false
     if (primaryAuthFailed && Object.prototype.hasOwnProperty.call(meta, "passkey_compat") && meta.passkey_compat !== undefined) {
       const rawCompat = meta.passkey_compat as unknown
       if (!Array.isArray(rawCompat)) {
@@ -943,6 +956,11 @@ export async function unwrapVmkWithCopy(
             entry.prf_salt !== primary.copy.prf_salt
           ) {
             // Well-formed v1 entry for another credential/salt: silently skip as foreign.
+            continue
+          }
+          if (prfOutput.length !== KEY_BYTES) {
+            // Exact 32-byte PRF is required for passkey_compat entries.
+            compatSkippedNon32Prf = true
             continue
           }
           compatAttempted += 1
@@ -992,11 +1010,21 @@ export async function unwrapVmkWithCopy(
       }
     }
 
-    // 5. Terminal precedence: local malformed compat error wins over auth failure (NO audit event).
+    // 5. Terminal precedence when ALL applicable copies failed with OperationError:
+    //    local malformed compat error wins over any diagnostic failure (NO audit event).
     if (firstCompatMalformedError !== null) {
       throw firstCompatMalformedError
     }
     const copyCount = boundedCopyCount ?? 1
+    if (compatSkippedNon32Prf) {
+      throw new VaultUnlockError("passkey_prf_unavailable", "passkey-prf-unavailable", { copyCount })
+    }
+    if (credentialIdMismatch) {
+      throw new VaultUnlockError("passkey_wrong_credential", "passkey-wrong-credential", { copyCount })
+    }
+    if (factor.uv === false) {
+      throw new VaultUnlockError("passkey_uv_missing", "passkey-uv-missing", { copyCount })
+    }
     if (options.stagedVerification) {
       throw new VaultUnlockError("staged_passkey_unwrap_failed", "staged-passkey-unwrap-failed", { copyCount })
     }

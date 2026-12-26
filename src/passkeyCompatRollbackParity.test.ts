@@ -245,7 +245,10 @@ describe("Gate Deputy #3: Real-bundle rollback test (06c70f76 [v3.2.14 / rc27] +
       vmk,
       prfOutput: prfB,
       prfSalt,
+      probeOutput: strongPrf(22),
+      probeSalt: newPasskeyPrfSalt(),
       credentialId: credId,
+      rpId: "sandbox.avibe.bot",
       deviceClass: "ios",
       createdAt: "2026-12-26T12:00:00Z",
     })
@@ -298,7 +301,7 @@ describe("Gate Deputy #3: Real-bundle rollback test (06c70f76 [v3.2.14 / rc27] +
       expect(await openRootMetadata(env.wrap_meta, vmk)).toEqual(daemonMeta)
     }
 
-    // 3. Roll back to REAL earlier retained bundle 31abc4f6
+    // 3. Roll back to REAL earlier retained bundle 31abc4f6 (unlock + seal new + edit existing!)
     const rt31 = await bootSandbox({ kind: "retained", buildHash: BUNDLE_31AB })
     rt31.setPrfAnswer(prfA, credRaw)
     expect((await rt31.unlockViaRpc(rootWrapMeta)).ok).toBe(true)
@@ -311,8 +314,21 @@ describe("Gate Deputy #3: Real-bundle rollback test (06c70f76 [v3.2.14 / rc27] +
     })
     expect(sealNew31.ok, JSON.stringify(sealNew31)).toBe(true)
     const newEnv31 = sealNew31.result!.envelope as ProtectedRecordEnvelope
-    expect(parseWrapMeta(newEnv31.wrap_meta).passkey_compat).toEqual([compatB])
-    expect(await openRootMetadata(newEnv31.wrap_meta, vmk)).toEqual(daemonMeta)
+
+    const editInit31 = await rt31.rpc("seal", {
+      name: "INIT_STATIC",
+      kind: "static",
+      inputMode: "parent-value",
+      value: "edited-on-real-31abc4f6",
+      wrapMeta: rootWrapMeta,
+    })
+    expect(editInit31.ok, JSON.stringify(editInit31)).toBe(true)
+    const editedEnv31 = editInit31.result!.envelope as ProtectedRecordEnvelope
+
+    for (const env of [newEnv31, editedEnv31]) {
+      expect(parseWrapMeta(env.wrap_meta).passkey_compat).toEqual([compatB])
+      expect(await openRootMetadata(env.wrap_meta, vmk)).toEqual(daemonMeta)
+    }
 
     // 4. Upgrade back to the NEW build -> verify EVERY item unlocks on BOTH primary (PRF_A) AND compat (PRF_B),
     //    AND a 3rd compat entry (PRF_C) can still be added and unlocks all items!
@@ -330,6 +346,7 @@ describe("Gate Deputy #3: Real-bundle rollback test (06c70f76 [v3.2.14 / rc27] +
 
     const allItems: Array<{ name: string; env: ProtectedRecordEnvelope; expectedBytes: Uint8Array }> = [
       { name: "INIT_STATIC", env: editedEnv06, expectedBytes: utf8.encode("edited-on-real-06c70f76") },
+      { name: "INIT_STATIC", env: editedEnv31, expectedBytes: utf8.encode("edited-on-real-31abc4f6") },
       { name: "INIT_KEY", env: initKeyEnv, expectedBytes: initKey.privateKey },
       { name: "NEW_ON_06C7", env: newEnv06, expectedBytes: utf8.encode("created-on-real-06c70f76") },
       { name: "NEW_ON_31AB", env: newEnv31, expectedBytes: utf8.encode("created-on-real-31abc4f6") },
@@ -357,7 +374,10 @@ describe("Gate Deputy #3: Real-bundle rollback test (06c70f76 [v3.2.14 / rc27] +
       vmk,
       prfOutput: prfC,
       prfSalt,
+      probeOutput: strongPrf(23),
+      probeSalt: newPasskeyPrfSalt(),
       credentialId: credId,
+      rpId: "sandbox.avibe.bot",
       deviceClass: "macos",
       createdAt: "2026-12-26T12:15:00Z",
     })
@@ -383,6 +403,8 @@ describe("Gate Deputy #4: Single-copy parity test (real 06c70f76 bundle vs new b
     const vmk = newVmk()
     const prfSalt = newPasskeyPrfSalt()
     const prfOk = strongPrf(10)
+    const prf16Ok = Uint8Array.from({ length: 16 }, (_, i) => (i * 13 + 7) & 0xff)
+    const prf64Ok = Uint8Array.from({ length: 64 }, (_, i) => (i * 11 + 3) & 0xff)
     const prfWrong = strongPrf(99)
     const credRaw = Uint8Array.from([4, 5, 6, 7, 8, 9, 10, 11])
     const credId = bytesToBase64(credRaw)
@@ -397,6 +419,8 @@ describe("Gate Deputy #4: Single-copy parity test (real 06c70f76 bundle vs new b
     // Build single-copy roots (NO passkey_compat!)
     const legacyNoCredRoot = await buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: prfOk, prfSalt }])
     const legacyWithCredRoot = await buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: prfOk, prfSalt, credentialId: credId }])
+    const primary16Root = await buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: prf16Ok, prfSalt, credentialId: credId }])
+    const primary64Root = await buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: prf64Ok, prfSalt, credentialId: credId }])
     let modernRoot = withWrapMetaMetadata(legacyWithCredRoot, {
       rpId: "sandbox.avibe.bot",
       vaultUserHandle: bytesToBase64(strongPrf(81)),
@@ -516,16 +540,37 @@ describe("Gate Deputy #4: Single-copy parity test (real 06c70f76 bundle vs new b
       results.corruptRootMetaPrimary = { ok: corruptPrimary.ok }
       expect(await rt.rpc("lock", {})).toMatchObject({ ok: true })
 
-      // 8. UV false & wrong credential (capture behavior on each bundle)
-      rt.setPrfAnswer(prfOk, credRaw, 0x01) // UV = 0
-      const uvFalse = await rt.unlockViaRpc(modernRoot)
-      results.uvFalse = { ok: uvFalse.ok, code: uvFalse.error?.code }
+      // 8. True 1-to-1 parity for valid PRF under UV=false, wrong credentialId, and non-32B primary PRF (16B & 64B)!
+      rt.setPrfAnswer(prfOk, credRaw, 0x01) // UV = 0 + valid PRF
+      const uvFalseValidPrf = await rt.unlockViaRpc(modernRoot)
+      results.uvFalseValidPrf = { ok: uvFalseValidPrf.ok }
       await rt.rpc("lock", {})
 
-      rt.setPrfAnswer(prfOk, wrongCredRaw, 0x05)
-      const wrongCred = await rt.unlockViaRpc(modernRoot)
-      results.wrongCred = { ok: wrongCred.ok, code: wrongCred.error?.code }
+      rt.setPrfAnswer(prfOk, wrongCredRaw, 0x05) // wrong cred + valid PRF
+      const wrongCredValidPrf = await rt.unlockViaRpc(modernRoot)
+      results.wrongCredValidPrf = { ok: wrongCredValidPrf.ok }
       await rt.rpc("lock", {})
+
+      rt.setPrfAnswer(prf16Ok, credRaw, 0x05) // 16B primary PRF
+      const non32Prf16 = await rt.unlockViaRpc(primary16Root)
+      results.non32Prf16 = { ok: non32Prf16.ok }
+      await rt.rpc("lock", {})
+
+      rt.setPrfAnswer(prf64Ok, credRaw, 0x05) // 64B primary PRF
+      const non32Prf64 = await rt.unlockViaRpc(primary64Root)
+      results.non32Prf64 = { ok: non32Prf64.ok }
+      await rt.rpc("lock", {})
+
+      // 9. Post-failure diagnostic classification when ALL copies fail OperationError:
+      rt.setPrfAnswer(prfWrong, credRaw, 0x01) // UV = 0 + wrong PRF
+      const uvFalseWrongPrf = await rt.unlockViaRpc(modernRoot)
+      const statusAfterUvWrong = await rt.rpc("status", { wrapMeta: modernRoot })
+      results.uvFalseWrongPrf = { ok: uvFalseWrongPrf.ok, state: statusAfterUvWrong.result?.state, code: uvFalseWrongPrf.error?.code }
+
+      rt.setPrfAnswer(prfWrong, wrongCredRaw, 0x05) // wrong cred + wrong PRF
+      const wrongCredWrongPrf = await rt.unlockViaRpc(modernRoot)
+      const statusAfterCredWrong = await rt.rpc("status", { wrapMeta: modernRoot })
+      results.wrongCredWrongPrf = { ok: wrongCredWrongPrf.ok, state: statusAfterCredWrong.result?.state, code: wrongCredWrongPrf.error?.code }
 
       return results
     }
@@ -533,7 +578,7 @@ describe("Gate Deputy #4: Single-copy parity test (real 06c70f76 bundle vs new b
     const oldRes = await runParityBattery({ kind: "retained", buildHash: BUNDLE_06C7 })
     const newRes = await runParityBattery({ kind: "new" })
 
-    // 1-to-1 parity assertions on every shared single-copy outcome & error class
+    // Strict 1-to-1 parity across EVERY valid unlock and pre-unwrap case (ZERO lockout regression!):
     expect(newRes.legacyNoCred).toEqual(oldRes.legacyNoCred)
     expect(newRes.legacyNoCred).toEqual({ unlockOk: true, sealOk: true })
     expect(newRes.legacyWithCred).toEqual(oldRes.legacyWithCred)
@@ -545,19 +590,30 @@ describe("Gate Deputy #4: Single-copy parity test (real 06c70f76 bundle vs new b
       staticOk: true,
       keypairOk: true,
     })
-    expect((newRes.wrongKey as { ok: boolean; state: string }).ok).toBe(false)
-    expect((oldRes.wrongKey as { ok: boolean; state: string }).ok).toBe(false)
-    expect((newRes.wrongKey as { state: string }).state).toBe((oldRes.wrongKey as { state: string }).state)
-    expect((newRes.wrongKey as { code: string }).code).toBe("passkey_copy_auth_failed")
     expect(newRes.cancelled).toEqual(oldRes.cancelled)
     expect(newRes.cancelled).toEqual({ ok: false, code: "passkey_cancelled" })
     expect(newRes.missingPrf).toEqual(oldRes.missingPrf)
     expect(newRes.missingPrf).toEqual({ ok: false, code: "passkey_prf_unavailable" })
     expect(newRes.corruptRootMetaPrimary).toEqual(oldRes.corruptRootMetaPrimary)
     expect(newRes.corruptRootMetaPrimary).toEqual({ ok: true })
+    expect(newRes.uvFalseValidPrf).toEqual(oldRes.uvFalseValidPrf)
+    expect(newRes.uvFalseValidPrf).toEqual({ ok: true })
+    expect(newRes.wrongCredValidPrf).toEqual(oldRes.wrongCredValidPrf)
+    expect(newRes.wrongCredValidPrf).toEqual({ ok: true })
+    expect(newRes.non32Prf16).toEqual(oldRes.non32Prf16)
+    expect(newRes.non32Prf16).toEqual({ ok: true })
+    expect(newRes.non32Prf64).toEqual(oldRes.non32Prf64)
+    expect(newRes.non32Prf64).toEqual({ ok: true })
 
-    // Verify new build's tightened pre-unwrap checks
-    expect(newRes.uvFalse).toEqual({ ok: false, code: "passkey_uv_missing" })
-    expect(newRes.wrongCred).toEqual({ ok: false, code: "passkey_wrong_credential" })
+    // Exact post-OperationError diagnostic classification (both bundles fail & stay locked;
+    // 06c70f76 returned generic `unlock_failed`, new build reports the exact closed diagnostic code):
+    expect(oldRes.wrongKey).toEqual({ ok: false, state: "locked", code: "unlock_failed" })
+    expect(newRes.wrongKey).toEqual({ ok: false, state: "locked", code: "passkey_copy_auth_failed" })
+
+    expect(oldRes.uvFalseWrongPrf).toEqual({ ok: false, state: "locked", code: "unlock_failed" })
+    expect(newRes.uvFalseWrongPrf).toEqual({ ok: false, state: "locked", code: "passkey_uv_missing" })
+
+    expect(oldRes.wrongCredWrongPrf).toEqual({ ok: false, state: "locked", code: "unlock_failed" })
+    expect(newRes.wrongCredWrongPrf).toEqual({ ok: false, state: "locked", code: "passkey_wrong_credential" })
   }, 30_000)
 })
