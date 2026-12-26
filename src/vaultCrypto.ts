@@ -2,13 +2,14 @@ import { Aes256Gcm, CipherSuite, HkdfSha256 } from "@hpke/core"
 import { DhkemX25519HkdfSha256 } from "@hpke/dhkem-x25519"
 import { ed25519 } from "@noble/curves/ed25519.js"
 import { secp256k1, schnorr } from "@noble/curves/secp256k1.js"
-import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
+import { bytesToHex, equalBytes, hexToBytes } from "@noble/curves/utils.js"
 import { ripemd160 } from "@noble/hashes/legacy.js"
 import { sha256 } from "@noble/hashes/sha2.js"
 import { keccak_256 } from "@noble/hashes/sha3.js"
 import { copyExactMessage, type ExactMessageInput } from "./exactMessage"
 import { parseHdRecordMetadata, parseHdWrapJson, validateHdEnvelopeFields, type HdRecordMetadata } from "./protectedHd"
 import { hasHdRecordMetadata } from "./protectedHdRaw"
+import { RpcError } from "./rpc"
 
 export const BLIND_BOX_SCHEME = "hpke-x25519-hkdfsha256-aes256gcm-v1"
 export const BLIND_BOX_HPKE_INFO = "avault:blind-box:v1"
@@ -50,6 +51,9 @@ export type PasskeyUnlockFactor = {
   kind: "passkey"
   prfOutput: BytesLike
   prfSalt?: BytesLike
+  credentialId?: string
+  credentialIdBytes?: BytesLike
+  uv?: boolean
 }
 
 export type PasskeyPrfCopy = {
@@ -567,8 +571,40 @@ async function unwrapPasskeyCopy(copy: PasskeyPrfCopy, factor: PasskeyUnlockFact
   }
 }
 
+function isWellSizedPasskeyCopy(copy: PasskeyPrfCopy): boolean {
+  try {
+    return (
+      base64ToBytes(copy.prf_salt).length === PASSKEY_PRF_SALT_BYTES &&
+      base64ToBytes(copy.nonce).length === NONCE_BYTES &&
+      base64ToBytes(copy.wrapped).length === KEY_BYTES + 16
+    )
+  } catch {
+    return false
+  }
+}
+
+function isCredentialIdMismatchAfterAuthFailure(copy: PasskeyPrfCopy, factor: PasskeyUnlockFactor): boolean {
+  if (typeof copy.credential_id !== "string" || copy.credential_id.length === 0) return false
+  if (factor.credentialIdBytes === undefined && (typeof factor.credentialId !== "string" || factor.credentialId.length === 0)) {
+    return false
+  }
+  try {
+    const stored = base64ToBytes(copy.credential_id)
+    const returned =
+      factor.credentialIdBytes !== undefined
+        ? toUint8Array(factor.credentialIdBytes, "credentialId")
+        : base64ToBytes(factor.credentialId as string)
+    if (stored.length === 0 || returned.length === 0) return false
+    return !equalBytes(returned, stored)
+  } catch {
+    return false
+  }
+}
+
 export async function unwrapVmk(wrapMeta: string | WrapMeta, factor: PasskeyUnlockFactor): Promise<Uint8Array> {
   const meta = parseWrapMeta(wrapMeta)
+  let sawValidCopyAuthError = false
+  let wrongCredential = false
   for (const copy of meta.copies) {
     try {
       if (copy.kind === "passkey") {
@@ -581,9 +617,39 @@ export async function unwrapVmk(wrapMeta: string | WrapMeta, factor: PasskeyUnlo
           throw error
         }
       }
-    } catch {
+    } catch (error) {
+      if (
+        copy.kind === "passkey" &&
+        typeof error === "object" &&
+        error !== null &&
+        (error as { name?: unknown }).name === "OperationError" &&
+        isWellSizedPasskeyCopy(copy)
+      ) {
+        sawValidCopyAuthError = true
+        if (isCredentialIdMismatchAfterAuthFailure(copy, factor)) {
+          wrongCredential = true
+        }
+      }
       // Wrong factor or corrupt copy; try the next independent VMK copy.
     }
+  }
+  if (sawValidCopyAuthError) {
+    if (wrongCredential) {
+      throw new RpcError(
+        "passkey_wrong_credential",
+        "passkey credential mismatch: the authenticator returned a different passkey than the one registered for this vault",
+      )
+    }
+    if (factor.uv === false) {
+      throw new RpcError(
+        "passkey_uv_missing",
+        "passkey user verification missing: the authenticator did not verify the user",
+      )
+    }
+    throw new RpcError(
+      "passkey_prf_mismatch",
+      "passkey PRF mismatch: the passkey returned a different key than the one that protects this vault",
+    )
   }
   throw new Error("no protected VMK copy could be unwrapped")
 }

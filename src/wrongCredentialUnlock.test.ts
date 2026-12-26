@@ -1,0 +1,496 @@
+import { createHash } from "node:crypto"
+import { ed25519 } from "@noble/curves/ed25519.js"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { unlockVmkFromPasskeyPrf, unlockVmkFromPasskeyPrfAssertion } from "./approvalUnlock"
+import { signedOperationContextMessage } from "./operationContext"
+import { revealEnvelopeHash } from "./revealRequest"
+import { BUILD, CHANNEL, RpcError, VERSION } from "./rpc"
+import { installCardDocument } from "./testDom"
+import {
+  buildWrapMeta,
+  bytesToBase64,
+  newPasskeyPrfSalt,
+  newVmk,
+  packProtectedRecord,
+  parseWrapMeta,
+  protectRootMetadata,
+  sealProtected,
+  unwrapVmk,
+  withRootMetadata,
+  withWrapMetaMetadata,
+} from "./vaultCrypto"
+import { resetVaultSessionForTests } from "./vaultLifecycle"
+
+const SANDBOX_ORIGIN = "https://sandbox.avibe.bot"
+const PARENT_ORIGIN = "https://app.avibe.bot"
+const utf8 = new TextEncoder()
+
+type RpcReply = {
+  id: string
+  ok: boolean
+  result?: Record<string, unknown>
+  error?: { code: string; message?: string; retryable?: boolean }
+}
+
+function authDataWithFlags(flags: number): ArrayBuffer {
+  const bytes = new Uint8Array(37)
+  bytes.set(createHash("sha256").update("sandbox.avibe.bot").digest(), 0)
+  bytes[32] = flags
+  return bytes.buffer
+}
+
+function makeFixture() {
+  const vmk = newVmk()
+  const prfSalt = newPasskeyPrfSalt()
+  const prfGood = Uint8Array.from({ length: 32 }, (_, i) => (i * 17 + 5) & 0xff)
+  const prfWrong = Uint8Array.from({ length: 32 }, (_, i) => (i * 19 + 99) & 0xff)
+  const storedCredRaw = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+  const storedCredId = bytesToBase64(storedCredRaw)
+  const wrongCredRaw = Uint8Array.from([91, 92, 93, 94, 95, 96, 97, 98, 99, 100])
+  const wrongCredId = bytesToBase64(wrongCredRaw)
+  const daemonPriv = Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + 13) & 0xff)
+  const daemonRootMeta = {
+    daemon: {
+      verificationKeys: [
+        { keyId: "k1", alg: "ed25519" as const, publicKey: bytesToBase64(ed25519.getPublicKey(daemonPriv)) },
+      ],
+    },
+  }
+  return { vmk, prfSalt, prfGood, prfWrong, storedCredRaw, storedCredId, wrongCredRaw, wrongCredId, daemonPriv, daemonRootMeta }
+}
+
+async function bootMainRuntime() {
+  vi.resetModules()
+  const events = new EventTarget()
+  const replies = new Map<string, (reply: RpcReply) => void>()
+  const parent = {
+    postMessage: (msg: Record<string, unknown>) => {
+      if (typeof msg.id === "string") replies.get(msg.id)?.(msg as unknown as RpcReply)
+    },
+  }
+  let getImpl: () => Promise<unknown> = async () => null
+  const get = vi.fn(() => getImpl())
+  const nav = {
+    credentials: { get, create: vi.fn() },
+    locks: { request: async (_name: string, _opts: unknown, cb: () => unknown) => cb() },
+    userAgent: "Macintosh",
+    platform: "MacIntel",
+    maxTouchPoints: 0,
+  }
+  const location = {
+    origin: SANDBOX_ORIGIN,
+    hostname: "sandbox.avibe.bot",
+    href: `${SANDBOX_ORIGIN}/index.html#mode=test`,
+    hash: "#mode=test",
+    search: "",
+  }
+  vi.stubGlobal("window", {
+    location,
+    navigator: nav,
+    self: {},
+    top: {},
+    parent,
+    opener: null,
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    open: vi.fn(),
+    close: vi.fn(),
+  })
+  vi.stubGlobal("navigator", nav)
+  vi.stubGlobal("BroadcastChannel", undefined)
+  const dom = installCardDocument(vi.stubGlobal)
+  const dispatch = (source: unknown, data: unknown, evOrigin = SANDBOX_ORIGIN) => {
+    const ev = new Event("message")
+    Object.assign(ev, { origin: evOrigin, source, data })
+    events.dispatchEvent(ev)
+  }
+  const rpc = (op: string, payload: unknown, authorizationWindow?: string): Promise<RpcReply> => {
+    const id = crypto.randomUUID()
+    const promise = new Promise<RpcReply>((resolve) => replies.set(id, resolve))
+    dispatch(
+      parent,
+      {
+        channel: CHANNEL,
+        version: VERSION,
+        id,
+        op,
+        payload,
+        ...(authorizationWindow ? { authorizationWindow } : {}),
+      },
+      PARENT_ORIGIN,
+    )
+    return promise.finally(() => replies.delete(id))
+  }
+  await import("./main")
+  const hs = await rpc("handshake", {
+    parentOrigin: PARENT_ORIGIN,
+    nonce: "wrong-cred-test-nonce-123456",
+    policy: { strictApprovals: false, windowSeconds: 300, parentValueSealAllowed: true },
+  })
+  expect(hs.ok).toBe(true)
+
+  async function clickContinue(): Promise<void> {
+    await vi.waitFor(
+      () => {
+        const btn = dom.card.querySelectorAll("button").find((b) => !b.classList.contains("secondary") && !b.disabled)
+        expect(btn).toBeTruthy()
+      },
+      { timeout: 2_000, interval: 10 },
+    )
+    dom.card.querySelectorAll("button").find((b) => !b.classList.contains("secondary") && !b.disabled)!.click()
+  }
+
+  return {
+    rpc,
+    dispatch,
+    clickContinue,
+    setGetHandler: (fn: () => Promise<unknown>) => {
+      getImpl = fn
+    },
+  }
+}
+
+afterEach(() => {
+  resetVaultSessionForTests()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe("post-OperationError unlock failure classification (wrong_credential > uv_missing > prf_mismatch)", () => {
+  it("never pre-rejects: different credentialId, uv === false, or non-32B non-empty PRF all unlock cleanly when copies[0] decrypts", async () => {
+    const f = makeFixture()
+    const wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+
+    // 1. Different credentialId + valid PRF -> unlocks!
+    expect(
+      await unwrapVmk(wrapMeta, {
+        kind: "passkey",
+        prfOutput: f.prfGood,
+        prfSalt: f.prfSalt,
+        credentialId: f.wrongCredId,
+        uv: true,
+      }),
+    ).toEqual(f.vmk)
+
+    // 2. uv === false + valid PRF -> unlocks!
+    expect(
+      await unwrapVmk(wrapMeta, {
+        kind: "passkey",
+        prfOutput: f.prfGood,
+        prfSalt: f.prfSalt,
+        credentialId: f.storedCredId,
+        uv: false,
+      }),
+    ).toEqual(f.vmk)
+
+    // 3. Non-32B non-empty PRF (16B) + valid wrap -> unlocks!
+    const prf16 = Uint8Array.from({ length: 16 }, (_, i) => i + 1)
+    const wrapMeta16 = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: prf16, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+    expect(
+      await unwrapVmk(wrapMeta16, {
+        kind: "passkey",
+        prfOutput: prf16,
+        prfSalt: f.prfSalt,
+        credentialId: f.storedCredId,
+        uv: true,
+      }),
+    ).toEqual(f.vmk)
+
+    // 4. Popup assertion unlock succeeds despite different credentialId and uv === false
+    const unlocked = await unlockVmkFromPasskeyPrfAssertion({
+      wrapMeta,
+      currentRpId: "sandbox.avibe.bot",
+      assertion: {
+        prfOutput: new Uint8Array(f.prfGood),
+        prfSalt: new Uint8Array(f.prfSalt),
+        credentialId: f.wrongCredId,
+        uv: false,
+      },
+    })
+    expect(unlocked.state).toBe("unlocked")
+  })
+
+  it("classifies all 3 exact causes ONLY after OperationError and keeps malformed roots unchanged", async () => {
+    const f = makeFixture()
+    const wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+
+    // 1. Different credentialId + wrong PRF (even if uv === false) -> passkey_wrong_credential
+    await expect(
+      unwrapVmk(wrapMeta, {
+        kind: "passkey",
+        prfOutput: f.prfWrong,
+        prfSalt: f.prfSalt,
+        credentialId: f.wrongCredId,
+        uv: false,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_wrong_credential")
+
+    // 2. Matching credentialId + uv === false + wrong PRF -> passkey_uv_missing
+    await expect(
+      unwrapVmk(wrapMeta, {
+        kind: "passkey",
+        prfOutput: f.prfWrong,
+        prfSalt: f.prfSalt,
+        credentialId: f.storedCredId,
+        uv: false,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_uv_missing")
+
+    // 3. Matching credentialId (including base64url byte-equal variant & omitted credId) + uv === true + wrong PRF -> passkey_prf_mismatch
+    const storedB64Url = f.storedCredId.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+    for (const matchingId of [f.storedCredId, storedB64Url, undefined]) {
+      await expect(
+        unwrapVmk(wrapMeta, {
+          kind: "passkey",
+          prfOutput: f.prfWrong,
+          prfSalt: f.prfSalt,
+          ...(matchingId ? { credentialId: matchingId } : {}),
+          uv: true,
+        }),
+      ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_prf_mismatch")
+    }
+
+    // 4. Legacy root without copies[0].credential_id + uv === true + wrong PRF -> passkey_prf_mismatch (NEVER passkey_wrong_credential!)
+    const legacyWrapMeta = await buildWrapMeta(f.vmk, [{ kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt }])
+    await expect(
+      unwrapVmk(legacyWrapMeta, {
+        kind: "passkey",
+        prfOutput: f.prfWrong,
+        prfSalt: f.prfSalt,
+        credentialId: f.wrongCredId,
+        uv: true,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_prf_mismatch")
+
+    // 5. Legacy root without copies[0].credential_id + uv === false + wrong PRF -> passkey_uv_missing
+    await expect(
+      unwrapVmk(legacyWrapMeta, {
+        kind: "passkey",
+        prfOutput: f.prfWrong,
+        prfSalt: f.prfSalt,
+        credentialId: f.wrongCredId,
+        uv: false,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_uv_missing")
+
+    // 6. Malformed root (invalid JSON, truncated wrapped) -> existing malformed error unchanged (never any of the 3 codes!)
+    await expect(
+      unwrapVmk("{not-json", { kind: "passkey", prfOutput: f.prfWrong, credentialId: f.wrongCredId, uv: false }),
+    ).rejects.not.toBeInstanceOf(RpcError)
+
+    const truncated = parseWrapMeta(wrapMeta)
+    truncated.copies[0].wrapped = bytesToBase64(Uint8Array.of(1, 2, 3, 4))
+    let truncErr: unknown
+    try {
+      await unwrapVmk(JSON.stringify(truncated), {
+        kind: "passkey",
+        prfOutput: f.prfWrong,
+        prfSalt: f.prfSalt,
+        credentialId: f.wrongCredId,
+        uv: false,
+      })
+    } catch (error) {
+      truncErr = error
+    }
+    expect(truncErr).not.toBeInstanceOf(RpcError)
+    expect((truncErr as Error).message).toBe("no protected VMK copy could be unwrapped")
+  })
+
+  it("propagates all 3 failure codes & unlocked parity through embedded unlock/seal and top-level popup reveal RPCs", async () => {
+    const f = makeFixture()
+    let wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+    wrapMeta = withWrapMetaMetadata(wrapMeta, { rpId: "sandbox.avibe.bot", vaultUserHandle: "wrong-cred-rpc-test" })
+    wrapMeta = withRootMetadata(wrapMeta, await protectRootMetadata(f.vmk, f.daemonRootMeta, wrapMeta))
+
+    const rt = await bootMainRuntime()
+
+    // 1. Embedded unlock: different credentialId + valid PRF -> unlocks cleanly!
+    rt.setGetHandler(async () => ({
+      rawId: f.wrongCredRaw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x05) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfGood).buffer } } }),
+    }))
+    const okCredPromise = rt.rpc("unlock", { wrapMeta })
+    await rt.clickContinue()
+    expect(await okCredPromise).toMatchObject({ ok: true, result: { state: "unlocked" } })
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+
+    // 2. Embedded unlock: uv === false + valid PRF -> unlocks cleanly!
+    rt.setGetHandler(async () => ({
+      rawId: f.storedCredRaw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x01) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfGood).buffer } } }),
+    }))
+    const okUvPromise = rt.rpc("unlock", { wrapMeta })
+    await rt.clickContinue()
+    expect(await okUvPromise).toMatchObject({ ok: true, result: { state: "unlocked" } })
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+
+    // 3. Embedded unlock: different credentialId + wrong PRF -> passkey_wrong_credential
+    rt.setGetHandler(async () => ({
+      rawId: f.wrongCredRaw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x05) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfWrong).buffer } } }),
+    }))
+    const wrongCredPromise = rt.rpc("unlock", { wrapMeta })
+    await rt.clickContinue()
+    expect(await wrongCredPromise).toMatchObject({ ok: false, error: { code: "passkey_wrong_credential" } })
+
+    // 4. Embedded unlock: matching credentialId + uv === false + wrong PRF -> passkey_uv_missing
+    rt.setGetHandler(async () => ({
+      rawId: f.storedCredRaw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x01) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfWrong).buffer } } }),
+    }))
+    const uvMissingPromise = rt.rpc("unlock", { wrapMeta })
+    await rt.clickContinue()
+    expect(await uvMissingPromise).toMatchObject({ ok: false, error: { code: "passkey_uv_missing" } })
+
+    // 5. Embedded unlock: matching credentialId + uv === true + wrong PRF -> passkey_prf_mismatch
+    rt.setGetHandler(async () => ({
+      rawId: f.storedCredRaw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x05) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfWrong).buffer } } }),
+    }))
+    const prfMismatchPromise = rt.rpc("unlock", { wrapMeta })
+    await rt.clickContinue()
+    expect(await prfMismatchPromise).toMatchObject({ ok: false, error: { code: "passkey_prf_mismatch" } })
+
+    // 6. Cancel & missing PRF stay passkey_cancelled / passkey_prf_unavailable
+    rt.setGetHandler(async () => {
+      throw new DOMException("user dismissed", "NotAllowedError")
+    })
+    const cancelPromise = rt.rpc("unlock", { wrapMeta })
+    await rt.clickContinue()
+    expect(await cancelPromise).toMatchObject({ ok: false, error: { code: "passkey_cancelled" } })
+
+    rt.setGetHandler(async () => ({
+      rawId: f.wrongCredRaw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x05) },
+      getClientExtensionResults: () => ({ prf: { results: {} } }),
+    }))
+    const missingPrfPromise = rt.rpc("unlock", { wrapMeta })
+    await rt.clickContinue()
+    expect(await missingPrfPromise).toMatchObject({ ok: false, error: { code: "passkey_prf_unavailable" } })
+
+    // 7. Embedded seal RPC (unlockForOperation path): wrong credentialId + wrong PRF -> passkey_wrong_credential
+    rt.setGetHandler(async () => ({
+      rawId: f.wrongCredRaw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x05) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfWrong).buffer } } }),
+    }))
+    expect(
+      await rt.rpc("seal", {
+        name: "WRONG_CRED_SEAL",
+        kind: "static",
+        inputMode: "parent-value",
+        value: "test",
+        wrapMeta,
+      }),
+    ).toMatchObject({ ok: false, error: { code: "passkey_wrong_credential" } })
+
+    // 8. Top-level popup unlock via locked reveal RPC: verify all 3 failure codes through popup channel!
+    const secretCtx = { name: "POPUP_SECRET", kind: "static" as const }
+    const envelope = packProtectedRecord(await sealProtected(utf8.encode("secret-val"), f.vmk, secretCtx), wrapMeta, secretCtx)
+    const runPopupReveal = async (
+      reqId: string,
+      unlockResult: { credentialId: string; uv: boolean },
+    ): Promise<RpcReply> => {
+      const revealContext = {
+        v: 2 as const,
+        purpose: "reveal" as const,
+        requestId: reqId,
+        display: { secrets: [{ name: "POPUP_SECRET", kind: "static" as const }] },
+        release: { name: "POPUP_SECRET", envelopeHash: { alg: "sha256" as const, digest: revealEnvelopeHash(envelope) } },
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        signature: { alg: "ed25519" as const, keyId: "k1", value: "" },
+      }
+      revealContext.signature.value = bytesToBase64(
+        ed25519.sign(utf8.encode(signedOperationContextMessage(revealContext)), f.daemonPriv),
+      )
+      const winId = `auth-win-${reqId}-123456`
+      const popup = {
+        closed: false,
+        focus: vi.fn(),
+        close: vi.fn(() => {
+          popup.closed = true
+        }),
+        postMessage: vi.fn((msg: Record<string, unknown>) => {
+          if (msg.type !== "authorization-request") return
+          queueMicrotask(() =>
+            rt.dispatch(popup, {
+              type: "authorization-approved",
+              build: BUILD,
+              id: winId,
+              result: {
+                kind: "unlock",
+                prfOutput: bytesToBase64(f.prfWrong),
+                prfSalt: bytesToBase64(f.prfSalt),
+                credentialId: unlockResult.credentialId,
+                uv: unlockResult.uv,
+              },
+            }),
+          )
+        }),
+      }
+      const p = rt.rpc(
+        "reveal",
+        { items: [{ material: { name: "POPUP_SECRET", envelope }, context: revealContext }] },
+        winId,
+      )
+      queueMicrotask(() => rt.dispatch(popup, { type: "authorization-ready", build: BUILD, id: winId }))
+      return p
+    }
+
+    expect(await runPopupReveal("req_popup_cred", { credentialId: f.wrongCredId, uv: true })).toMatchObject({
+      ok: false,
+      error: { code: "passkey_wrong_credential" },
+    })
+    expect(await runPopupReveal("req_popup_uv", { credentialId: f.storedCredId, uv: false })).toMatchObject({
+      ok: false,
+      error: { code: "passkey_uv_missing" },
+    })
+    expect(await runPopupReveal("req_popup_prf", { credentialId: f.storedCredId, uv: true })).toMatchObject({
+      ok: false,
+      error: { code: "passkey_prf_mismatch" },
+    })
+  }, 15_000)
+
+  it("direct unlockVmkFromPasskeyPrf propagates both credentialId and uv from assertPasskeyPrf", async () => {
+    const f = makeFixture()
+    const wrapMeta = await buildWrapMeta(f.vmk, [
+      { kind: "passkey", prfOutput: f.prfGood, prfSalt: f.prfSalt, credentialId: f.storedCredId },
+    ])
+    vi.stubGlobal("navigator", {
+      credentials: {
+        get: vi
+          .fn()
+          .mockResolvedValueOnce({
+            rawId: f.storedCredRaw.buffer,
+            response: { authenticatorData: authDataWithFlags(0x01) },
+            getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfWrong).buffer } } }),
+          })
+          .mockResolvedValueOnce({
+            rawId: f.wrongCredRaw.buffer,
+            response: { authenticatorData: authDataWithFlags(0x05) },
+            getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfWrong).buffer } } }),
+          }),
+      },
+    })
+    await expect(
+      unlockVmkFromPasskeyPrf({ wrapMeta, currentRpId: "sandbox.avibe.bot" }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_uv_missing")
+
+    await expect(
+      unlockVmkFromPasskeyPrf({ wrapMeta, currentRpId: "sandbox.avibe.bot" }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_wrong_credential")
+  })
+})
