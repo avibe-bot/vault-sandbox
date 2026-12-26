@@ -3,6 +3,7 @@ import { bytesToHex, equalBytes, hexToBytes } from "@noble/curves/utils.js"
 import { sha256 } from "@noble/hashes/sha2.js"
 import { assertCanonicalJson } from "./canonicalJson"
 import { stableJson } from "./operationContext"
+import { assertStrongPasskeyPrfOutput } from "./prfWeakKey"
 import { RpcError } from "./rpc"
 import {
   WRAP_SCHEME,
@@ -17,6 +18,7 @@ import {
   unpackProtectedRecord,
   unwrapProtectedDek,
   unwrapVmk,
+  validatePasskeyCompatArray,
   verifyDaemonBindingSignature,
   withRootMetadata,
   withWrapMetaMetadata,
@@ -197,9 +199,28 @@ function rootMetadata(value: unknown): VaultRootMetadata {
   return root as VaultRootMetadata
 }
 
-function baseRoot(raw: string, staged: boolean): WrapMeta {
-  const meta = parseWrapMeta(parseJson(raw) as WrapMeta)
-  exact(meta, ["v", "copies"], ["rp_id", "vault_user_handle", "root_meta", ...(!staged ? ["scheme"] : [])])
+const KNOWN_RECORD_ENVELOPE_KEYS = new Set(["scheme", "record_meta", "dek_nonce", "wrapped_dek"])
+
+function validateRootFields(meta: WrapMeta, staged: boolean): WrapMeta {
+  const allowed = new Set([
+    "v",
+    "copies",
+    "rp_id",
+    "vault_user_handle",
+    "root_meta",
+    ...(!staged ? ["scheme", "passkey_compat"] : []),
+  ])
+  for (const required of ["v", "copies"]) {
+    if (!Object.hasOwn(meta, required)) invalid("missing rotation root field")
+  }
+  for (const key of Object.keys(meta)) {
+    if (allowed.has(key)) continue
+    // Explicitly distinguish staged-forbidden passkey_compat or record fields from unrecognized top-level extension keys.
+    if (key === "passkey_compat" || KNOWN_RECORD_ENVELOPE_KEYS.has(key)) {
+      invalid(`unexpected rotation root field: ${key}`)
+    }
+    throw new RpcError("unsupported_root_extension", `unsupported root extension key: ${key}`)
+  }
   if (meta.scheme !== undefined && meta.scheme !== WRAP_SCHEME) invalid("unexpected wrap scheme")
   if (meta.copies.length !== 1) invalid("rotation requires exactly one VMK copy")
   const copy = exact(meta.copies[0], ["kind", "kdf", "credential_id", "nonce", "wrapped", "prf_salt"])
@@ -208,6 +229,9 @@ function baseRoot(raw: string, staged: boolean): WrapMeta {
   base64(copy.nonce, 12)
   base64(copy.wrapped, 48)
   base64(copy.prf_salt, 32)
+  if (!staged && meta.passkey_compat !== undefined) {
+    validatePasskeyCompatArray(meta.passkey_compat, meta.copies[0])
+  }
   if (meta.rp_id !== undefined) text(meta.rp_id, 253)
   if (meta.vault_user_handle !== undefined) {
     if (staged) handleBytes(meta.vault_user_handle)
@@ -220,6 +244,14 @@ function baseRoot(raw: string, staged: boolean): WrapMeta {
     base64(box.ciphertext, 16, MAX_JSON)
   }
   return meta
+}
+
+function oldBaseRoot(raw: string): WrapMeta {
+  return validateRootFields(parseWrapMeta(parseJson(raw) as WrapMeta), false)
+}
+
+function stagedBaseRoot(raw: string): WrapMeta {
+  return validateRootFields(parseWrapMeta(parseJson(raw) as WrapMeta), true)
 }
 
 export function rootWrapMetaSha256(wrapMeta: string): string {
@@ -250,7 +282,7 @@ export async function computePasskeyRotateProofTag(
   if (vmk.length !== 32) invalid("invalid VMK length")
   const canonicalNewBase = checked(() => {
     parseJson(newWrapMeta)
-    return baseRoot(baseVmkWrapMeta(newWrapMeta), true)
+    return stagedBaseRoot(baseVmkWrapMeta(newWrapMeta))
   })
   const message = stableJson({ domain: PASSKEY_ROTATE_PROOF_DOMAIN, rotationId, serverNonce, newWrapMeta: canonicalNewBase })
   const material = await crypto.subtle.importKey("raw", vmk, "HKDF", false, ["deriveKey"])
@@ -322,7 +354,7 @@ export function parsePasskeyRotateAuthorizePayload(value: unknown, location: Pas
     const p = exact(value, ["context", "wrapMeta"])
     const context = parseContext(p.context, location, PASSKEY_ROTATE_AUTHORIZE_PURPOSE, now) as PasskeyRotateAuthorizeContext
     const wrapMeta = text(p.wrapMeta, MAX_JSON)
-    const meta = baseRoot(wrapMeta, false)
+    const meta = oldBaseRoot(wrapMeta)
     if ((meta.rp_id !== undefined && meta.rp_id !== location.hostname) || rootWrapMetaSha256(wrapMeta) !== context.oldRootSha256 ||
         !context.factors.some(f => f.credentialId === meta.copies[0].credential_id)) invalid("old rotation root mismatch")
     return { context, wrapMeta }
@@ -345,7 +377,7 @@ export function parsePasskeyRotateVerifyPayload(value: unknown, location: Passke
     const p = exact(value, ["context", "stagedNewWrapMeta", "sampleRecord"])
     const context = parseContext(p.context, location, PASSKEY_ROTATE_VERIFY_PURPOSE, now) as PasskeyRotateVerifyContext
     const stagedNewWrapMeta = text(p.stagedNewWrapMeta, MAX_JSON)
-    const meta = baseRoot(stagedNewWrapMeta, true)
+    const meta = stagedBaseRoot(stagedNewWrapMeta)
     if (meta.rp_id !== location.hostname || rootWrapMetaSha256(stagedNewWrapMeta) !== context.newRootSha256 ||
         meta.copies[0].credential_id !== context.factor.credentialId) invalid("staged rotation root mismatch")
     const record = exact(p.sampleRecord, ["name", "ciphertext", "nonce", "wrap_meta"])
@@ -359,7 +391,7 @@ export function parsePasskeyRotateVerifyPayload(value: unknown, location: Passke
     const unpacked = unpackProtectedRecord(sampleRecord)
     base64(unpacked.sealed.dek_nonce, 12)
     base64(unpacked.sealed.wrapped_dek, 48)
-    const old = baseRoot(unpacked.vmkWrapMeta, false)
+    const old = oldBaseRoot(unpacked.vmkWrapMeta)
     if (rootWrapMetaSha256(unpacked.vmkWrapMeta) !== context.oldRootSha256 || (old.rp_id && old.rp_id !== location.hostname) ||
         (old.root_meta && !meta.root_meta) || old.copies[0].credential_id === context.factor.credentialId ||
         stableJson(packed.record_meta) !== stableJson(unpacked.recordMetadata)) invalid("invalid rotation sample or root transition")
@@ -543,7 +575,13 @@ export async function beginAuthorizedRotationSession(
   try {
     assertCurrent(session, input.now)
     session.timer = setTimeout(() => destroy(session, "passkey rotation expired"), session.expiresAtMs - (input.now ?? Date.now()))
-    const vmk = await unwrapVmk(wrapMeta, { kind: "passkey", prfOutput, prfSalt: input.prfSalt })
+    const vmk = await unwrapVmk(wrapMeta, {
+      kind: "passkey",
+      prfOutput,
+      prfSalt: input.prfSalt,
+      credentialId: oldCredentialId,
+      uv: true,
+    })
     session.oldVmk = vmk
     assertCurrent(session, input.now)
     session.existingRootMeta = await authenticatedMetadata(context, wrapMeta, vmk)
@@ -583,6 +621,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
     // pins authenticated by the original VMK, never ones supplied by the caller.
     const metadata = session.existingRootMeta
     const factor = { kind: "passkey" as const, prfOutput, prfSalt, credentialId }
+    assertStrongPasskeyPrfOutput({ prfOutput, prfSalt, credentialId, rpId })
     const base = await buildWrapMeta(vmk, [factor])
     assertCurrent(session, now)
     let newWrapMeta = withWrapMetaMetadata(base, { rpId, vaultUserHandle })
@@ -625,7 +664,17 @@ export async function verifyReplacementPasskeyProof(input: PasskeyRotateVerifyPa
   const prfOutput = new Uint8Array(input.prfOutput)
   let vmk2: Uint8Array | undefined
   try {
-    vmk2 = await unwrapVmk(stagedNewWrapMeta, { kind: "passkey", prfOutput, prfSalt: input.prfSalt })
+    vmk2 = await unwrapVmk(
+      stagedNewWrapMeta,
+      {
+        kind: "passkey",
+        prfOutput,
+        prfSalt: input.prfSalt,
+        credentialId: context.factor.credentialId,
+        uv: true,
+      },
+      { stagedVerification: true },
+    )
     check()
     await authenticatedMetadata(context, stagedNewWrapMeta, vmk2)
     check()

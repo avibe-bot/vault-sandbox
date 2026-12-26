@@ -62,7 +62,7 @@ const oldUserHandleInAssertion = bytesToBase64(new Uint8Array(16).fill(0x33))
 
 const oldPrfOutput = new Uint8Array(32).fill(0x4a)
 const oldPrfSalt = newPasskeyPrfSalt()
-const newPrfOutput = new Uint8Array(32).fill(0x5b)
+const newPrfOutput = Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + 0x5b) & 0xff)
 const newPrfSalt = newPasskeyPrfSalt()
 
 const daemonPriv = new Uint8Array(32).fill(0x7c)

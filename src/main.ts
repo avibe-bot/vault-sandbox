@@ -1,7 +1,16 @@
 import "./style.css"
+import { equalBytes } from "@noble/curves/utils.js"
 import { ceremonyParameters, ceremonyUrl, requireReleaseReady, sameBuild } from "./releaseNavigation"
 import { RpcServer, RpcError, BUILD, CHANNEL, VERSION, type Appearance, type RpcRequestContext } from "./rpc"
+import { PasskeyPrfWeakKeyError } from "./prfWeakKey"
 import {
+  classifyUnlockErrorForDiagnostic,
+  parseDriftSuppressionHint,
+  type DriftSuppressionHint,
+  type PasskeyDiagnosticEvent,
+} from "./unlockDiagnostics"
+import {
+  VaultUnlockError,
   base64ToBytes,
   buildWrapMeta,
   bytesToBase64,
@@ -47,7 +56,6 @@ import {
   isCrossOriginAncestorWebAuthnError,
   isWebAuthnCancellationError,
   passkeyCreationOptions,
-  produceAssertionCredential,
   rpId,
   type AuthzRegistration,
   type SerializedCredential,
@@ -210,6 +218,7 @@ type SetupRequest = {
 type UnlockRequest = {
   wrapMeta: string
   policy?: VaultSessionPolicy
+  driftSuppressionHint?: DriftSuppressionHint
 }
 
 type ApproveReleaseRequest = {
@@ -217,13 +226,6 @@ type ApproveReleaseRequest = {
     material: { name: string; envelope: ProtectedRecordEnvelope }
     context: SignedOperationContext
   }>
-}
-
-type DeleteAuthzAssertionRequest = {
-  challengeId: string
-  operation: "delete_secret"
-  secretName: string
-  webauthn: unknown
 }
 
 type TopLevelSetupResult = {
@@ -336,7 +338,7 @@ type TopLevelAuthorizationRequest =
 
 type TopLevelAuthorizationResult =
   | { kind: "confirmed" }
-  | { kind: "unlock"; prfOutput: string; prfSalt: string }
+  | { kind: "unlock"; prfOutput: string; prfSalt: string; credentialId?: string; uv?: boolean }
   | { kind: "assertion"; assertion: SerializedCredential }
   | { kind: "standard-upgrade-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
   | { kind: "passkey-rotate-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
@@ -479,6 +481,9 @@ function unlockRequest(payload: unknown): UnlockRequest {
   return {
     wrapMeta: requiredString(record.wrapMeta, "wrapMeta"),
     ...(record.policy !== undefined ? { policy: parseVaultSessionPolicy(record.policy) } : {}),
+    ...(record.driftSuppressionHint !== undefined
+      ? { driftSuppressionHint: parseDriftSuppressionHint(record.driftSuppressionHint) }
+      : {}),
   }
 }
 
@@ -490,14 +495,49 @@ function approveReleaseRequest(payload: unknown): ApproveReleaseRequest {
   return { items: record.items.map((item) => parseApproveReleaseItem(item, protectedMaterial)) }
 }
 
-function deleteAuthzAssertionRequest(payload: unknown): DeleteAuthzAssertionRequest {
-  const record = asRecord(payload)
-  if (record.operation !== "delete_secret") throw new RpcError("invalid_payload", "deleteAuthzAssertion only supports delete_secret")
+function pinnedVaultHost(): string | null {
+  const pinnedOrigin = server.getPinnedParentOrigin()
+  if (!pinnedOrigin) return null
+  try {
+    return new URL(pinnedOrigin).host.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+function emitPasskeyDiagnostic(event: PasskeyDiagnosticEvent): void {
+  server.emit("vault.diagnostic", event)
+}
+
+function extractSerializedAssertionMeta(assertion: SerializedCredential): {
+  credentialId?: string
+  credentialIdBytes?: Uint8Array
+  uv?: boolean
+} {
+  let credentialId: string | undefined
+  let credentialIdBytes: Uint8Array | undefined
+  if (typeof assertion.rawId === "string" && assertion.rawId.length > 0) {
+    credentialId = assertion.rawId
+    try {
+      credentialIdBytes = base64ToBytes(assertion.rawId)
+    } catch {
+      // Leave undefined if malformed; assertion validator handles structure.
+    }
+  }
+  let uv: boolean | undefined
+  const authDataB64 = assertion.response?.authenticatorData
+  if (typeof authDataB64 === "string" && authDataB64.length > 0) {
+    try {
+      const authData = base64ToBytes(authDataB64)
+      uv = authData.byteLength >= 33 ? (authData[32] & 0x04) !== 0 : false
+    } catch {
+      uv = false
+    }
+  }
   return {
-    challengeId: requiredString(record.challengeId, "challengeId"),
-    operation: "delete_secret",
-    secretName: requiredString(record.secretName, "secretName"),
-    webauthn: record.webauthn,
+    ...(credentialId !== undefined ? { credentialId } : {}),
+    ...(credentialIdBytes !== undefined ? { credentialIdBytes } : {}),
+    ...(uv !== undefined ? { uv } : {}),
   }
 }
 
@@ -581,26 +621,46 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
     const activate = async (preopenedWindow?: string, knownTarget?: Window): Promise<void> => {
       const merged = mergedAbortSignal([signal, ...(input.abortSignal ? [input.abortSignal] : [])])
       try {
-        const result = await requestTopLevelAuthorization(
-          {
-            prompt: authorizationPromptOf(input),
-            wrapMeta: input.wrapMeta,
-            passkey: input.passkey,
-          },
-          merged.signal,
-          preopenedWindow,
-          { onKeepOpen: input.keepOpen, knownTarget },
-        )
+        let enteredUnwrap = false
+        let result: TopLevelAuthorizationResult
+        try {
+          result = await requestTopLevelAuthorization(
+            {
+              prompt: authorizationPromptOf(input),
+              wrapMeta: input.wrapMeta,
+              passkey: input.passkey,
+            },
+            merged.signal,
+            preopenedWindow,
+            { onKeepOpen: input.keepOpen, knownTarget },
+          )
+        } catch (error) {
+          if (input.passkey === "unlock" && !enteredUnwrap) {
+            const diagnostic = classifyUnlockErrorForDiagnostic(error, input.wrapMeta)
+            if (diagnostic) emitPasskeyDiagnostic(diagnostic)
+          }
+          throw error
+        }
         if (input.passkey === "unlock") {
           if (result.kind !== "unlock") throw new Error("authorization unlock result is missing")
+          enteredUnwrap = true
           await unlockVmkFromPasskeyPrfAssertion({
             wrapMeta: input.wrapMeta,
             currentRpId: rpId(),
             assertion: {
               prfOutput: base64ToBytes(result.prfOutput),
               prfSalt: base64ToBytes(result.prfSalt),
+              ...(result.credentialId !== undefined
+                ? {
+                    credentialId: result.credentialId,
+                    credentialIdBytes: base64ToBytes(result.credentialId),
+                  }
+                : {}),
+              ...(result.uv !== undefined ? { uv: result.uv } : {}),
             },
             abortSignal: merged.signal,
+            vaultHost: pinnedVaultHost(),
+            onDiagnostic: emitPasskeyDiagnostic,
             ...(input.policy ? { policy: input.policy } : {}),
             ...(input.onUnlocked ? { onCommitted: input.onUnlocked } : {}),
           })
@@ -919,14 +979,19 @@ function validateTopLevelAuthorizationResult(
         record.kind !== "unlock" ||
         !Object.hasOwn(record, "prfOutput") ||
         !Object.hasOwn(record, "prfSalt") ||
-        Object.keys(record).length !== 3
+        Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv"].includes(key))
       ) {
         throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+      }
+      if (record.uv !== undefined && typeof record.uv !== "boolean") {
+        throw new RpcError("authorization_result_invalid", "authorization result uv is invalid")
       }
       return {
         kind: "unlock",
         prfOutput: requiredString(record.prfOutput, "result.prfOutput"),
         prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
+        ...(record.credentialId !== undefined ? { credentialId: requiredString(record.credentialId, "result.credentialId") } : {}),
+        ...(record.uv !== undefined ? { uv: record.uv } : {}),
       }
     }
     if (request.kind === "passkey-rotate-authorize" || request.kind === "passkey-rotate-verify") {
@@ -971,10 +1036,18 @@ function validateTopLevelAuthorizationResult(
   }
   if (record.kind === "confirmed") return { kind: "confirmed" }
   if (record.kind === "unlock") {
+    if (Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv"].includes(key))) {
+      throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+    }
+    if (record.uv !== undefined && typeof record.uv !== "boolean") {
+      throw new RpcError("authorization_result_invalid", "authorization result uv is invalid")
+    }
     return {
       kind: "unlock",
       prfOutput: requiredString(record.prfOutput, "result.prfOutput"),
       prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
+      ...(record.credentialId !== undefined ? { credentialId: requiredString(record.credentialId, "result.credentialId") } : {}),
+      ...(record.uv !== undefined ? { uv: record.uv } : {}),
     }
   }
   throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
@@ -1293,7 +1366,14 @@ function shouldRetryAfterAuthorizationLockRace(error: unknown, wrapMeta: string)
 }
 
 async function unlockForOperation(wrapMeta: string, policy: VaultSessionPolicy = currentVaultSessionPolicy(), abortSignal?: AbortSignal): Promise<void> {
-  await unlockVmkFromPasskeyPrf({ wrapMeta, currentRpId: rpId(), policy, abortSignal })
+  await unlockVmkFromPasskeyPrf({
+    wrapMeta,
+    currentRpId: rpId(),
+    policy,
+    abortSignal,
+    vaultHost: pinnedVaultHost(),
+    onDiagnostic: emitPasskeyDiagnostic,
+  })
 }
 
 async function unlockForOperationExclusive(wrapMeta: string, policy: VaultSessionPolicy = currentVaultSessionPolicy()): Promise<void> {
@@ -1426,13 +1506,33 @@ async function withTierAuthorizedVmk<T>(input: {
 
 function rpcFailure(error: unknown, fallbackCode: string): RpcError {
   if (error instanceof RpcError) return error
+  if (error instanceof VaultUnlockError) return new RpcError(error.code, error.message, error.retryable)
+  if (error instanceof PasskeyPrfWeakKeyError) return new RpcError("passkey_prf_weak_key", error.message, false)
   if (isWebAuthnCancellationError(error)) return new RpcError("passkey_cancelled", "passkey-cancelled", true)
   const message = error instanceof Error ? error.message : fallbackCode
   switch (message) {
     case "passkey-cancelled":
       return new RpcError("passkey_cancelled", message, true)
+    case "passkey-timeout":
+      return new RpcError("passkey_timeout", message, true)
+    case "passkey-transport-error":
+      return new RpcError("passkey_transport_error", message, true)
     case "passkey-prf-unavailable":
       return new RpcError("passkey_prf_unavailable", message)
+    case "passkey-prf-weak-key":
+      return new RpcError("passkey_prf_weak_key", message)
+    case "passkey-uv-missing":
+      return new RpcError("passkey_uv_missing", message)
+    case "passkey-wrong-credential":
+      return new RpcError("passkey_wrong_credential", message)
+    case "passkey-unwrap-failed-legacy":
+      return new RpcError("passkey_unwrap_failed_legacy", message)
+    case "passkey-copy-auth-failed":
+      return new RpcError("passkey_copy_auth_failed", message)
+    case "staged-passkey-unwrap-failed":
+      return new RpcError("staged_passkey_unwrap_failed", message)
+    case "vault-root-corrupted":
+      return new RpcError("vault_root_corrupted", message)
     case "passkey-not-configured":
       return new RpcError("passkey_not_configured", message)
     case "passkey-multiple-not-supported":
@@ -1672,12 +1772,24 @@ async function completeSetupWithCredential(
   policy: VaultSessionPolicy = currentVaultSessionPolicy(),
 ) {
   const prfSalt = newPasskeyPrfSalt()
+  let probeSalt = newPasskeyPrfSalt()
+  while (equalBytes(probeSalt, prfSalt)) {
+    probeSalt.fill(0)
+    probeSalt = newPasskeyPrfSalt()
+  }
   let prfOutput: Uint8Array | undefined
+  let probeOutput: Uint8Array | undefined
   let vmk: Uint8Array | undefined
   try {
     throwIfAborted(signal)
-    const assertion = await assertPasskeyPrf([{ credentialId: created.credentialId, prfSalt }], currentRpId, signal)
+    const assertion = await assertPasskeyPrf(
+      [{ credentialId: created.credentialId, prfSalt }],
+      currentRpId,
+      signal,
+      { probeSalt, checkWeakKey: true },
+    )
     prfOutput = assertion.prfOutput
+    probeOutput = assertion.probeOutput
     throwIfAborted(signal)
     vmk = newVmk()
     const baseWrapMeta = await buildWrapMeta(vmk, [{ kind: "passkey", prfOutput, prfSalt, credentialId: created.credentialId }])
@@ -1706,9 +1818,15 @@ async function completeSetupWithCredential(
       expiresAt: unlocked.expiresAt,
       ...(created.authzRegistration ? { authzRegistration: created.authzRegistration } : {}),
     }
+  } catch (error) {
+    const diagnostic = classifyUnlockErrorForDiagnostic(error, undefined, 1)
+    if (diagnostic) emitPasskeyDiagnostic(diagnostic)
+    throw error
   } finally {
     prfOutput?.fill(0)
+    probeOutput?.fill(0)
     prfSalt.fill(0)
+    probeSalt.fill(0)
     vmk?.fill(0)
   }
 }
@@ -1890,7 +2008,15 @@ async function handleUnlock(payload: unknown) {
         signal,
         undefined,
         async () => {
-          result = await unlockVmkFromPasskeyPrf({ wrapMeta: request.wrapMeta, currentRpId, abortSignal: signal, policy })
+          result = await unlockVmkFromPasskeyPrf({
+            wrapMeta: request.wrapMeta,
+            currentRpId,
+            abortSignal: signal,
+            policy,
+            vaultHost: pinnedVaultHost(),
+            ...(request.driftSuppressionHint ? { driftSuppressionHint: request.driftSuppressionHint } : {}),
+            onDiagnostic: emitPasskeyDiagnostic,
+          })
         },
       )
       if (!result) throw new Error("vault unlock did not complete")
@@ -1899,7 +2025,14 @@ async function handleUnlock(payload: unknown) {
     // The requested policy drives this unlock's window, then becomes the
     // current policy only after the PRF unlock has succeeded.
     const committedPolicy = request.policy ? setVaultSessionPolicy(policy) : currentVaultSessionPolicy()
-    return { ...unlocked, policy: committedPolicy }
+    return {
+      state: unlocked.state,
+      rpId: unlocked.rpId,
+      expiresAt: unlocked.expiresAt,
+      policy: committedPolicy,
+      ...(unlocked.copySwitched ? { copySwitched: true } : {}),
+      ...(unlocked.clearDriftSuppressionHint ? { clearDriftSuppressionHint: true } : {}),
+    }
   } catch (error) {
     throw rpcFailure(error, "unlock_failed")
   }
@@ -2402,6 +2535,7 @@ async function requestStandardUpgradeAuthorization(
               throw new RpcError("authorization_result_invalid", "standard upgrade unlock assertion is missing")
             }
             const validated = validateStandardUpgradeAssertion(result.assertion, context)
+            const assertionMeta = extractSerializedAssertionMeta(validated)
             await withStandardUpgradeSessionUnlocking(upgradeSessionId, wrapMeta, async () => {
               await unlockVmkFromPasskeyPrfAssertion({
                 wrapMeta,
@@ -2409,8 +2543,11 @@ async function requestStandardUpgradeAuthorization(
                 assertion: {
                   prfOutput: base64ToBytes(result.prfOutput),
                   prfSalt: base64ToBytes(result.prfSalt),
+                  ...assertionMeta,
                 },
                 abortSignal: merged.signal,
+                vaultHost: pinnedVaultHost(),
+                onDiagnostic: emitPasskeyDiagnostic,
                 onCommitted: (owner) => {
                   unlockSnapshot = owner
                 },
@@ -2573,6 +2710,7 @@ async function requestStandardUpgradeKeyAuthorization(
               throw new RpcError("authorization_result_invalid", "standard upgrade key unlock assertion is missing")
             }
             const validated = validateStandardUpgradeKeyAssertion(result.assertion, context)
+            const assertionMeta = extractSerializedAssertionMeta(validated)
             await withStandardUpgradeKeySessionUnlocking(upgradeSessionId, wrapMeta, async () => {
               await unlockVmkFromPasskeyPrfAssertion({
                 wrapMeta,
@@ -2580,8 +2718,11 @@ async function requestStandardUpgradeKeyAuthorization(
                 assertion: {
                   prfOutput: base64ToBytes(result.prfOutput),
                   prfSalt: base64ToBytes(result.prfSalt),
+                  ...assertionMeta,
                 },
                 abortSignal: merged.signal,
+                vaultHost: pinnedVaultHost(),
+                onDiagnostic: emitPasskeyDiagnostic,
                 onCommitted: (owner) => {
                   unlockSnapshot = owner
                 },
@@ -2725,8 +2866,18 @@ async function handleVerifyStandardUpgradeKey(payload: unknown, rpcContext: RpcR
           assertion: {
             prfOutput: base64ToBytes(result.prfOutput),
             prfSalt: base64ToBytes(result.prfSalt),
+            ...(result.credentialId !== undefined
+              ? {
+                  credentialId: result.credentialId,
+                  credentialIdBytes: base64ToBytes(result.credentialId),
+                }
+              : {}),
+            ...(result.uv !== undefined ? { uv: result.uv } : {}),
           },
           abortSignal: signal,
+          stagedVerification: true,
+          vaultHost: pinnedVaultHost(),
+          onDiagnostic: emitPasskeyDiagnostic,
           onCommitted: (owner) => {
             unlockSnapshot = owner
           },
@@ -3002,6 +3153,8 @@ async function handleAuthorizePasskeyRotate(payload: unknown, rpcContext: RpcReq
     }
     return authorized
   } catch (error) {
+    const diagnostic = classifyUnlockErrorForDiagnostic(error, (payload as { wrapMeta?: string } | null)?.wrapMeta)
+    if (diagnostic) emitPasskeyDiagnostic(diagnostic)
     if (keptWindow) {
       keptWindow.dismiss()
       try { if (!keptWindow.target.closed) keptWindow.target.close() } catch { /* ignore */ }
@@ -3141,6 +3294,8 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
       prfSalt.fill(0)
     }
   } catch (error) {
+    const diagnostic = classifyUnlockErrorForDiagnostic(error, undefined, 1)
+    if (diagnostic) emitPasskeyDiagnostic(diagnostic)
     if (!completed && activePasskeyRotateFlight === flight) {
       abortPasskeyRotateFlow("passkey rotation create failed")
     }
@@ -3246,6 +3401,11 @@ async function handleVerifyReplacementPasskey(payload: unknown, rpcContext: RpcR
       prfSalt.fill(0)
     }
   } catch (error) {
+    const diagnostic = classifyUnlockErrorForDiagnostic(
+      error,
+      (payload as { stagedNewWrapMeta?: string } | null)?.stagedNewWrapMeta,
+    )
+    if (diagnostic) emitPasskeyDiagnostic(diagnostic)
     throw rpcFailure(error, "passkey_rotate_verify_failed")
   } finally {
     if (flight) finishPasskeyRotateFlight(flight)
@@ -3255,16 +3415,6 @@ async function handleVerifyReplacementPasskey(payload: unknown, rpcContext: RpcR
 function handleCancelPasskeyRotate() {
   abortPasskeyRotateFlow("passkey rotation cancelled")
   return { ok: true }
-}
-
-async function handleDeleteAuthzAssertion(payload: unknown) {
-  const request = deleteAuthzAssertionRequest(payload)
-  try {
-    const assertion = await produceAssertionCredential(request.webauthn)
-    return { challengeId: request.challengeId, assertion }
-  } catch (error) {
-    throw rpcFailure(error, "delete_authz_failed")
-  }
 }
 
 function setupTopLevelView(): void {
@@ -3753,6 +3903,8 @@ function authorizationTopLevelView(): void {
                   kind: "unlock",
                   prfOutput: bytesToBase64(prf.prfOutput),
                   prfSalt: bytesToBase64(prf.prfSalt),
+                  credentialId: prf.credentialId,
+                  ...(prf.uv !== undefined ? { uv: prf.uv } : {}),
                 }
               } finally {
                 prf.prfOutput.fill(0)
@@ -3994,6 +4146,8 @@ function authorizationTopLevelView(): void {
         kind: "unlock",
         prfOutput: bytesToBase64(assertion.prfOutput),
         prfSalt: bytesToBase64(assertion.prfSalt),
+        credentialId: assertion.credentialId,
+        ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
       }
       assertion.prfOutput.fill(0)
     }
@@ -4109,7 +4263,6 @@ server.register("sealHdWallet", handleSealHdWallet)
 server.register("reveal", handleReveal)
 server.register("sign", handleSign)
 server.register("approveRelease", handleApproveRelease)
-server.register("deleteAuthzAssertion", handleDeleteAuthzAssertion)
 server.register("authorizeSigningPolicyDowngrade", handleAuthorizeSigningPolicyDowngrade)
 server.register("authorizeStandardReveal", handleAuthorizeStandardReveal)
 server.register("beginStandardUpgrade", handleBeginStandardUpgrade)
