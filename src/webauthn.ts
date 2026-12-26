@@ -335,19 +335,46 @@ export function readPasskeyPrfResult(credential: PublicKeyCredential | null): Ui
   return prfOutput
 }
 
+function readAssertionUv(credential: PublicKeyCredential | null): boolean | undefined {
+  if (!credential) return undefined
+  try {
+    const response = (credential as { response?: { authenticatorData?: unknown } }).response
+    if (!response || response.authenticatorData === undefined || response.authenticatorData === null) {
+      return undefined
+    }
+    const authData = copyBytes(response.authenticatorData as ArrayBuffer | ArrayBufferView | ArrayLike<number>, "authenticatorData")
+    if (authData.byteLength < 33) return false
+    return (authData[32] & 0x04) !== 0
+  } catch {
+    // Diagnostic metadata must never throw or block an otherwise valid unlock.
+    return undefined
+  }
+}
+
 export async function assertPasskeyPrf(
   entries: PasskeyPrfSalt[],
   currentRpId: string,
   abortSignal?: AbortSignal,
-): Promise<{ prfOutput: Uint8Array; prfSalt: Uint8Array; credentialId: string }> {
+): Promise<{ prfOutput: Uint8Array; prfSalt: Uint8Array; credentialId: string; uv?: boolean }> {
   const assertion = (await navigator.credentials.get(
     credentialRequestOptions(passkeyPrfAssertionOptions(entries, currentRpId), abortSignal),
   )) as PublicKeyCredential | null
   if (!assertion) throw new Error("passkey-cancelled")
   const prfOutput = readPasskeyPrfResult(assertion)
-  const credentialId = bytesToBase64(assertion.rawId)
-  const used = entries.find((entry) => entry.credentialId === credentialId)
-  return { prfOutput, prfSalt: used?.prfSalt ?? entries[0].prfSalt, credentialId }
+  try {
+    const credentialId = bytesToBase64(assertion.rawId)
+    const uv = readAssertionUv(assertion)
+    const used = entries.find((entry) => entry.credentialId === credentialId)
+    return {
+      prfOutput,
+      prfSalt: used?.prfSalt ?? entries[0].prfSalt,
+      credentialId,
+      ...(uv !== undefined ? { uv } : {}),
+    }
+  } catch (error) {
+    prfOutput.fill(0)
+    throw error
+  }
 }
 
 /**

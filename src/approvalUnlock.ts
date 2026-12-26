@@ -12,6 +12,8 @@ export type ApprovalUnlockResult = {
 export type ApprovalUnlockAssertion = {
   prfOutput: Uint8Array
   prfSalt: Uint8Array
+  credentialId?: string
+  uv?: boolean
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -93,6 +95,8 @@ export async function unlockVmkFromPasskeyPrfAssertion(input: {
       kind: "passkey",
       prfOutput: input.assertion.prfOutput,
       prfSalt: input.assertion.prfSalt,
+      ...(input.assertion.credentialId ? { credentialId: input.assertion.credentialId } : {}),
+      ...(input.assertion.uv !== undefined ? { uv: input.assertion.uv } : {}),
     })
     throwIfAborted(input.abortSignal)
     const unlocked = commitUnlockedVmk({

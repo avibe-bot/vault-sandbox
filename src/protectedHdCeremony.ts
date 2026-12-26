@@ -85,7 +85,13 @@ export async function runHdPopupCeremony(request: HdAuthorizationRequest, signal
         prfOutput = assertion.prfOutput
         prfSalt = assertion.prfSalt
         assertCurrent()
-        vmk = await unwrapVmk(request.wrapMeta, { kind: "passkey", prfOutput, prfSalt })
+        vmk = await unwrapVmk(request.wrapMeta, {
+          kind: "passkey",
+          prfOutput,
+          prfSalt,
+          ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
+          ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
+        })
         assertCurrent()
         const sealed = await sealHdWalletLocally({ name: request.name, words: final.words, passphrase: final.passphrase, vmk, wrapMeta: request.wrapMeta, assertCurrent })
         assertCurrent()
