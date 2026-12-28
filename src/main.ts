@@ -5126,7 +5126,6 @@ function authorizationTopLevelView(): void {
         window.addEventListener("pagehide", abortOnUnload, { once: true })
 
         const runStep1 = async (): Promise<void> => {
-          let attempts = 0
           while (!controller.signal.aborted) {
             let cancelledRetry = false
             await confirmOperationInActiveSlot(
@@ -5165,18 +5164,18 @@ function authorizationTopLevelView(): void {
                   }
                 } catch (error) {
                   // Cancelled Face ID produces no assertion and never consumes the
-                  // backend challenge: keep Step 1 open (max 5 tries, unchanged expiresAt).
+                  // backend challenge: keep Step 1 open without counting against a
+                  // retry cap (unchanged 5-min expiresAt bounds cancellations).
                   if (
                     isTwoPasskeysFlow &&
                     (isWebAuthnCancellationError(error) ||
                       (error instanceof Error && error.message === "passkey-cancelled"))
                   ) {
-                    attempts += 1
-                    if (attempts < PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS && Date.now() < Date.parse(request.context.expiresAt)) {
+                    if (Date.now() < Date.parse(request.context.expiresAt)) {
                       cancelledRetry = true
                       return
                     }
-                    throw new RpcError("passkey_rotate_expired", "passkey authorization retry limit reached", true, undefined, {
+                    throw new RpcError("passkey_rotate_expired", "passkey rotation expired", true, undefined, {
                       madePasskey: false,
                     })
                   }
@@ -5205,27 +5204,7 @@ function authorizationTopLevelView(): void {
       }
       if (request.kind === "passkey-rotate-create") {
         const remaining = request.expiresAtMs - Date.now()
-        if (!Number.isFinite(remaining) || remaining <= 0) {
-          if (request.interactiveStep2 && window.self === window.top) {
-            const flow: PasskeyRotateMode = request.mode ?? "replace"
-            const cardSpec = passkeyRotateExpiredCard({ vaultHost: request.vaultHost, outcome: "unknown", flow })
-            const r = showCard(cardSpec.title, cardSpec.subtitle)
-            document.body.classList.add("confirming", "compact-confirm")
-            r.card.classList.add("confirm-card", "compact-card")
-            renderPasskeyRotateTarget(r.body, cardSpec.passkeyRotate)
-            const closeBtn = operationButton("passkeyTwoKeys.close")
-            closeBtn.addEventListener("click", () => window.close())
-            r.footer.append(closeBtn)
-            reply({
-              type: "authorization-error",
-              build: BUILD,
-              id,
-              code: "passkey_rotate_expired",
-              message: "passkey rotation expired",
-              retryable: true,
-            })
-            return
-          }
+        if ((!Number.isFinite(remaining) || remaining <= 0) && !(request.interactiveStep2 && window.self === window.top)) {
           fail(new RpcError("context_expired", "passkey rotation expired", true))
           return
         }
@@ -5243,6 +5222,7 @@ function authorizationTopLevelView(): void {
           let confirmAttemptId: number | undefined
           let rejectedCredentialIds: Uint8Array[] = (request.rejectedCredentialIds ?? []).map((cid) => base64ToBytes(cid))
           let inFlightController: AbortController | null = null
+          let expiryTimer: ReturnType<typeof setTimeout> | undefined
 
           const postBinaryOrMessage = (
             message: AuthorizationChannelMessage,
@@ -5600,9 +5580,21 @@ function authorizationTopLevelView(): void {
             }
           }
 
-          const expiryTimer = setTimeout(enterExpired, remaining)
           window.addEventListener("message", onStep2ControlMessage)
           window.addEventListener("pagehide", onUnload, { once: true })
+          if (!Number.isFinite(remaining) || remaining <= 0) {
+            enterExpired()
+            reply({
+              type: "authorization-error",
+              build: BUILD,
+              id,
+              code: "passkey_rotate_expired",
+              message: "passkey rotation expired",
+              retryable: true,
+            })
+            return
+          }
+          expiryTimer = setTimeout(enterExpired, remaining)
           renderCurrent()
           return
         }
@@ -5845,10 +5837,26 @@ function authorizationTopLevelView(): void {
                     prfSalt: bytesToBase64(prf.prfSalt),
                   }
                 } catch (error) {
-                  const isRetryableVerifyFailure =
+                  const isCancelledFaceId =
                     isWebAuthnCancellationError(error) ||
-                    (error instanceof Error &&
-                      ["passkey-cancelled", "passkey-prf-unavailable"].includes(error.message)) ||
+                    (error instanceof Error && error.message === "passkey-cancelled")
+                  if (isCancelledFaceId) {
+                    // Do not count a cancelled Face ID against the 5-retry cap;
+                    // the unchanged 5-min expiresAt still bounds cancellations cleanly.
+                    if (Date.now() < expiresAtMs) {
+                      retryWithFailed = true
+                      return
+                    }
+                    throw new RpcError(
+                      "passkey_rotate_expired",
+                      "passkey rotation expired",
+                      true,
+                      undefined,
+                      { madePasskey: true },
+                    )
+                  }
+                  const isFailedVerifyAttempt =
+                    (error instanceof Error && error.message === "passkey-prf-unavailable") ||
                     (error instanceof RpcError &&
                       [
                         "passkey_prf_unavailable",
@@ -5856,7 +5864,7 @@ function authorizationTopLevelView(): void {
                         "passkey_wrong_credential",
                         "passkey_uv_missing",
                       ].includes(error.code))
-                  if (isRetryableVerifyFailure) {
+                  if (isFailedVerifyAttempt) {
                     attempts += 1
                     if (attempts < PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS && Date.now() < expiresAtMs) {
                       retryWithFailed = true

@@ -943,9 +943,11 @@ async function deriveRootUnlockProofBytes(vmk: BytesLike, rootSha256: string): P
     throw new Error("rootSha256 must be 64 lowercase hex characters")
   }
   const vmkBytes = toUint8Array(vmk, "VMK")
+  let ikmBuffer: ArrayBuffer | undefined
   try {
     assertLength(vmkBytes, KEY_BYTES, "VMK")
-    const material = await crypto.subtle.importKey("raw", toArrayBuffer(vmkBytes), "HKDF", false, ["deriveKey"])
+    ikmBuffer = toArrayBuffer(vmkBytes)
+    const material = await crypto.subtle.importKey("raw", ikmBuffer, "HKDF", false, ["deriveKey"])
     const hmacKey = await crypto.subtle.deriveKey(
       {
         name: "HKDF",
@@ -962,6 +964,7 @@ async function deriveRootUnlockProofBytes(vmk: BytesLike, rootSha256: string): P
     return new Uint8Array(mac)
   } finally {
     vmkBytes.fill(0)
+    wipeArrayBuffer(ikmBuffer)
   }
 }
 

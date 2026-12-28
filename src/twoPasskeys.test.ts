@@ -30,6 +30,7 @@ import {
   confirmPendingLegacyApplePasskeyCreation,
   getActivePasskeyRotatePrfSalt,
   getActivePasskeyRotateRejectedCredentialIds,
+  getActivePasskeyRotateSessionSignal,
   hasActivePasskeyRotateSession,
   parsePasskeyRotateAuthorizePayload,
   parsePasskeyRotateCreatePayload,
@@ -3029,5 +3030,87 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
     } finally {
       spy.mockRestore()
     }
+  })
+
+  it("emits passkey_rotate_expired (with madePasskey) when a throttled timer hits assertCurrent() after expiresAtMs", async () => {
+    const oldVmk = vault.newVmk()
+    const w1 = await make1KeyRoot(oldVmk, handle1)
+    const rotationId = "throttled_timer_rot_1234"
+    const serverNonce = "throttled_timer_srv_1234"
+    const expiresAtMs = Date.now() + 120_000
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_throttled",
+      nonce: b64(bytes(0x7c, 32)),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "app.avibe.bot",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [cred0],
+    }
+    signRotateContext(authCtx)
+
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: w1,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(authCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    const signal = getActivePasskeyRotateSessionSignal(rotationId)
+
+    // First create attempt makes a passkey in same store (sets madePasskey=true on session)
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred2,
+        createdRegistration: makeRegistration({
+          credentialId: cred2.credentialId,
+          aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+        }),
+        existingProviderId: "apple_passwords",
+        prfOutput: new Uint8Array(prf2),
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_same_store_apple" })
+    expect(signal.aborted).toBe(false)
+
+    // Simulate a throttled background-iframe timer: now >= expiresAtMs BEFORE setTimeout fires!
+    const credExtra = { factorId: "f_throttled", credentialId: b64(bytes(0x9a, 16)) }
+    const prfExtra = bytes(0x9b, 32)
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: credExtra,
+        createdRegistration: makeRegistration({
+          credentialId: credExtra.credentialId,
+          aaguidHex: "bada5566-a7aa-401f-bd96-45619a55120d",
+        }),
+        existingProviderId: "apple_passwords",
+        prfOutput: new Uint8Array(prfExtra),
+        prfSalt: sharedSalt,
+        now: expiresAtMs + 5_000,
+      }),
+    ).rejects.toMatchObject({ code: "context_expired" })
+
+    // Session signal reason MUST be passkey_rotate_expired with madePasskey: true (NOT authorization_cancelled)!
+    expect(signal.aborted).toBe(true)
+    expect(signal.reason).toMatchObject({
+      code: "passkey_rotate_expired",
+      madePasskey: true,
+    })
+    expect(hasActivePasskeyRotateSession()).toBe(false)
   })
 })

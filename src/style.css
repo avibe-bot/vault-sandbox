@@ -1228,14 +1228,16 @@ body.embedded.confirming.compact-confirm .page {
 }
 .pk-two-details summary::-webkit-details-marker { display: none; }
 .pk-two-details summary::after {
-  content: "▾";
+  content: "";
   display: inline-block;
-  font-size: 12px;
-  line-height: 1;
-  transform: rotate(-90deg);
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
   transition: transform 0.15s ease;
 }
-.pk-two-details[open] summary::after { transform: rotate(0deg); }
+.pk-two-details[open] summary::after { transform: rotate(-135deg); }
 .pk-two-details summary:hover { color: var(--foreground); }
 .pk-two-details ul {
   margin: 6px 0 0;

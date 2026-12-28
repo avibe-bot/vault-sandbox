@@ -1089,7 +1089,7 @@ function assertCurrent(session: RotationSession, now = Date.now()): void {
     throw new RpcError("authorization_cancelled", "passkey rotation cancelled", true)
   }
   if (!Number.isFinite(now) || now >= session.expiresAtMs) {
-    destroy(session, "passkey rotation expired")
+    destroy(session, "passkey rotation expired", "passkey_rotate_expired")
     throw new RpcError("context_expired", "passkey rotation expired", true)
   }
 }
@@ -1855,7 +1855,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
         wipePendingCandidate(current)
       }
       if (current.createAttemptCount >= PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS) {
-        destroy(current, "passkey rotation max retries reached")
+        destroy(current, "passkey rotation max retries reached", "passkey_rotate_expired")
         throw new RpcError("passkey_rotate_retries_exhausted", "maximum passkey creation attempts reached")
       }
       current.phase = "creating"
