@@ -1,4 +1,4 @@
-import { passkeyPrfSaltEntries, unwrapVmk } from "./vaultCrypto"
+import { passkeyPrfSaltEntries, unwrapVmkWithMatch } from "./vaultCrypto"
 import { commitUnlockedVmk, rememberWrapMeta, type VaultOperationSnapshot } from "./vaultLifecycle"
 import type { PasskeyAuthFlags } from "./rpc"
 import { assertPasskeyPrf } from "./webauthn"
@@ -8,6 +8,8 @@ export type ApprovalUnlockResult = {
   state: "unlocked"
   rpId: string
   expiresAt: number
+  copyIndex: number
+  credentialId?: string
 }
 
 export type ApprovalUnlockAssertion = {
@@ -43,6 +45,7 @@ export async function unlockVmkFromPasskeyPrf(input: {
   currentRpId: string
   abortSignal?: AbortSignal
   policy?: VaultSessionPolicy
+  preferredCredentialId?: string
   onCommitted?: (snapshot: VaultOperationSnapshot) => void
 }): Promise<ApprovalUnlockResult> {
   const remembered = rememberWrapMeta(input.wrapMeta)
@@ -51,7 +54,7 @@ export async function unlockVmkFromPasskeyPrf(input: {
   let vmk: Uint8Array | undefined
   try {
     const assertion = await Promise.race([
-      assertPasskeyPrf(entries, input.currentRpId, input.abortSignal).then(
+      assertPasskeyPrf(entries, input.currentRpId, input.abortSignal, input.preferredCredentialId).then(
         (result) => {
           if (input.abortSignal?.aborted) {
             result.prfOutput.fill(0)
@@ -93,7 +96,7 @@ export async function unlockVmkFromPasskeyPrfAssertion(input: {
   let vmk: Uint8Array | undefined
   try {
     throwIfAborted(input.abortSignal)
-    vmk = await unwrapVmk(remembered.wrapMeta, {
+    const match = await unwrapVmkWithMatch(remembered.wrapMeta, {
       kind: "passkey",
       prfOutput: input.assertion.prfOutput,
       prfSalt: input.assertion.prfSalt,
@@ -101,6 +104,7 @@ export async function unlockVmkFromPasskeyPrfAssertion(input: {
       ...(input.assertion.uv !== undefined ? { uv: input.assertion.uv } : {}),
       ...(input.assertion.authFlags ? { authFlags: input.assertion.authFlags } : {}),
     })
+    vmk = match.vmk
     throwIfAborted(input.abortSignal)
     const unlocked = commitUnlockedVmk({
       vmk,
@@ -111,7 +115,13 @@ export async function unlockVmkFromPasskeyPrfAssertion(input: {
       ...(input.onCommitted ? { onCommitted: input.onCommitted } : {}),
     })
     vmk = undefined
-    return { state: unlocked.state, rpId: input.currentRpId, expiresAt: unlocked.expiresAt }
+    return {
+      state: unlocked.state,
+      rpId: input.currentRpId,
+      expiresAt: unlocked.expiresAt,
+      copyIndex: match.copyIndex,
+      ...(match.credentialId ? { credentialId: match.credentialId } : {}),
+    }
   } finally {
     input.assertion.prfOutput.fill(0)
     vmk?.fill(0)

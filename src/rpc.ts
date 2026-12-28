@@ -43,6 +43,7 @@ export type SandboxOperation =
   | "authorizePasskeyRotate"
   | "createReplacementPasskey"
   | "verifyReplacementPasskey"
+  | "revokePasskeyRotate"
   | "cancelPasskeyRotate"
 
 export type AppearanceLocale = "en" | "zh"

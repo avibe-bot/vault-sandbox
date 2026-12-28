@@ -4,8 +4,16 @@ import { stableJson } from "./operationContext"
 import { RpcError } from "./rpc"
 import { supportsAllProtectedOrdinaryForms, type BitcoinSupport } from "./bitcoinSupport"
 import { base58Encode } from "./solana/base58"
-import { b58check, base64ToBytes, bytesToBase64, eip55, segwitEncode } from "./vaultCrypto"
-import { serializeAssertionCredential, type SerializedCredential } from "./webauthn"
+import { b58check, base64ToBytes, bytesToBase64, eip55, segwitEncode, webAuthnPrfExtensionInput } from "./vaultCrypto"
+import {
+  computeStandardUvEvalProbe,
+  evaluateStandardUvPrfProbe,
+  parseStandardUvPrfProbe,
+  serializeAssertionCredential,
+  type SerializedCredential,
+  type StandardUvPrfProbe,
+  type StandardUvPrfProbeResult,
+} from "./webauthn"
 
 // Frozen producer/consumer contract v1.1. These are server-asserted public facts,
 // not signing material or sandbox-derived identity. The server verifies the
@@ -215,16 +223,58 @@ export function parsePolicyDowngradePayload(value: unknown, location: PolicyLoca
   return parsePolicyDowngradeContext(exact(value, ["context"], "payload").context, location)
 }
 
-/** Exact options, produced immediately in the click activation: no PRF or VMK state. */
-export function policyAssertionOptions(context: PolicyDowngradeContext): PublicKeyCredentialRequestOptions {
+export type PolicyDowngradeRpcPayload = {
+  context: PolicyDowngradeContext
+  prfProbe?: StandardUvPrfProbe
+}
+
+export function parsePolicyDowngradeRpcPayload(value: unknown, location: PolicyLocation): PolicyDowngradeRpcPayload {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+  ) {
+    invalid("payload must be an object")
+  }
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record)
+  const hasProbe = Object.hasOwn(record, "prfProbe")
+  const allowed = hasProbe ? ["context", "prfProbe"] : ["context"]
+  if (keys.length !== allowed.length || !allowed.every((k) => Object.hasOwn(record, k))) {
+    invalid("payload has missing or unknown fields")
+  }
+  const context = parsePolicyDowngradeContext(record.context, location)
+  if (!hasProbe) return { context }
+  const prfProbe = parseStandardUvPrfProbe(
+    record.prfProbe,
+    context.factors.map((factor) => factor.credentialId),
+  )
+  return { context, prfProbe }
+}
+
+/** Exact options, produced immediately in the click activation: no VMK state. */
+export function policyAssertionOptions(
+  context: PolicyDowngradeContext,
+  prfProbe?: StandardUvPrfProbe,
+): PublicKeyCredentialRequestOptions {
   const remaining = policyRemainingMs(context)
   const timeout = Math.min(120_000, Math.floor(remaining))
   if (timeout <= 0) throw new RpcError("policy_context_expired", "policy context has expired", true)
-  return {
+  const options: PublicKeyCredentialRequestOptions = {
     challenge: new Uint8Array(policyChallenge(context)).buffer,
     rpId: context.rpId, userVerification: "required", timeout,
     allowCredentials: context.factors.map((factor) => ({ type: "public-key", id: new Uint8Array(policyBase64(factor.credentialId, 1, 1023)).buffer })),
   }
+  if (prfProbe) {
+    const evalProbe = computeStandardUvEvalProbe(prfProbe)
+    try {
+      options.extensions = webAuthnPrfExtensionInput(evalProbe) as AuthenticationExtensionsClientInputs
+    } finally {
+      evalProbe.fill(0)
+    }
+  }
+  return options
 }
 
 function base64url(bytes: Uint8Array): string {
@@ -262,10 +312,33 @@ export function validatePolicyAssertion(value: unknown, context: PolicyDowngrade
 }
 
 /** Direct call before the first await preserves the user activation for WebAuthn. */
+export async function requestPolicyAssertionWithProbe(
+  context: PolicyDowngradeContext,
+  signal: AbortSignal,
+  prfProbe?: StandardUvPrfProbe,
+): Promise<{ assertion: SerializedCredential; prfProbe?: StandardUvPrfProbeResult }> {
+  if (signal.aborted) throw signal.reason
+  const evalProbe = prfProbe ? computeStandardUvEvalProbe(prfProbe) : undefined
+  try {
+    const publicKey = policyAssertionOptions(context)
+    if (evalProbe) {
+      publicKey.extensions = webAuthnPrfExtensionInput(evalProbe) as AuthenticationExtensionsClientInputs
+    }
+    const credential = (await navigator.credentials.get({ publicKey, signal })) as PublicKeyCredential | null
+    if (signal.aborted) throw signal.reason
+    if (!credential) throw new Error("passkey-cancelled")
+    const serialized = serializeAssertionCredential(credential)
+    let probeResult: StandardUvPrfProbeResult | undefined
+    if (prfProbe && evalProbe) {
+      probeResult = evaluateStandardUvPrfProbe(credential, serialized, prfProbe, evalProbe)
+    }
+    const validated = validatePolicyAssertion(serialized, context)
+    return { assertion: validated, ...(probeResult ? { prfProbe: probeResult } : {}) }
+  } finally {
+    evalProbe?.fill(0)
+  }
+}
+
 export async function requestPolicyAssertion(context: PolicyDowngradeContext, signal: AbortSignal): Promise<SerializedCredential> {
-  if (signal.aborted) throw signal.reason
-  const assertion = await navigator.credentials.get({ publicKey: policyAssertionOptions(context), signal }) as PublicKeyCredential | null
-  if (signal.aborted) throw signal.reason
-  if (!assertion) throw new Error("passkey-cancelled")
-  return validatePolicyAssertion(serializeAssertionCredential(assertion), context)
+  return (await requestPolicyAssertionWithProbe(context, signal)).assertion
 }
