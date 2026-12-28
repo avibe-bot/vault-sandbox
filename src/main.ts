@@ -9,6 +9,7 @@ import {
   base64ToBytes,
   buildWrapMeta,
   bytesToBase64,
+  indexedPasskeyPrfSaltEntries,
   newPasskeyPrfSalt,
   newVmk,
   openProtected,
@@ -2424,12 +2425,12 @@ async function handleSetup(payload: unknown) {
 
 function resolveUnlockDisplayKey(
   uiContext: UnlockUiContext | undefined,
-  entries: ReturnType<typeof passkeyPrfSaltEntries>,
+  indexedEntries: ReturnType<typeof indexedPasskeyPrfSaltEntries>,
   copyIndex: number,
 ): UnlockFailoverKeyDisplay {
   const keys = uiContext?.keys
   if (!keys || keys.length === 0) return {}
-  const entryCred = entries[copyIndex]?.credentialId
+  const entryCred = indexedEntries.find((item) => item.copyIndex === copyIndex)?.entry.credentialId
   if (entryCred) {
     let entryBytes: Uint8Array | undefined
     try { entryBytes = base64ToBytes(entryCred) } catch { /* ignore */ }
@@ -2480,7 +2481,8 @@ async function handleUnlock(payload: unknown) {
       }
 
       // Interactive in-slot 「一把变了」 failover loop when uiContext is supplied.
-      const entries = passkeyPrfSaltEntries(request.wrapMeta)
+      const totalCopies = parseWrapMeta(request.wrapMeta).copies.length
+      const indexedEntries = indexedPasskeyPrfSaltEntries(request.wrapMeta)
       const driftedSet = new Set<number>()
       let preferredCred = request.preferredCredentialId
       let view: UnlockFailoverView = { kind: "initial" }
@@ -2500,8 +2502,8 @@ async function handleUnlock(payload: unknown) {
             : view.kind === "open-with-other"
               ? passkeyRotateOpenWithOtherCard({
                   subject,
-                  failedKey: resolveUnlockDisplayKey(request.uiContext, entries, view.failedIndex),
-                  otherKey: resolveUnlockDisplayKey(request.uiContext, entries, view.otherIndex),
+                  failedKey: resolveUnlockDisplayKey(request.uiContext, indexedEntries, view.failedIndex),
+                  otherKey: resolveUnlockDisplayKey(request.uiContext, indexedEntries, view.otherIndex),
                 })
               : passkeyRotateNothingOpensCard({ subject, only: view.only })
 
@@ -2524,15 +2526,17 @@ async function handleUnlock(payload: unknown) {
               throw error
             }
             if (error instanceof RpcError && error.code === "passkey_prf_mismatch") {
-              const failedIndex = error.diagnostics?.copy_index ?? 0
+              const failedIndex = error.diagnostics?.copy_index ?? indexedEntries[0]?.copyIndex ?? 0
               driftedSet.add(failedIndex)
-              const otherIndex = entries.findIndex((_, i) => i !== failedIndex && !driftedSet.has(i))
-              if (otherIndex >= 0) {
-                preferredCred = entries[otherIndex].credentialId
-                nextView = { kind: "open-with-other", failedIndex, otherIndex }
+              const otherItem = indexedEntries.find(
+                (item) => item.copyIndex !== failedIndex && !driftedSet.has(item.copyIndex),
+              )
+              if (otherItem) {
+                preferredCred = otherItem.entry.credentialId
+                nextView = { kind: "open-with-other", failedIndex, otherIndex: otherItem.copyIndex }
               } else {
                 preferredCred = undefined
-                nextView = { kind: "nothing-opens", only: entries.length <= 1 }
+                nextView = { kind: "nothing-opens", only: totalCopies <= 1 }
               }
               return
             }
@@ -5693,7 +5697,9 @@ function authorizationTopLevelView(): void {
     // copies have mismatched), never counts user cancel as a failed key, and
     // returns driftedCopyIndices on failover success.
     let unlockResult: TopLevelAuthorizationResult | undefined
-    const entries = passkeyPrfSaltEntries(request.wrapMeta)
+    const totalCopies = parseWrapMeta(request.wrapMeta).copies.length
+    const indexedEntries = indexedPasskeyPrfSaltEntries(request.wrapMeta)
+    const entries = indexedEntries.map((item) => item.entry)
     const driftedSet = new Set<number>()
     let targetPreferredCred: string | undefined = request.preferredCredentialId
     let failoverView: UnlockFailoverView = { kind: "initial" }
@@ -5712,8 +5718,8 @@ function authorizationTopLevelView(): void {
             : failoverView.kind === "open-with-other"
               ? passkeyRotateOpenWithOtherCard({
                   subject: subjectText,
-                  failedKey: resolveUnlockDisplayKey(request.uiContext, entries, failoverView.failedIndex),
-                  otherKey: resolveUnlockDisplayKey(request.uiContext, entries, failoverView.otherIndex),
+                  failedKey: resolveUnlockDisplayKey(request.uiContext, indexedEntries, failoverView.failedIndex),
+                  otherKey: resolveUnlockDisplayKey(request.uiContext, indexedEntries, failoverView.otherIndex),
                 })
               : passkeyRotateNothingOpensCard({ subject: subjectText, only: failoverView.only })
 
@@ -5754,15 +5760,17 @@ function authorizationTopLevelView(): void {
               throw error
             }
             if (error instanceof RpcError && error.code === "passkey_prf_mismatch") {
-              const failedIndex = error.diagnostics?.copy_index ?? 0
+              const failedIndex = error.diagnostics?.copy_index ?? indexedEntries[0]?.copyIndex ?? 0
               driftedSet.add(failedIndex)
-              const otherIndex = entries.findIndex((_, i) => i !== failedIndex && !driftedSet.has(i))
-              if (otherIndex >= 0) {
-                targetPreferredCred = entries[otherIndex].credentialId
-                nextView = { kind: "open-with-other", failedIndex, otherIndex }
+              const otherItem = indexedEntries.find(
+                (item) => item.copyIndex !== failedIndex && !driftedSet.has(item.copyIndex),
+              )
+              if (otherItem) {
+                targetPreferredCred = otherItem.entry.credentialId
+                nextView = { kind: "open-with-other", failedIndex, otherIndex: otherItem.copyIndex }
               } else {
                 targetPreferredCred = undefined
-                nextView = { kind: "nothing-opens", only: entries.length <= 1 }
+                nextView = { kind: "nothing-opens", only: totalCopies <= 1 }
               }
               return
             }

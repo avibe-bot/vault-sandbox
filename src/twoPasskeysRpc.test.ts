@@ -2059,5 +2059,26 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     const relRes = await relPromise
     expect(relRes.error).toBeUndefined()
     expect(relRes).toMatchObject({ ok: true, result: { driftedCopyIndices: [0] } })
+
+    // Sequence 4 (Codex P2): when copy 0 is malformed and copy 1 returns passkey_prf_mismatch,
+    // original copy_index=1 MUST NOT loop back to filtered index 0 — immediately renders NothingOpens!
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+    const parsedWrap2 = vault.parseWrapMeta(wrap2)
+    const malformedCopy0Meta = JSON.stringify({
+      ...parsedWrap2,
+      copies: [{ ...parsedWrap2.copies[0], nonce: b64(bytes(0x01, 4)) }, parsedWrap2.copies[1]],
+    })
+    rt.setGetHandler(async () => ({
+      rawId: cred1Raw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x1d) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prfDrifted).buffer } } }),
+    }))
+    const malformedP = rt.rpc("unlock", { wrapMeta: malformedCopy0Meta, uiContext })
+    await rt.clickContinue()
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelector("h1")?.textContent).toBe("两把通行密钥都打不开保护档")
+    })
+    rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))!.click()
+    expect((await malformedP).ok).toBe(false)
   })
 })

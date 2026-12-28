@@ -903,16 +903,29 @@ export function passkeyPrfSalts(wrapMeta: string | WrapMeta): Uint8Array[] {
   return passkeyPrfSaltEntries(wrapMeta).map((entry) => entry.prfSalt)
 }
 
-export function passkeyPrfSaltEntries(wrapMeta: string | WrapMeta): PasskeyPrfSalt[] {
-  const entries: PasskeyPrfSalt[] = []
-  for (const copy of parseWrapMeta(wrapMeta).copies) {
+export function indexedPasskeyPrfSaltEntries(
+  wrapMeta: string | WrapMeta,
+): Array<{ copyIndex: number; entry: PasskeyPrfSalt }> {
+  const entries: Array<{ copyIndex: number; entry: PasskeyPrfSalt }> = []
+  const copies = parseWrapMeta(wrapMeta).copies
+  for (let copyIndex = 0; copyIndex < copies.length; copyIndex++) {
+    const copy = copies[copyIndex]
     if (!isReadablePasskeyCopy(copy)) continue
     entries.push({
-      prfSalt: base64ToBytes(copy.prf_salt),
-      ...(typeof copy.credential_id === "string" && copy.credential_id.length > 0 ? { credentialId: copy.credential_id } : {}),
+      copyIndex,
+      entry: {
+        prfSalt: base64ToBytes(copy.prf_salt),
+        ...(typeof copy.credential_id === "string" && copy.credential_id.length > 0
+          ? { credentialId: copy.credential_id }
+          : {}),
+      },
     })
   }
   return entries
+}
+
+export function passkeyPrfSaltEntries(wrapMeta: string | WrapMeta): PasskeyPrfSalt[] {
+  return indexedPasskeyPrfSaltEntries(wrapMeta).map((item) => item.entry)
 }
 
 /**
