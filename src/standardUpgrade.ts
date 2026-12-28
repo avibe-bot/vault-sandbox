@@ -60,6 +60,7 @@ export type StandardUpgradeContext = {
 
 export type StandardUpgradePrfUnlock = {
   credentialId: string
+  credentialIds?: string[]
   prfSalt: string
 }
 
@@ -371,11 +372,33 @@ export function parseCancelStandardUpgradePayload(value: unknown): { upgradeSess
 }
 
 export function parseStandardUpgradePrfUnlock(value: unknown): StandardUpgradePrfUnlock {
-  const record = exact(value, ["credentialId", "prfSalt"], "prfUnlock")
+  if (value === null || typeof value !== "object" || Array.isArray(value)
+    || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) {
+    invalid("prfUnlock must be an object")
+  }
+  const raw = value as Record<string, unknown>
+  const hasList = Object.hasOwn(raw, "credentialIds")
+  const record = exact(value, hasList ? ["credentialId", "credentialIds", "prfSalt"] : ["credentialId", "prfSalt"], "prfUnlock")
   standardUpgradeBase64(record.credentialId, 1, 1023)
   standardUpgradeBase64(record.prfSalt, 16, 128)
+  let credentialIds: string[] | undefined
+  if (hasList) {
+    if (!Array.isArray(record.credentialIds) || record.credentialIds.length === 0 || record.credentialIds.length > 2) {
+      invalid("prfUnlock.credentialIds must contain 1 or 2 credentials")
+    }
+    const seen = new Set<string>()
+    credentialIds = record.credentialIds.map((entry) => {
+      standardUpgradeBase64(entry, 1, 1023)
+      const cred = entry as string
+      if (seen.has(cred)) invalid("duplicate credentialId in prfUnlock.credentialIds")
+      seen.add(cred)
+      return cred
+    })
+    if (!seen.has(record.credentialId as string)) invalid("prfUnlock.credentialId must appear in credentialIds")
+  }
   return {
     credentialId: record.credentialId as string,
+    ...(credentialIds ? { credentialIds } : {}),
     prfSalt: record.prfSalt as string,
   }
 }
@@ -461,7 +484,8 @@ export async function requestStandardUpgradeAssertion(
     if (!assertion) throw new Error("passkey-cancelled")
     return { kind: "assertion", assertion: validateStandardUpgradeAssertion(serializeAssertionCredential(assertion), context) }
   }
-  if (!context.factors.some((factor) => factor.credentialId === prfUnlock.credentialId)) {
+  const unlockCredIds = prfUnlock.credentialIds ?? [prfUnlock.credentialId]
+  if (unlockCredIds.some((credId) => !context.factors.some((factor) => factor.credentialId === credId))) {
     throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
   }
   const remaining = standardUpgradeRemainingMs(context)
@@ -469,7 +493,7 @@ export async function requestStandardUpgradeAssertion(
   if (timeout <= 0) throw new RpcError("standard_upgrade_context_expired", "upgrade authorization has expired", true)
   const prfSaltBytes = standardUpgradeBase64(prfUnlock.prfSalt, 16, 128)
   const res = await assertPasskeyPrfWithAssertion(
-    [{ credentialId: prfUnlock.credentialId, prfSalt: prfSaltBytes }],
+    unlockCredIds.map((credentialId) => ({ credentialId, prfSalt: prfSaltBytes })),
     context.rpId,
     standardUpgradeChallenge(context),
     signal,

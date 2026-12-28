@@ -1,8 +1,12 @@
-import type { PasskeyAuthFlags } from "./rpc"
+import { equalBytes } from "@noble/curves/utils.js"
+import { RpcError, type PasskeyAuthFlags } from "./rpc"
 import {
+  MAX_PASSKEY_COPIES,
   base64ToBytes,
   bytesToBase64,
+  computePasskeyProbeSalt,
   copyBytes,
+  verifyPasskeyProbeFingerprint,
   webAuthnPrfExtensionInput,
   type PasskeyPrfSalt,
 } from "./vaultCrypto"
@@ -222,31 +226,73 @@ export function passkeyCreationOptions(input: {
   }
 }
 
-function singlePasskeyEntry(entries: PasskeyPrfSalt[]): PasskeyPrfSalt {
+function sharedPasskeyPrfEntries(entries: PasskeyPrfSalt[]): { prfSalt: Uint8Array; entries: PasskeyPrfSalt[] } {
   if (entries.length === 0) throw new Error("passkey-not-configured")
-  if (entries.length > 1) throw new Error("passkey-multiple-not-supported")
-  return entries[0]
+  if (entries.length > MAX_PASSKEY_COPIES) throw new Error("passkey-multiple-not-supported")
+  const firstSalt = entries[0].prfSalt
+  if (firstSalt.byteLength !== 32) throw new Error("passkey PRF salt must be 32 bytes")
+  const seenCreds: Uint8Array[] = []
+  for (let i = 0; i < entries.length; i++) {
+    const salt = entries[i].prfSalt
+    if (salt.byteLength !== 32 || !equalBytes(salt, firstSalt)) {
+      throw new Error("passkey-prf-salt-mismatch")
+    }
+    if (entries[i].credentialId !== undefined) {
+      const credBytes = base64ToBytes(entries[i].credentialId as string)
+      if (credBytes.byteLength === 0) throw new Error("invalid passkey credential_id")
+      if (seenCreds.some((seen) => equalBytes(seen, credBytes))) {
+        throw new Error("duplicate passkey credential_id")
+      }
+      seenCreds.push(credBytes)
+    }
+  }
+  return { prfSalt: firstSalt, entries }
+}
+
+function credentialIdsEqual(a: string, b: string): boolean {
+  try {
+    const bytesA = base64ToBytes(a)
+    const bytesB = base64ToBytes(b)
+    return bytesA.byteLength > 0 && equalBytes(bytesA, bytesB)
+  } catch {
+    return false
+  }
 }
 
 export function passkeyPrfAssertionOptions(
   entries: PasskeyPrfSalt[],
   currentRpId: string,
   challenge?: Uint8Array,
+  preferredCredentialId?: string,
 ): PublicKeyCredentialRequestOptions {
-  const entry = singlePasskeyEntry(entries)
+  const { prfSalt } = sharedPasskeyPrfEntries(entries)
   const options: PublicKeyCredentialRequestOptions = {
     challenge: challenge ? bufferSource(challenge) : randomChallenge(),
     rpId: currentRpId,
     userVerification: "required",
-    extensions: webAuthnPrfExtensionInput(entry.prfSalt) as AuthenticationExtensionsClientInputs,
+    extensions: webAuthnPrfExtensionInput(prfSalt) as AuthenticationExtensionsClientInputs,
   }
-  if (entry.credentialId) {
+  if (preferredCredentialId !== undefined) {
+    const matched = entries.find((entry) => entry.credentialId !== undefined && credentialIdsEqual(entry.credentialId, preferredCredentialId))
+    if (!matched) {
+      throw new Error("passkey-preferred-credential-not-found")
+    }
     options.allowCredentials = [
       {
         type: "public-key",
-        id: bufferSource(base64ToBytes(entry.credentialId)),
+        id: bufferSource(base64ToBytes(preferredCredentialId)),
       },
     ]
+  } else {
+    const descriptors = entries
+      .filter((entry) => entry.credentialId)
+      .map((entry) => ({
+        type: "public-key" as const,
+        id: bufferSource(base64ToBytes(entry.credentialId as string)),
+      }))
+    if (descriptors.length > 0) {
+      options.allowCredentials = descriptors
+    }
   }
   return options
 }
@@ -325,15 +371,172 @@ export function serializeAssertionCredential(credential: PublicKeyCredential): S
   }
 }
 
-export function readPasskeyPrfResult(credential: PublicKeyCredential | null): Uint8Array {
-  const ext = credential?.getClientExtensionResults() as
-    | { prf?: { results?: { first?: ArrayBuffer | ArrayBufferView | ArrayLike<number> } } }
-    | undefined
+export function readOptionalPasskeyPrfResult(credential: PublicKeyCredential | null): Uint8Array | null {
+  const ext = typeof credential?.getClientExtensionResults === "function"
+    ? (credential.getClientExtensionResults() as
+        | { prf?: { results?: { first?: ArrayBuffer | ArrayBufferView | ArrayLike<number> } } }
+        | undefined)
+    : undefined
   const first = ext?.prf?.results?.first
-  if (!first) throw new Error("passkey-prf-unavailable")
+  if (!first) return null
   const prfOutput = copyBytes(first, "passkey PRF output")
-  if (prfOutput.byteLength === 0) throw new Error("passkey-prf-unavailable")
+  if (prfOutput.byteLength === 0) return null
   return prfOutput
+}
+
+export function readPasskeyPrfResult(credential: PublicKeyCredential | null): Uint8Array {
+  const prfOutput = readOptionalPasskeyPrfResult(credential)
+  if (!prfOutput) throw new Error("passkey-prf-unavailable")
+  return prfOutput
+}
+
+export type StandardUvPrfProbe = {
+  probeSalt: string
+  expectedByCredential: Record<string, string>
+  vmkPrfSalt?: string
+}
+
+export type StandardUvPrfProbeResult = {
+  status: "matched" | "drifted" | "unavailable" | "skipped"
+  credentialId: string
+}
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/
+
+function canonicalBase64Bytes(value: unknown, min: number, max: number, label: string): Uint8Array {
+  if (
+    typeof value !== "string" ||
+    value.length > 4 * Math.ceil(max / 3) ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)
+  ) {
+    throw new RpcError("invalid_payload", `${label} must be canonical base64`)
+  }
+  const bytes = base64ToBytes(value)
+  if (bytes.byteLength < min || bytes.byteLength > max || bytesToBase64(bytes) !== value) {
+    throw new RpcError("invalid_payload", `${label} length or padding is invalid`)
+  }
+  return bytes
+}
+
+function plainObject(value: unknown, label: string): Record<string, unknown> {
+  if (
+    value === null ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+  ) {
+    throw new RpcError("invalid_payload", `${label} must be a plain object`)
+  }
+  return value as Record<string, unknown>
+}
+
+export function parseStandardUvPrfProbe(
+  value: unknown,
+  allowedCredentialIds: readonly string[],
+): StandardUvPrfProbe {
+  const record = plainObject(value, "prfProbe")
+  const keys = Object.keys(record)
+  const required = ["probeSalt", "expectedByCredential"]
+  const allowed = ["probeSalt", "expectedByCredential", "vmkPrfSalt"]
+  if (required.some((k) => !Object.hasOwn(record, k)) || keys.some((k) => !allowed.includes(k))) {
+    throw new RpcError("invalid_payload", "prfProbe has missing or unexpected fields")
+  }
+  const probeSaltBytes = canonicalBase64Bytes(record.probeSalt, 32, 32, "prfProbe.probeSalt")
+  let vmkPrfSaltBytes: Uint8Array | undefined
+  if (record.vmkPrfSalt !== undefined) {
+    vmkPrfSaltBytes = canonicalBase64Bytes(record.vmkPrfSalt, 32, 32, "prfProbe.vmkPrfSalt")
+  }
+  // Fail closed immediately on salt confusion against VMK PRF salt.
+  let evalProbe: Uint8Array | undefined
+  try {
+    evalProbe = computePasskeyProbeSalt(probeSaltBytes, vmkPrfSaltBytes)
+  } catch {
+    throw new RpcError("invalid_payload", "prfProbe salt collides with VMK PRF salt")
+  } finally {
+    probeSaltBytes.fill(0)
+    vmkPrfSaltBytes?.fill(0)
+    evalProbe?.fill(0)
+  }
+
+  const rawMap = plainObject(record.expectedByCredential, "prfProbe.expectedByCredential")
+  const mapEntries = Object.entries(rawMap)
+  if (mapEntries.length > 32) {
+    throw new RpcError("invalid_payload", "prfProbe.expectedByCredential exceeds bound")
+  }
+  const expectedByCredential: Record<string, string> = {}
+  for (const [credId, fp] of mapEntries) {
+    canonicalBase64Bytes(credId, 1, 1023, "prfProbe credentialId")
+    if (!allowedCredentialIds.some((allowedId) => credentialIdsEqual(allowedId, credId))) {
+      throw new RpcError("invalid_payload", "prfProbe credentialId is not in authorized factors")
+    }
+    if (typeof fp !== "string" || !SHA256_HEX_PATTERN.test(fp)) {
+      throw new RpcError("invalid_payload", "prfProbe fingerprint must be 64 lowercase hex characters")
+    }
+    expectedByCredential[credId] = fp
+  }
+
+  return {
+    probeSalt: record.probeSalt as string,
+    expectedByCredential,
+    ...(record.vmkPrfSalt !== undefined ? { vmkPrfSalt: record.vmkPrfSalt as string } : {}),
+  }
+}
+
+export function computeStandardUvEvalProbe(prfProbe: StandardUvPrfProbe): Uint8Array {
+  return computePasskeyProbeSalt(
+    base64ToBytes(prfProbe.probeSalt),
+    prfProbe.vmkPrfSalt ? base64ToBytes(prfProbe.vmkPrfSalt) : undefined,
+  )
+}
+
+/**
+ * Evaluate a Standard UV PRF probe result returned via `eval.first`.
+ * Enforces UV=0 guard BEFORE declaring drift (`passkey_uv_missing`),
+ * tolerates absent `prf.results.first` for legacy Standard-only keys,
+ * and wipes `prfProbeOut` in `finally`.
+ */
+export function evaluateStandardUvPrfProbe(
+  credential: PublicKeyCredential,
+  assertion: SerializedCredential,
+  prfProbe: StandardUvPrfProbe,
+  evalProbe: Uint8Array,
+): StandardUvPrfProbeResult {
+  const authFlags = readAssertionFlags(credential) ?? serializedAssertionFactor(assertion).authFlags
+  if (authFlags?.uv === false) {
+    throw new RpcError("passkey_uv_missing", undefined, false, {
+      auth_flags: authFlags,
+      factor_match: "matched",
+    })
+  }
+  const entry = Object.entries(prfProbe.expectedByCredential).find(([credId]) =>
+    credentialIdsEqual(credId, assertion.rawId),
+  )
+  if (!entry) {
+    return { status: "skipped", credentialId: assertion.rawId }
+  }
+  const prfOut = readOptionalPasskeyPrfResult(credential)
+  if (!prfOut) {
+    return { status: "unavailable", credentialId: assertion.rawId }
+  }
+  const matched = verifyPasskeyProbeFingerprint(entry[1], assertion.rawId, evalProbe, prfOut)
+  return { status: matched ? "matched" : "drifted", credentialId: assertion.rawId }
+}
+
+export function parseStandardUvPrfProbeResult(value: unknown): StandardUvPrfProbeResult {
+  const record = plainObject(value, "prfProbeResult")
+  if (
+    Object.keys(record).length !== 2 ||
+    !Object.hasOwn(record, "status") ||
+    !Object.hasOwn(record, "credentialId")
+  ) {
+    throw new RpcError("authorization_result_invalid", "prfProbe result shape is invalid")
+  }
+  const { status, credentialId } = record
+  if (status !== "matched" && status !== "drifted" && status !== "unavailable" && status !== "skipped") {
+    throw new RpcError("authorization_result_invalid", "prfProbe status is invalid")
+  }
+  canonicalBase64Bytes(credentialId, 1, 1023, "prfProbeResult.credentialId")
+  return { status, credentialId: credentialId as string }
 }
 
 function assertionFlags(data: Uint8Array): PasskeyAuthFlags | undefined {
@@ -378,16 +581,17 @@ export async function assertPasskeyPrf(
   entries: PasskeyPrfSalt[],
   currentRpId: string,
   abortSignal?: AbortSignal,
+  preferredCredentialId?: string,
 ): Promise<PasskeyPrfResult> {
   const assertion = (await navigator.credentials.get(
-    credentialRequestOptions(passkeyPrfAssertionOptions(entries, currentRpId), abortSignal),
+    credentialRequestOptions(passkeyPrfAssertionOptions(entries, currentRpId, undefined, preferredCredentialId), abortSignal),
   )) as PublicKeyCredential | null
   if (!assertion) throw new Error("passkey-cancelled")
   const prfOutput = readPasskeyPrfResult(assertion)
   try {
     const credentialId = bytesToBase64(assertion.rawId)
     const authFlags = readAssertionFlags(assertion)
-    const used = entries.find((entry) => entry.credentialId === credentialId)
+    const used = entries.find((entry) => entry.credentialId !== undefined && credentialIdsEqual(entry.credentialId, credentialId))
     return {
       prfOutput,
       prfSalt: used?.prfSalt ?? entries[0].prfSalt,
@@ -410,15 +614,16 @@ export async function assertPasskeyPrfWithAssertion(
   challenge: Uint8Array,
   abortSignal?: AbortSignal,
   timeout?: number,
+  preferredCredentialId?: string,
 ): Promise<PasskeyPrfResult & { assertion: SerializedCredential }> {
-  const publicKey = passkeyPrfAssertionOptions(entries, currentRpId, challenge)
+  const publicKey = passkeyPrfAssertionOptions(entries, currentRpId, challenge, preferredCredentialId)
   if (timeout !== undefined) publicKey.timeout = timeout
   const credential = (await navigator.credentials.get(
     credentialRequestOptions(publicKey, abortSignal),
   )) as PublicKeyCredential | null
   if (!credential) throw new Error("passkey-cancelled")
   const assertion = serializeAssertionCredential(credential)
-  const used = entries.find((entry) => entry.credentialId === assertion.rawId)
+  const used = entries.find((entry) => entry.credentialId !== undefined && credentialIdsEqual(entry.credentialId, assertion.rawId))
   return {
     prfOutput: readPasskeyPrfResult(credential),
     prfSalt: used?.prfSalt ?? entries[0].prfSalt,
@@ -474,6 +679,10 @@ export function isWebAuthnCancellationError(error: unknown): boolean {
   return errorName(error) === "NotAllowedError" && !isCrossOriginAncestorWebAuthnError(error)
 }
 
+export function isWebAuthnInvalidStateError(error: unknown): boolean {
+  return errorName(error) === "InvalidStateError"
+}
+
 export function createPasskeyCredential(input: {
   rpId: string
   vaultUserHandle: string
@@ -524,10 +733,21 @@ export async function createPasskeyCredentialWithPrf(input: {
     authzCreationOptions: input.authzCreationOptions,
     prfSalt: input.prfSalt,
   })
-  const credential = (await navigator.credentials.create({
-    publicKey: options,
-    ...(input.abortSignal ? { signal: input.abortSignal } : {}),
-  })) as PublicKeyCredential | null
+  let credential: PublicKeyCredential | null
+  try {
+    credential = (await navigator.credentials.create({
+      publicKey: options,
+      ...(input.abortSignal ? { signal: input.abortSignal } : {}),
+    })) as PublicKeyCredential | null
+  } catch (error) {
+    if (isWebAuthnInvalidStateError(error)) {
+      throw new RpcError(
+        "passkey_same_store",
+        "a passkey for this vault already exists in this authenticator",
+      )
+    }
+    throw error
+  }
   if (!credential) throw new Error("passkey-cancelled")
   const credentialId = bytesToBase64(credential.rawId)
   const serialized = serializeAttestationCredential(credential)

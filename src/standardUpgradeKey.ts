@@ -139,6 +139,7 @@ export type StandardUpgradeKeyVerifyContext = {
 
 export type StandardUpgradeKeyPrfUnlock = {
   credentialId: string
+  credentialIds?: string[]
   prfSalt: string
 }
 
@@ -891,7 +892,8 @@ export async function requestStandardUpgradeKeyAssertion(
     if (!assertion) throw new Error("passkey-cancelled")
     return { kind: "assertion", assertion: validateStandardUpgradeKeyAssertion(serializeAssertionCredential(assertion), context) }
   }
-  if (!context.factors.some((factor) => factor.credentialId === prfUnlock.credentialId)) {
+  const unlockCredIds = prfUnlock.credentialIds ?? [prfUnlock.credentialId]
+  if (unlockCredIds.some((credId) => !context.factors.some((factor) => factor.credentialId === credId))) {
     throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
   }
   const remaining = standardUpgradeKeyRemainingMs(context.expiresAt)
@@ -899,7 +901,7 @@ export async function requestStandardUpgradeKeyAssertion(
   if (timeout <= 0) throw new RpcError("standard_upgrade_context_expired", "upgrade authorization has expired", true)
   const prfSaltBytes = canonicalBase64(prfUnlock.prfSalt, 16, 128)
   const res = await assertPasskeyPrfWithAssertion(
-    [{ credentialId: prfUnlock.credentialId, prfSalt: prfSaltBytes }],
+    unlockCredIds.map((credentialId) => ({ credentialId, prfSalt: prfSaltBytes })),
     context.rpId,
     standardUpgradeKeyChallenge(context),
     signal,

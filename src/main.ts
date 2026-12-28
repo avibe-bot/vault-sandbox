@@ -50,11 +50,15 @@ import {
   createPasskeyCredentialWithPrf,
   isCrossOriginAncestorWebAuthnError,
   isWebAuthnCancellationError,
+  parseStandardUvPrfProbe,
+  parseStandardUvPrfProbeResult,
   passkeyCreationOptions,
   produceAssertionCredential,
   rpId,
   type AuthzRegistration,
   type SerializedCredential,
+  type StandardUvPrfProbe,
+  type StandardUvPrfProbeResult,
 } from "./webauthn"
 import {
   button as operationButton,
@@ -99,17 +103,17 @@ import {
 } from "./operationContext"
 import {
   parsePolicyDowngradeContext,
-  parsePolicyDowngradePayload,
+  parsePolicyDowngradeRpcPayload,
   policyRemainingMs,
-  requestPolicyAssertion,
+  requestPolicyAssertionWithProbe,
   validatePolicyAssertion,
   type PolicyDowngradeContext,
 } from "./signingPolicyDowngrade"
 import { policyAuthorizationCard } from "./signingPolicyUi"
 import {
   parseStandardRevealContext,
-  parseStandardRevealPayload,
-  requestStandardRevealAssertion,
+  parseStandardRevealRpcPayload,
+  requestStandardRevealAssertionWithProbe,
   standardRevealRemainingMs,
   validateStandardRevealAssertion,
   type StandardRevealContext,
@@ -168,6 +172,8 @@ import {
   beginAuthorizedRotationSession,
   cancelPasskeyRotateSession,
   completeReplacementPasskeyCreation,
+  completeRevokePasskeyRotation,
+  getActivePasskeyRotatePrfSalt,
   getActivePasskeyRotateRemainingMs,
   getActivePasskeyRotateSessionSignal,
   getActivePasskeyRotateVaultHost,
@@ -175,12 +181,14 @@ import {
   hasActivePasskeyRotateSession,
   parsePasskeyRotateAuthorizePayload,
   parsePasskeyRotateCreatePayload,
+  parsePasskeyRotateRevokePayload,
   parsePasskeyRotateVerifyPayload,
   passkeyRotateAuthorizeChallengeBytes,
   passkeyRotateRemainingMs,
   passkeyRotateVerifyChallengeBytes,
   verifyReplacementPasskeyProof,
   type PasskeyRotateAuthorizeContext,
+  type PasskeyRotateSampleRecord,
   type PasskeyRotateVerifyContext,
 } from "./passkeyRotate"
 import {
@@ -214,6 +222,7 @@ type SetupRequest = {
 type UnlockRequest = {
   wrapMeta: string
   policy?: VaultSessionPolicy
+  preferredCredentialId?: string
 }
 
 type ApproveReleaseRequest = {
@@ -276,11 +285,13 @@ type AuthorizationWindowHandle = { id: string; target: Window; isOpen: () => boo
 type PolicyTopLevelAuthorizationRequest = {
   kind: "signing-policy-downgrade"
   context: PolicyDowngradeContext
+  prfProbe?: StandardUvPrfProbe
 }
 
 type StandardRevealTopLevelAuthorizationRequest = {
   kind: "standard-reveal"
   context: StandardRevealContext
+  prfProbe?: StandardUvPrfProbe
 }
 
 type StandardUpgradeTopLevelAuthorizationRequest = {
@@ -316,13 +327,15 @@ type PasskeyRotateCreateTopLevelAuthorizationRequest = {
   vaultUserHandle: string
   authzRegistrationOptions: Record<string, unknown>
   expiresAtMs: number
+  /** Shared 32B base64 prf_salt (S_old) for `add` and 2-key `replace`. */
+  prfSalt?: string
 }
 
 type PasskeyRotateVerifyTopLevelAuthorizationRequest = {
   kind: "passkey-rotate-verify"
   context: PasskeyRotateVerifyContext
   stagedNewWrapMeta: string
-  sampleRecord: ProtectedRecordEnvelope & { name: string }
+  sampleRecord: PasskeyRotateSampleRecord | null
 }
 
 type TopLevelAuthorizationRequest =
@@ -341,7 +354,7 @@ type TopLevelAuthorizationRequest =
 type TopLevelAuthorizationResult =
   | { kind: "confirmed" }
   | { kind: "unlock"; prfOutput: string; prfSalt: string; credentialId?: string; uv?: boolean; authFlags?: PasskeyAuthFlags }
-  | { kind: "assertion"; assertion: SerializedCredential }
+  | { kind: "assertion"; assertion: SerializedCredential; prfProbe?: StandardUvPrfProbeResult }
   | { kind: "standard-upgrade-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
   | { kind: "passkey-rotate-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
   | {
@@ -483,6 +496,9 @@ function unlockRequest(payload: unknown): UnlockRequest {
   return {
     wrapMeta: requiredString(record.wrapMeta, "wrapMeta"),
     ...(record.policy !== undefined ? { policy: parseVaultSessionPolicy(record.policy) } : {}),
+    ...(record.preferredCredentialId !== undefined
+      ? { preferredCredentialId: requiredString(record.preferredCredentialId, "preferredCredentialId") }
+      : {}),
   }
 }
 
@@ -721,27 +737,37 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
     }
   }
   if (record.kind === "signing-policy-downgrade") {
-    if (Object.keys(record).length !== 2 || !Object.hasOwn(record, "context")) {
+    const allowedKeys = Object.hasOwn(record, "prfProbe") ? ["kind", "context", "prfProbe"] : ["kind", "context"]
+    if (Object.keys(record).length !== allowedKeys.length || !allowedKeys.every((key) => Object.hasOwn(record, key))) {
       throw new RpcError("invalid_payload", "policy authorization request has unknown fields")
     }
+    const context = parsePolicyDowngradeContext(record.context, {
+      origin: window.location.origin,
+      hostname: window.location.hostname,
+    })
     return {
       kind: "signing-policy-downgrade",
-      context: parsePolicyDowngradeContext(record.context, {
-        origin: window.location.origin,
-        hostname: window.location.hostname,
-      }),
+      context,
+      ...(Object.hasOwn(record, "prfProbe")
+        ? { prfProbe: parseStandardUvPrfProbe(record.prfProbe, context.factors.map((f) => f.credentialId)) }
+        : {}),
     }
   }
   if (record.kind === "standard-reveal") {
-    if (Object.keys(record).length !== 2 || !Object.hasOwn(record, "context")) {
+    const allowedKeys = Object.hasOwn(record, "prfProbe") ? ["kind", "context", "prfProbe"] : ["kind", "context"]
+    if (Object.keys(record).length !== allowedKeys.length || !allowedKeys.every((key) => Object.hasOwn(record, key))) {
       throw new RpcError("invalid_payload", "standard reveal authorization request has unknown fields")
     }
+    const context = parseStandardRevealContext(record.context, {
+      origin: window.location.origin,
+      hostname: window.location.hostname,
+    })
     return {
       kind: "standard-reveal",
-      context: parseStandardRevealContext(record.context, {
-        origin: window.location.origin,
-        hostname: window.location.hostname,
-      }),
+      context,
+      ...(Object.hasOwn(record, "prfProbe")
+        ? { prfProbe: parseStandardUvPrfProbe(record.prfProbe, context.factors.map((f) => f.credentialId)) }
+        : {}),
     }
   }
   if (record.kind === "standard-upgrade") {
@@ -806,7 +832,10 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
     }
   }
   if (record.kind === "passkey-rotate-create") {
-    const expectedKeys = ["kind", "rotationId", "vaultHost", "vaultUserHandle", "authzRegistrationOptions", "expiresAtMs"]
+    const hasPrfSalt = Object.hasOwn(record, "prfSalt")
+    const expectedKeys = hasPrfSalt
+      ? ["kind", "rotationId", "vaultHost", "vaultUserHandle", "authzRegistrationOptions", "expiresAtMs", "prfSalt"]
+      : ["kind", "rotationId", "vaultHost", "vaultUserHandle", "authzRegistrationOptions", "expiresAtMs"]
     if (Object.keys(record).length !== expectedKeys.length || !expectedKeys.every((key) => Object.hasOwn(record, key))) {
       throw new RpcError("invalid_payload", "passkey rotate create request has unknown fields")
     }
@@ -819,6 +848,19 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
     }
     if (record.expiresAtMs <= Date.now()) {
       throw new RpcError("context_expired", "passkey rotation expired", true)
+    }
+    let prfSalt: string | undefined
+    if (hasPrfSalt) {
+      prfSalt = requiredString(record.prfSalt, "prfSalt")
+      let decoded: Uint8Array
+      try {
+        decoded = base64ToBytes(prfSalt)
+      } catch {
+        throw new RpcError("invalid_payload", "prfSalt is invalid")
+      }
+      if (decoded.byteLength !== 32 || bytesToBase64(decoded) !== prfSalt) {
+        throw new RpcError("invalid_payload", "prfSalt must be 32 canonical base64 bytes")
+      }
     }
     const parsed = parsePasskeyRotateCreatePayload({
       rotationId: record.rotationId,
@@ -843,6 +885,7 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
       vaultUserHandle: parsed.vaultUserHandle,
       authzRegistrationOptions: parsed.authzRegistrationOptions,
       expiresAtMs: record.expiresAtMs,
+      ...(prfSalt !== undefined ? { prfSalt } : {}),
     }
   }
   if (record.kind === "passkey-rotate-verify") {
@@ -914,6 +957,21 @@ function validateTopLevelAuthorizationResult(
       return { kind: "displayed" }
     }
     if (request.kind === "signing-policy-downgrade" || request.kind === "standard-reveal") {
+      if (request.prfProbe) {
+        if (
+          record.kind !== "assertion" ||
+          !Object.hasOwn(record, "assertion") ||
+          !Object.hasOwn(record, "prfProbe") ||
+          Object.keys(record).length !== 3
+        ) {
+          throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+        }
+        return {
+          kind: "assertion",
+          assertion: record.assertion as SerializedCredential,
+          prfProbe: parseStandardUvPrfProbeResult(record.prfProbe),
+        }
+      }
       if (record.kind !== "assertion" || !Object.hasOwn(record, "assertion") || Object.keys(record).length !== 2) {
         throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
       }
@@ -1444,6 +1502,10 @@ function rpcFailure(error: unknown, fallbackCode: string): RpcError {
       return new RpcError("passkey_not_configured", message)
     case "passkey-multiple-not-supported":
       return new RpcError("passkey_multiple_not_supported", message)
+    case "passkey-prf-salt-mismatch":
+      return new RpcError("passkey_prf_salt_mismatch", message)
+    case "passkey-preferred-credential-not-found":
+      return new RpcError("passkey_preferred_credential_not_found", message)
     case "vault-operation-aborted":
       return new RpcError("vault_operation_aborted", message, true)
     default:
@@ -1897,7 +1959,13 @@ async function handleUnlock(payload: unknown) {
         signal,
         undefined,
         async () => {
-          result = await unlockVmkFromPasskeyPrf({ wrapMeta: request.wrapMeta, currentRpId, abortSignal: signal, policy })
+          result = await unlockVmkFromPasskeyPrf({
+            wrapMeta: request.wrapMeta,
+            currentRpId,
+            abortSignal: signal,
+            policy,
+            ...(request.preferredCredentialId ? { preferredCredentialId: request.preferredCredentialId } : {}),
+          })
         },
       )
       if (!result) throw new Error("vault unlock did not complete")
@@ -2250,16 +2318,26 @@ async function handleApproveRelease(payload: unknown, rpcContext: RpcRequestCont
 async function requestPolicyAuthorization(
   context: PolicyDowngradeContext,
   rpcContext: RpcRequestContext,
-): Promise<SerializedCredential> {
+  prfProbe?: StandardUvPrfProbe,
+): Promise<{ assertion: SerializedCredential; prfProbe?: StandardUvPrfProbeResult }> {
   let assertion: SerializedCredential | undefined
+  let probeResult: StandardUvPrfProbeResult | undefined
   await runExclusiveOperation(async (signal) => {
     policyRemainingMs(context)
-    const request: PolicyTopLevelAuthorizationRequest = { kind: "signing-policy-downgrade", context }
+    const request: PolicyTopLevelAuthorizationRequest = {
+      kind: "signing-policy-downgrade",
+      context,
+      ...(prfProbe ? { prfProbe } : {}),
+    }
     const activate = async (preopenedWindow?: string): Promise<void> => {
       policyRemainingMs(context)
       const result = await requestTopLevelAuthorization(request, signal, preopenedWindow)
       if (result.kind !== "assertion") throw new RpcError("authorization_result_invalid", "policy assertion is missing")
       assertion = validatePolicyAssertion(result.assertion, context)
+      if (prfProbe) {
+        if (!result.prfProbe) throw new RpcError("authorization_result_invalid", "policy prfProbe result is missing")
+        probeResult = result.prfProbe
+      }
     }
     const preopenedWindow = rpcContext.takeAuthorizationWindow()
     if (preopenedWindow) {
@@ -2282,17 +2360,17 @@ async function requestPolicyAuthorization(
     )
   })
   if (!assertion) throw new RpcError("authorization_result_invalid", "policy assertion is missing")
-  return validatePolicyAssertion(assertion, context)
+  return { assertion: validatePolicyAssertion(assertion, context), ...(probeResult ? { prfProbe: probeResult } : {}) }
 }
 
 async function handleAuthorizeSigningPolicyDowngrade(payload: unknown, rpcContext: RpcRequestContext) {
   try {
-    const context = parsePolicyDowngradePayload(payload, {
+    const { context, prfProbe } = parsePolicyDowngradeRpcPayload(payload, {
       origin: window.location.origin,
       hostname: window.location.hostname,
     })
-    const assertion = await requestPolicyAuthorization(context, rpcContext)
-    return { challengeId: context.challengeId, assertion }
+    const { assertion, prfProbe: probeResult } = await requestPolicyAuthorization(context, rpcContext, prfProbe)
+    return { challengeId: context.challengeId, assertion, ...(probeResult ? { prfProbe: probeResult } : {}) }
   } catch (error) {
     throw rpcFailure(error, "policy_authorization_failed")
   }
@@ -2301,16 +2379,26 @@ async function handleAuthorizeSigningPolicyDowngrade(payload: unknown, rpcContex
 async function requestStandardRevealAuthorization(
   context: StandardRevealContext,
   rpcContext: RpcRequestContext,
-): Promise<SerializedCredential> {
+  prfProbe?: StandardUvPrfProbe,
+): Promise<{ assertion: SerializedCredential; prfProbe?: StandardUvPrfProbeResult }> {
   let assertion: SerializedCredential | undefined
+  let probeResult: StandardUvPrfProbeResult | undefined
   await runExclusiveOperation(async (signal) => {
     standardRevealRemainingMs(context)
-    const request: StandardRevealTopLevelAuthorizationRequest = { kind: "standard-reveal", context }
+    const request: StandardRevealTopLevelAuthorizationRequest = {
+      kind: "standard-reveal",
+      context,
+      ...(prfProbe ? { prfProbe } : {}),
+    }
     const activate = async (preopenedWindow?: string): Promise<void> => {
       standardRevealRemainingMs(context)
       const result = await requestTopLevelAuthorization(request, signal, preopenedWindow)
       if (result.kind !== "assertion") throw new RpcError("authorization_result_invalid", "standard reveal assertion is missing")
       assertion = validateStandardRevealAssertion(result.assertion, context)
+      if (prfProbe) {
+        if (!result.prfProbe) throw new RpcError("authorization_result_invalid", "standard reveal prfProbe result is missing")
+        probeResult = result.prfProbe
+      }
     }
     const preopenedWindow = rpcContext.takeAuthorizationWindow()
     if (preopenedWindow) {
@@ -2333,17 +2421,17 @@ async function requestStandardRevealAuthorization(
     )
   })
   if (!assertion) throw new RpcError("authorization_result_invalid", "standard reveal assertion is missing")
-  return validateStandardRevealAssertion(assertion, context)
+  return { assertion: validateStandardRevealAssertion(assertion, context), ...(probeResult ? { prfProbe: probeResult } : {}) }
 }
 
 async function handleAuthorizeStandardReveal(payload: unknown, rpcContext: RpcRequestContext) {
   try {
-    const context = parseStandardRevealPayload(payload, {
+    const { context, prfProbe } = parseStandardRevealRpcPayload(payload, {
       origin: window.location.origin,
       hostname: window.location.hostname,
     })
-    const assertion = await requestStandardRevealAuthorization(context, rpcContext)
-    return { challengeId: context.challengeId, assertion }
+    const { assertion, prfProbe: probeResult } = await requestStandardRevealAuthorization(context, rpcContext, prfProbe)
+    return { challengeId: context.challengeId, assertion, ...(probeResult ? { prfProbe: probeResult } : {}) }
   } catch (error) {
     throw rpcFailure(error, "standard_reveal_authorization_failed")
   }
@@ -2370,14 +2458,17 @@ async function requestStandardUpgradeAuthorization(
   if (!unlockedForRoot) {
     const entries = passkeyPrfSaltEntries(wrapMeta)
     if (entries.length === 0) throw new Error("passkey-not-configured")
-    if (entries.length > 1) throw new Error("passkey-multiple-not-supported")
-    const entry = entries[0]
-    if (!entry.credentialId || !context.factors.some((factor) => factor.credentialId === entry.credentialId)) {
-      throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
-    }
+    if (entries.length > 2) throw new Error("passkey-multiple-not-supported")
+    const credentialIds = entries.map((entry) => {
+      if (!entry.credentialId || !context.factors.some((factor) => factor.credentialId === entry.credentialId)) {
+        throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
+      }
+      return entry.credentialId
+    })
     prfUnlock = {
-      credentialId: entry.credentialId,
-      prfSalt: bytesToBase64(entry.prfSalt),
+      credentialId: credentialIds[0],
+      ...(credentialIds.length > 1 ? { credentialIds } : {}),
+      prfSalt: bytesToBase64(entries[0].prfSalt),
     }
   }
 
@@ -2542,14 +2633,17 @@ async function requestStandardUpgradeKeyAuthorization(
   if (!unlockedForRoot) {
     const entries = passkeyPrfSaltEntries(wrapMeta)
     if (entries.length === 0) throw new Error("passkey-not-configured")
-    if (entries.length > 1) throw new Error("passkey-multiple-not-supported")
-    const entry = entries[0]
-    if (!entry.credentialId || !context.factors.some((factor) => factor.credentialId === entry.credentialId)) {
-      throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
-    }
+    if (entries.length > 2) throw new Error("passkey-multiple-not-supported")
+    const credentialIds = entries.map((entry) => {
+      if (!entry.credentialId || !context.factors.some((factor) => factor.credentialId === entry.credentialId)) {
+        throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
+      }
+      return entry.credentialId
+    })
     prfUnlock = {
-      credentialId: entry.credentialId,
-      prfSalt: bytesToBase64(entry.prfSalt),
+      credentialId: credentialIds[0],
+      ...(credentialIds.length > 1 ? { credentialIds } : {}),
+      prfSalt: bytesToBase64(entries[0].prfSalt),
     }
   }
 
@@ -2993,6 +3087,7 @@ async function handleAuthorizePasskeyRotate(payload: unknown, rpcContext: RpcReq
       authorized = await beginAuthorizedRotationSession({
         context: parsed.context,
         wrapMeta: parsed.wrapMeta,
+        ...(parsed.existingProviderId !== undefined ? { existingProviderId: parsed.existingProviderId } : {}),
         assertion: unlockResult.assertion,
         prfOutput,
         prfSalt,
@@ -3033,6 +3128,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
   let verifiedVaultHost: string
   let sessionSignal: AbortSignal
   let expiresAtMs: number
+  let sharedPrfSalt: string | undefined
   let waitingHandle: AuthorizationWindowHandle | undefined
   let completed = false
 
@@ -3044,6 +3140,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
     verifiedVaultHost = getActivePasskeyRotateVaultHost(parsed.rotationId)
     sessionSignal = getActivePasskeyRotateSessionSignal(parsed.rotationId)
     expiresAtMs = Date.now() + getActivePasskeyRotateRemainingMs(parsed.rotationId)
+    sharedPrfSalt = getActivePasskeyRotatePrfSalt(parsed.rotationId)
     waitingHandle = claimPendingPasskeyRotateWindow(parsed.rotationId)
   } catch (error) {
     abortPasskeyRotateFlow("passkey rotation create validation failed")
@@ -3065,6 +3162,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
             vaultUserHandle: parsed.vaultUserHandle,
             authzRegistrationOptions: parsed.authzRegistrationOptions,
             expiresAtMs,
+            ...(sharedPrfSalt !== undefined ? { prfSalt: sharedPrfSalt } : {}),
           }
           const activate = async (preopenedWindow?: string, knownTarget?: Window): Promise<void> => {
             assertReplacementPasskeyCreationAllowed(parsed)
@@ -3136,6 +3234,12 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
         vaultUserHandle: parsed.vaultUserHandle,
         rpId: rpId(),
         createdCredential: { credentialId: createdResult.credentialId },
+        createdRegistration: createdResult.registration,
+        ...(parsed.records !== undefined ? { records: parsed.records } : {}),
+        ...(parsed.existingProviderId !== undefined ? { existingProviderId: parsed.existingProviderId } : {}),
+        ...(parsed.allowLegacyAppleConfirm !== undefined
+          ? { allowLegacyAppleConfirm: parsed.allowLegacyAppleConfirm }
+          : {}),
         prfOutput,
         prfSalt,
       })
@@ -3147,6 +3251,16 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
         newWrapMeta: result.newWrapMeta,
         registration: createdResult.registration,
         tag1: result.tag1,
+        ...(result.rewrappedRecords !== undefined
+          ? { rewrappedRecords: result.rewrappedRecords, rewrappedDigest: result.rewrappedDigest }
+          : {}),
+        ...(result.provider
+          ? {
+              aaguid: result.provider.aaguid,
+              providerId: result.provider.providerId,
+              independence: result.provider.independence,
+            }
+          : {}),
       }
     } finally {
       prfOutput.fill(0)
@@ -3261,6 +3375,25 @@ async function handleVerifyReplacementPasskey(payload: unknown, rpcContext: RpcR
     throw rpcFailure(error, "passkey_rotate_verify_failed")
   } finally {
     if (flight) finishPasskeyRotateFlight(flight)
+  }
+}
+
+async function handleRevokePasskeyRotate(payload: unknown) {
+  let completed = false
+  try {
+    const parsed = parsePasskeyRotateRevokePayload(payload)
+    closePendingPasskeyRotateWindow(true)
+    const result = await completeRevokePasskeyRotation(parsed)
+    completed = true
+    return result
+  } catch (error) {
+    abortPasskeyRotateFlow("passkey rotation revoke failed")
+    throw rpcFailure(error, "passkey_rotate_revoke_failed")
+  } finally {
+    if (completed) {
+      releasePasskeyRotateScopeLockListener()
+      closePendingPasskeyRotateWindow(true)
+    }
   }
 }
 
@@ -3608,6 +3741,7 @@ function authorizationTopLevelView(): void {
           return
         }
         let assertion: SerializedCredential | undefined
+        let probeResult: StandardUvPrfProbeResult | undefined
         const card = standardRevealAuthorizationCard(request.context, { hideCancel: window.self === window.top })
         const abortOnUnload = (): void =>
           controller.abort(new RpcError("authorization_window_closed", "authorization window closed", true))
@@ -3628,7 +3762,9 @@ function authorizationTopLevelView(): void {
               }),
             async () => {
               standardRevealRemainingMs(request.context)
-              assertion = await requestStandardRevealAssertion(request.context, controller.signal)
+              const res = await requestStandardRevealAssertionWithProbe(request.context, controller.signal, request.prfProbe)
+              assertion = res.assertion
+              probeResult = res.prfProbe
             },
           ).finally(() => {
             clearTimeout(expiryTimer)
@@ -3636,7 +3772,7 @@ function authorizationTopLevelView(): void {
           }),
           () => {
             if (!assertion) throw new RpcError("authorization_result_invalid", "standard reveal assertion is missing")
-            return { kind: "assertion", assertion }
+            return { kind: "assertion", assertion, ...(probeResult ? { prfProbe: probeResult } : {}) }
           },
         )
         return
@@ -3813,7 +3949,16 @@ function authorizationTopLevelView(): void {
               const left = passkeyRotateRemainingMs(request.context.expiresAt)
               const entries = passkeyPrfSaltEntries(request.wrapMeta)
               const challenge = passkeyRotateAuthorizeChallengeBytes(request.context)
-              const prf = await assertPasskeyPrfWithAssertion(entries, rpId(), challenge, controller.signal, left)
+              const preferredCredentialId =
+                request.context.factors.length === 1 ? request.context.factors[0].credentialId : undefined
+              const prf = await assertPasskeyPrfWithAssertion(
+                entries,
+                rpId(),
+                challenge,
+                controller.signal,
+                left,
+                preferredCredentialId,
+              )
               try {
                 unlockResult = {
                   kind: "passkey-rotate-unlock",
@@ -3865,7 +4010,7 @@ function authorizationTopLevelView(): void {
               if (Date.now() >= request.expiresAtMs) {
                 throw new RpcError("context_expired", "passkey rotation expired", true)
               }
-              const prfSalt = newPasskeyPrfSalt()
+              const prfSalt = request.prfSalt ? base64ToBytes(request.prfSalt) : newPasskeyPrfSalt()
               try {
                 const created = await createPasskeyCredentialWithPrf({
                   rpId: rpId(),
@@ -3932,7 +4077,14 @@ function authorizationTopLevelView(): void {
               const left = passkeyRotateRemainingMs(request.context.expiresAt)
               const entries = passkeyPrfSaltEntries(request.stagedNewWrapMeta)
               const challenge = passkeyRotateVerifyChallengeBytes(request.context)
-              const prf = await assertPasskeyPrfWithAssertion(entries, rpId(), challenge, controller.signal, left)
+              const prf = await assertPasskeyPrfWithAssertion(
+                entries,
+                rpId(),
+                challenge,
+                controller.signal,
+                left,
+                request.context.factor.credentialId,
+              )
               try {
                 unlockResult = {
                   kind: "passkey-rotate-unlock",
@@ -3966,6 +4118,7 @@ function authorizationTopLevelView(): void {
         return
       }
       let assertion: SerializedCredential | undefined
+      let probeResult: StandardUvPrfProbeResult | undefined
       const card = policyAuthorizationCard(request.context)
       complete(
         confirmOperationInActiveSlot(
@@ -3979,12 +4132,14 @@ function authorizationTopLevelView(): void {
             }),
           async () => {
             policyRemainingMs(request.context)
-            assertion = await requestPolicyAssertion(request.context, controller.signal)
+            const res = await requestPolicyAssertionWithProbe(request.context, controller.signal, request.prfProbe)
+            assertion = res.assertion
+            probeResult = res.prfProbe
           },
         ),
         () => {
           if (!assertion) throw new RpcError("authorization_result_invalid", "policy assertion is missing")
-          return { kind: "assertion", assertion }
+          return { kind: "assertion", assertion, ...(probeResult ? { prfProbe: probeResult } : {}) }
         },
       )
       return
@@ -4138,6 +4293,7 @@ server.register("verifyStandardUpgradeKey", handleVerifyStandardUpgradeKey)
 server.register("authorizePasskeyRotate", handleAuthorizePasskeyRotate)
 server.register("createReplacementPasskey", handleCreateReplacementPasskey)
 server.register("verifyReplacementPasskey", handleVerifyReplacementPasskey)
+server.register("revokePasskeyRotate", handleRevokePasskeyRotate)
 server.register("cancelPasskeyRotate", handleCancelPasskeyRotate)
 
 onVaultLifecycleReset(() => abortPasskeyRotateFlow("vault lifecycle reset"))

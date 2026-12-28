@@ -1,0 +1,1715 @@
+import { createHash, createHmac, hkdfSync } from "node:crypto"
+import { ed25519 } from "@noble/curves/ed25519.js"
+import { secp256k1 } from "@noble/curves/secp256k1.js"
+import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { stableJson } from "./operationContext"
+import {
+  PASSKEY_PROVIDER_REGISTRY,
+  ZERO_AAGUID,
+  assertIndependentPasskeyStore,
+  classifyPasskeyProvider,
+  extractAaguidFromAttestationObject,
+  inspectAttestationRegistration,
+  type PasskeyProviderId,
+} from "./passkeyProvider"
+import {
+  EMPTY_REWRAPPED_RECORDS_DIGEST,
+  PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+  PASSKEY_ROTATE_VERIFY_PURPOSE,
+  assertReplacementPasskeyCreationAllowed,
+  beginAuthorizedRotationSession,
+  cancelPasskeyRotateSession,
+  completeReplacementPasskeyCreation,
+  completeRevokePasskeyRotation,
+  computeRewrappedRecordsDigest,
+  getActivePasskeyRotatePrfSalt,
+  hasActivePasskeyRotateSession,
+  parsePasskeyRotateAuthorizePayload,
+  parsePasskeyRotateCreatePayload,
+  parsePasskeyRotateRevokePayload,
+  parsePasskeyRotateVerifyPayload,
+  rootWrapMetaSha256,
+  verifyReplacementPasskeyProof,
+  type PasskeyRotateAuthorizeContext,
+  type PasskeyRotateRecordInput,
+  type PasskeyRotateVerifyContext,
+} from "./passkeyRotate"
+import { HD_PROFILE, deriveHdAccounts, encodeHdSeedOnlyPayload } from "./protectedHd"
+import { RpcError } from "./rpc"
+import {
+  SIGNING_POLICY_PURPOSE,
+  parsePolicyDowngradeRpcPayload,
+  policyChallenge,
+  requestPolicyAssertionWithProbe,
+  type PolicyDowngradeContext,
+} from "./signingPolicyDowngrade"
+import {
+  STANDARD_REVEAL_PURPOSE,
+  parseStandardRevealRpcPayload,
+  requestStandardRevealAssertionWithProbe,
+  standardRevealChallenge,
+  type StandardRevealContext,
+} from "./standardReveal"
+import * as vault from "./vaultCrypto"
+import { resetVaultSessionForTests } from "./vaultLifecycle"
+import {
+  createPasskeyCredentialWithPrf,
+  passkeyPrfAssertionOptions,
+  type AuthzRegistration,
+  type SerializedCredential,
+} from "./webauthn"
+
+const location = { hostname: "sandbox.avibe.bot", origin: "https://sandbox.avibe.bot" }
+const utf8 = new TextEncoder()
+const bytes = (n: number, length = 32) => new Uint8Array(length).fill(n)
+const b64 = vault.bytesToBase64
+const url = (s: string) => Buffer.from(s, "base64").toString("base64url")
+const sha = (data: string | Uint8Array) => createHash("sha256").update(data).digest()
+
+const rotationId = "rotation_two_passkeys_test_1234"
+const serverNonce = "server_nonce_two_passkeys_123456"
+const handle1 = b64(bytes(0x11))
+const handle2 = b64(bytes(0x22))
+const handle3 = b64(bytes(0x33))
+const cred0 = { factorId: "vaf_key0", credentialId: b64(bytes(0xa1, 16)) }
+const cred1 = { factorId: "vaf_key1", credentialId: b64(bytes(0xb2, 16)) }
+const cred2 = { factorId: "vaf_key2", credentialId: b64(bytes(0xc3, 16)) }
+const sharedSalt = bytes(0x44, 32)
+const freshSalt = bytes(0x55, 32)
+const prf0 = bytes(0x61, 32)
+const prf1 = bytes(0x72, 32)
+const prf2 = bytes(0x83, 32)
+const daemonPriv = bytes(0x29, 32)
+const daemonKeyId = "daemon-key-two-pk"
+const daemonRootMeta: vault.VaultRootMetadata = {
+  daemon: {
+    verificationKeys: [{ keyId: daemonKeyId, alg: "ed25519", publicKey: b64(ed25519.getPublicKey(daemonPriv)) }],
+  },
+}
+
+/** Build a real definite-length CBOR attestationObject `{ fmt: "none", attStmt: {}, authData }`. */
+function buildCborAttestationObject(input: {
+  rpId?: string
+  flags?: number
+  aaguidHex?: string
+  credentialIdBytes?: Uint8Array
+  omitAtFlag?: boolean
+}): Uint8Array {
+  const rpHash = sha(input.rpId ?? location.hostname)
+  const flags = input.flags ?? (input.omitAtFlag ? 0x05 : 0x5d) // UP|UV|BE|BS|AT
+  const aaguidBytes = hexToBytes((input.aaguidHex ?? ZERO_AAGUID).replace(/-/g, ""))
+  const credBytes = input.credentialIdBytes ?? bytes(0xbb, 16)
+  const authData = new Uint8Array(37 + 16 + 2 + credBytes.length)
+  authData.set(rpHash, 0)
+  authData[32] = flags
+  authData.set(aaguidBytes, 37)
+  authData[53] = (credBytes.length >>> 8) & 0xff
+  authData[54] = credBytes.length & 0xff
+  authData.set(credBytes, 55)
+
+  const encodeText = (s: string) => {
+    const raw = utf8.encode(s)
+    if (raw.length >= 24) throw new Error("helper expects short keys")
+    return Uint8Array.from([0x60 | raw.length, ...raw])
+  }
+  const encodeBytes = (raw: Uint8Array) => {
+    if (raw.length < 24) return Uint8Array.from([0x40 | raw.length, ...raw])
+    if (raw.length < 256) return Uint8Array.from([0x58, raw.length, ...raw])
+    return Uint8Array.from([0x59, (raw.length >>> 8) & 0xff, raw.length & 0xff, ...raw])
+  }
+  const parts = [
+    Uint8Array.from([0xa3]), // map(3)
+    encodeText("fmt"), encodeText("none"),
+    encodeText("attStmt"), Uint8Array.from([0xa0]), // map(0)
+    encodeText("authData"), encodeBytes(authData),
+  ]
+  const total = parts.reduce((sum, p) => sum + p.length, 0)
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const part of parts) {
+    out.set(part, offset)
+    offset += part.length
+  }
+  return out
+}
+
+function makeRegistration(input: {
+  credentialId: string
+  aaguidHex: string
+  flags?: number
+  transports?: string[]
+  challengeId?: string
+}): AuthzRegistration {
+  const rawIdBytes = vault.base64ToBytes(input.credentialId)
+  const attObj = buildCborAttestationObject({
+    aaguidHex: input.aaguidHex,
+    flags: input.flags,
+    credentialIdBytes: rawIdBytes,
+  })
+  const credential: SerializedCredential = {
+    id: url(input.credentialId),
+    rawId: input.credentialId,
+    type: "public-key",
+    response: {
+      clientDataJSON: b64(utf8.encode(JSON.stringify({ type: "webauthn.create", origin: location.origin, challenge: "AQID" }))),
+      attestationObject: b64(attObj),
+      transports: input.transports ?? ["internal", "hybrid"],
+    },
+  }
+  return input.challengeId ? { challenge_id: input.challengeId, credential } : credential
+}
+
+function unsigned(context: PasskeyRotateAuthorizeContext | PasskeyRotateVerifyContext) {
+  const { daemonSignature: _sig, ...rest } = context
+  return stableJson(rest)
+}
+
+function signRotateContext(context: PasskeyRotateAuthorizeContext | PasskeyRotateVerifyContext) {
+  const msg = "avibe:vault:passkey-rotate-context:v1\n" + unsigned(context)
+  context.daemonSignature = {
+    alg: "ed25519",
+    keyId: daemonKeyId,
+    value: b64(ed25519.sign(utf8.encode(msg), daemonPriv)),
+  }
+}
+
+function makeRotateAssertion(
+  context: PasskeyRotateAuthorizeContext | PasskeyRotateVerifyContext,
+  credentialId: string,
+  userHandle: string | null = handle1,
+): SerializedCredential {
+  const isAuth = context.purpose === PASSKEY_ROTATE_AUTHORIZE_PURPOSE
+  const domain = isAuth ? "avibe:vault:passkey-rotate:v1\n" : "avibe:vault:passkey-rotate-verify:v1\n"
+  const client = {
+    type: "webauthn.get",
+    origin: location.origin,
+    challenge: sha(domain + unsigned(context)).toString("base64url"),
+  }
+  const auth = new Uint8Array(37)
+  auth.set(sha(location.hostname), 0)
+  auth[32] = 0x05 // UP | UV
+  return {
+    id: url(credentialId),
+    rawId: credentialId,
+    type: "public-key",
+    response: {
+      clientDataJSON: b64(utf8.encode(JSON.stringify(client))),
+      authenticatorData: b64(auth),
+      signature: b64(bytes(0x99, 64)),
+      userHandle,
+    },
+  }
+}
+
+afterEach(() => {
+  cancelPasskeyRotateSession()
+  resetVaultSessionForTests()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe("2-copy unwrapVmk, unwrapVmkWithMatch, and shared prf_salt invariants", () => {
+  it("decrypts ONLY the matched copy on 2-copy root: PRF drift on copy[0] never becomes passkey_wrong_credential and cross-copy PRF fails closed", async () => {
+    const vmk = vault.newVmk()
+    const wrapMeta = await vault.buildWrapMeta(vmk, [
+      { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
+      { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId },
+    ])
+
+    // 1. unwrapVmkWithMatch identifies exact copy index and credentialId for both keys
+    const m0 = await vault.unwrapVmkWithMatch(wrapMeta, {
+      kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId, uv: true,
+    })
+    expect(m0).toEqual({ vmk, copyIndex: 0, credentialId: cred0.credentialId })
+    const m1 = await vault.unwrapVmkWithMatch(wrapMeta, {
+      kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId, uv: true,
+    })
+    expect(m1).toEqual({ vmk, copyIndex: 1, credentialId: cred1.credentialId })
+
+    // 2. PRF drift on copy[0] -> passkey_prf_mismatch (copy_index: 0), NEVER passkey_wrong_credential!
+    const authFlags = { up: true, uv: true, be: true, bs: true }
+    await expect(
+      vault.unwrapVmk(wrapMeta, {
+        kind: "passkey", prfOutput: bytes(0xff), prfSalt: sharedSalt, credentialId: cred0.credentialId, authFlags,
+      }),
+    ).rejects.toMatchObject({
+      code: "passkey_prf_mismatch",
+      diagnostics: { auth_flags: authFlags, factor_match: "matched", copy_index: 0 },
+    })
+
+    // 3. Adversarial cross-copy attempt: cred0 paired with prf1 must NOT fall through to copy[1]
+    await expect(
+      vault.unwrapVmk(wrapMeta, {
+        kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred0.credentialId, authFlags,
+      }),
+    ).rejects.toMatchObject({
+      code: "passkey_prf_mismatch",
+      diagnostics: { auth_flags: authFlags, factor_match: "matched", copy_index: 0 },
+    })
+
+    // 4. UV=0 on copy[1] -> passkey_uv_missing (copy_index: 1)
+    const noUvFlags = { up: true, uv: false, be: true, bs: true }
+    await expect(
+      vault.unwrapVmk(wrapMeta, {
+        kind: "passkey", prfOutput: bytes(0xff), prfSalt: sharedSalt, credentialId: cred1.credentialId, authFlags: noUvFlags,
+      }),
+    ).rejects.toMatchObject({
+      code: "passkey_uv_missing",
+      diagnostics: { auth_flags: noUvFlags, factor_match: "matched", copy_index: 1 },
+    })
+
+    // 5. Unmatched credential + wrong PRF -> passkey_wrong_credential (factor_match: "unmatched")
+    await expect(
+      vault.unwrapVmk(wrapMeta, {
+        kind: "passkey", prfOutput: bytes(0xff), prfSalt: sharedSalt, credentialId: cred2.credentialId, authFlags,
+      }),
+    ).rejects.toMatchObject({
+      code: "passkey_wrong_credential",
+      diagnostics: { auth_flags: authFlags, factor_match: "unmatched" },
+    })
+  })
+
+  it("fails closed on mixed prf_salt, duplicate credential_id, duplicate nonce, and > 2 copies in buildWrapMeta, parseWrapMeta, and passkeyPrfAssertionOptions", async () => {
+    const vmk = vault.newVmk()
+    // Mixed prf_salt in buildWrapMeta
+    await expect(
+      vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
+        { kind: "passkey", prfOutput: prf1, prfSalt: freshSalt, credentialId: cred1.credentialId },
+      ]),
+    ).rejects.toThrow(/mismatched passkey PRF salt/)
+
+    // Duplicate credential_id in buildWrapMeta
+    await expect(
+      vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred0.credentialId },
+      ]),
+    ).rejects.toThrow(/duplicate passkey credential_id/)
+
+    // > 2 copies in buildWrapMeta
+    await expect(
+      vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId },
+        { kind: "passkey", prfOutput: prf2, prfSalt: sharedSalt, credentialId: cred2.credentialId },
+      ]),
+    ).rejects.toThrow(/too many/)
+
+    // parseWrapMeta rejects mutated mixed salt, duplicate nonce, duplicate cred_id, and 3 copies
+    const valid2 = JSON.parse(
+      await vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId },
+      ]),
+    )
+    expect(() =>
+      vault.parseWrapMeta({ ...valid2, copies: [valid2.copies[0], { ...valid2.copies[1], prf_salt: b64(freshSalt) }] }),
+    ).toThrow(/mismatched passkey PRF salt/)
+    expect(() =>
+      vault.parseWrapMeta({ ...valid2, copies: [valid2.copies[0], { ...valid2.copies[1], nonce: valid2.copies[0].nonce }] }),
+    ).toThrow(/duplicate passkey nonce/)
+    expect(() =>
+      vault.parseWrapMeta({ ...valid2, copies: [valid2.copies[0], { ...valid2.copies[1], credential_id: valid2.copies[0].credential_id }] }),
+    ).toThrow(/duplicate passkey credential_id/)
+    expect(() =>
+      vault.parseWrapMeta({ ...valid2, copies: [valid2.copies[0], valid2.copies[1], { ...valid2.copies[1], credential_id: cred2.credentialId, nonce: b64(bytes(0xee, 12)) }] }),
+    ).toThrow(/too many/)
+
+    // Multi-copy passkeyPrfAssertionOptions: both allowCredentials, single eval.first, zero evalByCredential
+    const entries = [
+      { credentialId: cred0.credentialId, prfSalt: sharedSalt },
+      { credentialId: cred1.credentialId, prfSalt: sharedSalt },
+    ]
+    const allOpts = passkeyPrfAssertionOptions(entries, location.hostname)
+    expect(allOpts.allowCredentials).toHaveLength(2)
+    const prfExt = (allOpts.extensions as { prf: { eval: { first: ArrayBuffer }; evalByCredential?: unknown } }).prf
+    expect(new Uint8Array(prfExt.eval.first)).toEqual(sharedSalt)
+    expect(prfExt.evalByCredential).toBeUndefined()
+
+    // preferredCredentialId narrows allowCredentials to strictly 1 credential
+    const prefOpts = passkeyPrfAssertionOptions(entries, location.hostname, undefined, cred1.credentialId)
+    expect(prefOpts.allowCredentials).toHaveLength(1)
+    expect(b64(new Uint8Array(prefOpts.allowCredentials![0].id as ArrayBuffer))).toBe(cred1.credentialId)
+
+    // Unknown preferredCredentialId fails closed
+    expect(() => passkeyPrfAssertionOptions(entries, location.hostname, undefined, cred2.credentialId)).toThrow(
+      /passkey-preferred-credential-not-found/,
+    )
+
+    // Mixed salts in passkeyPrfAssertionOptions fails closed
+    expect(() =>
+      passkeyPrfAssertionOptions(
+        [
+          { credentialId: cred0.credentialId, prfSalt: sharedSalt },
+          { credentialId: cred1.credentialId, prfSalt: freshSalt },
+        ],
+        location.hostname,
+      ),
+    ).toThrow(/passkey-prf-salt-mismatch/)
+
+    // Plain JS Array support in copyBytes() (1Password Chrome extension compatibility)
+    expect(vault.copyBytes([1, 2, 3, 4])).toEqual(Uint8Array.from([1, 2, 3, 4]))
+  })
+})
+
+describe("AAGUID extraction, closed provider registry, Apple-beside-Apple refusal, and InvalidStateError", () => {
+  it("extracts AAGUID from CBOR attestationObject and maps all 9 closed registry entries", () => {
+    for (const [aaguid, meta] of Object.entries(PASSKEY_PROVIDER_REGISTRY)) {
+      const reg = makeRegistration({ credentialId: cred1.credentialId, aaguidHex: aaguid })
+      const inspected = inspectAttestationRegistration(reg)
+      expect(inspected.aaguid).toBe(aaguid)
+      expect(inspected.providerId).toBe(meta.providerId)
+      expect(inspected.synced).toBe(meta.synced)
+      expect(inspected.independence).toBe("verified")
+    }
+  })
+
+  it("refuses Apple-beside-Apple across both Apple AAGUIDs (fbfc3007 & dd4ec289) and refuses duplicate synced cloud stores", () => {
+    const apple1 = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred0.credentialId, aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd" }),
+    )
+    const appleManaged = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "dd4ec289-e01d-41c9-bb89-70fa845d4bf2" }),
+    )
+    expect(apple1.providerId).toBe("apple_passwords")
+    expect(appleManaged.providerId).toBe("apple_passwords")
+
+    expect(() => assertIndependentPasskeyStore("apple_passwords", apple1)).toThrow(
+      expect.objectContaining({ code: "passkey_same_store_apple" }),
+    )
+    expect(() => assertIndependentPasskeyStore("apple_passwords", appleManaged)).toThrow(
+      expect.objectContaining({ code: "passkey_same_store_apple" }),
+    )
+
+    for (const [aaguid, expectedProvider] of [
+      ["bada5566-a7aa-401f-bd96-45619a55120d", "1password"],
+      ["d548826e-79b4-db40-a3d8-11116f7e8349", "bitwarden"],
+      ["531126d6-e717-415c-9320-3d9aa6981239", "dashlane"],
+      ["50726f74-6f6e-5061-7373-50726f746f6e", "proton_pass"],
+      ["ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4", "google_password_manager"],
+    ] as [string, PasskeyProviderId][]) {
+      const classified = inspectAttestationRegistration(
+        makeRegistration({ credentialId: cred1.credentialId, aaguidHex: aaguid }),
+      )
+      expect(classified.providerId).toBe(expectedProvider)
+      expect(() => assertIndependentPasskeyStore(expectedProvider, classified)).toThrow(
+        expect.objectContaining({ code: "passkey_same_store" }),
+      )
+      // Cross-provider (e.g. Apple Passwords + 1Password) is accepted
+      expect(assertIndependentPasskeyStore("apple_passwords", classified).independence).toBe("verified")
+    }
+
+    // Non-synced local stores (KeePassXC, Chrome Mac) are not refused as same synced cloud store
+    const keepass = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "fdb141b2-5d84-443e-8a35-4698c205a502" }),
+    )
+    expect(assertIndependentPasskeyStore("keepassxc", keepass).providerId).toBe("keepassxc")
+  })
+
+  it("accepts all-zero / unknown AAGUID as independence=unverified, classifies hardware security_key, and rejects malformed CBOR", () => {
+    const zeroReg = makeRegistration({ credentialId: cred1.credentialId, aaguidHex: ZERO_AAGUID, transports: ["internal"] })
+    const zeroInfo = inspectAttestationRegistration(zeroReg)
+    expect(zeroInfo).toMatchObject({ aaguid: ZERO_AAGUID, providerId: "unknown", independence: "unverified" })
+    expect(assertIndependentPasskeyStore("apple_passwords", zeroInfo).independence).toBe("unverified")
+
+    // Hardware security key heuristic: unlisted/zero AAGUID + BE=false + usb/nfc/ble without internal
+    expect(
+      classifyPasskeyProvider({ aaguid: ZERO_AAGUID, be: false, transports: ["usb", "nfc"] }),
+    ).toMatchObject({ providerId: "security_key", independence: "verified" })
+    // With "internal" transport or BE=true -> stays unknown / unverified
+    expect(
+      classifyPasskeyProvider({ aaguid: ZERO_AAGUID, be: false, transports: ["usb", "internal"] }),
+    ).toMatchObject({ providerId: "unknown", independence: "unverified" })
+    expect(
+      classifyPasskeyProvider({ aaguid: ZERO_AAGUID, be: true, transports: ["usb"] }),
+    ).toMatchObject({ providerId: "unknown", independence: "unverified" })
+
+    // Missing AT flag or malformed CBOR fails closed
+    expect(() => extractAaguidFromAttestationObject(buildCborAttestationObject({ omitAtFlag: true }))).toThrow(/AT flag/)
+    expect(() => extractAaguidFromAttestationObject(new Uint8Array([0x01, 0x02]))).toThrow()
+  })
+
+  it("maps WebAuthn InvalidStateError during createPasskeyCredentialWithPrf to RpcError(passkey_same_store)", async () => {
+    const create = vi.fn().mockRejectedValueOnce(new DOMException("already registered", "InvalidStateError"))
+    vi.stubGlobal("navigator", { credentials: { create } })
+    await expect(
+      createPasskeyCredentialWithPrf({
+        rpId: location.hostname,
+        vaultUserHandle: handle2,
+        displayName: "Avibe Vault",
+        authzCreationOptions: {
+          webauthn: {
+            rp: { id: location.hostname, name: "Avibe Vault" },
+            user: { id: handle2, name: "avibe-vault", displayName: "Avibe Vault" },
+            challenge: "AQIDBA==",
+            excludeCredentials: [{ type: "public-key", id: cred0.credentialId }],
+          },
+        },
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === "passkey_same_store")
+  })
+})
+
+describe("Standard UV probe_fp via eval.first and UV=0 guard", () => {
+  it("matches independent domain-separated SHA-256 vectors, rejects VMK salt collision, and wipes prfProbeOut", () => {
+    const probeSalt = bytes(0x2a, 32)
+    const evalProbe = vault.computePasskeyProbeSalt(probeSalt, sharedSalt)
+    const expectedEval = new Uint8Array(sha(Buffer.concat([Buffer.from("avault:passkey-probe-salt:v1\0"), probeSalt])))
+    expect(evalProbe).toEqual(expectedEval)
+
+    // Salt collision with VMK PRF salt fails closed
+    expect(() => vault.computePasskeyProbeSalt(sharedSalt, sharedSalt)).toThrow(/collides/)
+
+    const credRaw = vault.base64ToBytes(cred0.credentialId)
+    const prfProbeOut = bytes(0x7c, 32)
+    const fp = vault.computePasskeyProbeFingerprint(cred0.credentialId, evalProbe, prfProbeOut)
+    const lenBuf = Buffer.alloc(4)
+    lenBuf.writeUInt32BE(credRaw.length, 0)
+    const expectedFp = sha(
+      Buffer.concat([Buffer.from("avault:passkey-probe-fp:v1\0"), lenBuf, credRaw, evalProbe, prfProbeOut]),
+    ).toString("hex")
+    expect(fp).toBe(expectedFp)
+
+    // Constant-time verify wipes prfProbeOut in finally on both match and mismatch
+    const bufMatch = new Uint8Array(prfProbeOut)
+    expect(vault.verifyPasskeyProbeFingerprint(fp, cred0.credentialId, evalProbe, bufMatch)).toBe(true)
+    expect(bufMatch).toEqual(new Uint8Array(32))
+
+    const bufDrift = bytes(0x99, 32)
+    expect(vault.verifyPasskeyProbeFingerprint(fp, cred0.credentialId, evalProbe, bufDrift)).toBe(false)
+    expect(bufDrift).toEqual(new Uint8Array(32))
+  })
+
+  it("enforces UV=0 guard BEFORE drift declaration and tolerates absent PRF on Standard-only keys in StandardReveal & PolicyDowngrade", async () => {
+    const probeSalt = bytes(0x3b, 32)
+    const evalProbe = vault.computePasskeyProbeSalt(probeSalt, sharedSalt)
+    const prfGood = bytes(0x5d, 32)
+    const prfDrifted = bytes(0xee, 32)
+    const expectedFp = vault.computePasskeyProbeFingerprint(cred0.credentialId, evalProbe, prfGood)
+
+    const revealContext: StandardRevealContext = {
+      v: 1,
+      purpose: STANDARD_REVEAL_PURPOSE,
+      challengeId: "chg_probe_1",
+      nonce: b64(bytes(0x12, 32)),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      target: { secretId: "sec_1", name: "API_KEY", fields: ["value"] },
+      recipientPublicKeySha256: "a".repeat(64),
+      factors: [cred0, cred1],
+    }
+    const prfProbe = {
+      probeSalt: b64(probeSalt),
+      vmkPrfSalt: b64(sharedSalt),
+      expectedByCredential: { [cred0.credentialId]: expectedFp },
+    }
+    const parsedReveal = parseStandardRevealRpcPayload({ context: revealContext, prfProbe }, location)
+    expect(parsedReveal.prfProbe).toEqual(prfProbe)
+
+    const buildAssertionCred = (challengeBytes: Uint8Array, credentialId: string, flags: number, prfResult?: Uint8Array) => {
+      const client = {
+        type: "webauthn.get",
+        origin: location.origin,
+        challenge: Buffer.from(challengeBytes).toString("base64url"),
+      }
+      const auth = new Uint8Array(37)
+      auth.set(sha(location.hostname), 0)
+      auth[32] = flags
+      return {
+        id: url(credentialId),
+        rawId: vault.base64ToBytes(credentialId).buffer,
+        type: "public-key",
+        response: {
+          clientDataJSON: utf8.encode(JSON.stringify(client)).buffer,
+          authenticatorData: auth.buffer,
+          signature: bytes(0x11, 64).buffer,
+          userHandle: null,
+        },
+        getClientExtensionResults: () => (prfResult ? { prf: { results: { first: Array.from(prfResult) } } } : {}),
+      }
+    }
+
+    const challenge = standardRevealChallenge(revealContext)
+    const get = vi.fn()
+    vi.stubGlobal("navigator", { credentials: { get } })
+    const ac = new AbortController()
+
+    // 1. UV=1 + matching PRF -> matched, and eval.first === evalProbe (NOT raw probeSalt!)
+    get.mockResolvedValueOnce(buildAssertionCred(challenge, cred0.credentialId, 0x05, prfGood))
+    const okRes = await requestStandardRevealAssertionWithProbe(revealContext, ac.signal, prfProbe)
+    expect(okRes.prfProbe).toEqual({ status: "matched", credentialId: cred0.credentialId })
+    const sentEval = new Uint8Array(
+      (get.mock.calls[0][0].publicKey.extensions as { prf: { eval: { first: ArrayBuffer } } }).prf.eval.first,
+    )
+    expect(sentEval).toEqual(evalProbe)
+
+    // 2. UV=1 + drifted PRF -> drifted
+    get.mockResolvedValueOnce(buildAssertionCred(challenge, cred0.credentialId, 0x05, prfDrifted))
+    const driftRes = await requestStandardRevealAssertionWithProbe(revealContext, ac.signal, prfProbe)
+    expect(driftRes.prfProbe).toEqual({ status: "drifted", credentialId: cred0.credentialId })
+
+    // 3. UV=0 + drifted PRF -> passkey_uv_missing (NEVER false drift!)
+    get.mockResolvedValueOnce(buildAssertionCred(challenge, cred0.credentialId, 0x01, prfDrifted))
+    await expect(
+      requestStandardRevealAssertionWithProbe(revealContext, ac.signal, prfProbe),
+    ).rejects.toMatchObject({ code: "passkey_uv_missing" })
+
+    // 4. Legacy Standard-only key without prf.results.first -> unavailable (tolerated!)
+    get.mockResolvedValueOnce(buildAssertionCred(challenge, cred0.credentialId, 0x05, undefined))
+    const legacyRes = await requestStandardRevealAssertionWithProbe(revealContext, ac.signal, prfProbe)
+    expect(legacyRes.prfProbe).toEqual({ status: "unavailable", credentialId: cred0.credentialId })
+
+    // 5. Key 1 without enrolled probe_fp -> skipped
+    get.mockResolvedValueOnce(buildAssertionCred(challenge, cred1.credentialId, 0x05, prfGood))
+    const skippedRes = await requestStandardRevealAssertionWithProbe(revealContext, ac.signal, prfProbe)
+    expect(skippedRes.prfProbe).toEqual({ status: "skipped", credentialId: cred1.credentialId })
+
+    // 6. SigningPolicyDowngrade also supports prfProbe + UV=0 guard
+    const policyContext: PolicyDowngradeContext = {
+      v: 1,
+      purpose: SIGNING_POLICY_PURPOSE,
+      challengeId: "chg_pol_1",
+      nonce: b64(bytes(0x13, 32)),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      target: {
+        secretId: "sec_sol",
+        name: "SOL_KEY",
+        protection: "standard",
+        signerKind: "local",
+        account: null,
+        accountName: null,
+        addresses: {
+          eth: null,
+          btc_legacy: null,
+          btc_segwit: null,
+          btc_taproot: null,
+          solana: "11111111111111111111111111111111",
+        },
+        identitySha256: "b".repeat(64),
+      },
+      change: { field: "always_ask", from: true, to: false, revision: "legacy" },
+      factors: [cred0, cred1],
+    }
+    expect(parsePolicyDowngradeRpcPayload({ context: policyContext, prfProbe }, location).prfProbe).toEqual(prfProbe)
+    const polChallenge = policyChallenge(policyContext)
+    get.mockResolvedValueOnce(buildAssertionCred(polChallenge, cred0.credentialId, 0x01, prfDrifted))
+    await expect(
+      requestPolicyAssertionWithProbe(policyContext, ac.signal, prfProbe),
+    ).rejects.toMatchObject({ code: "passkey_uv_missing" })
+  })
+})
+
+describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 2->2), revoke (2->1), and 300-record scale", () => {
+  async function make1KeyRoot(vmk: Uint8Array, handle = handle1, modern = true) {
+    let wrapMeta = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId }]),
+      { rpId: location.hostname, vaultUserHandle: handle },
+    )
+    if (modern) {
+      wrapMeta = vault.withRootMetadata(wrapMeta, await vault.protectRootMetadata(vmk, daemonRootMeta, wrapMeta))
+    }
+    return wrapMeta
+  }
+
+  async function make2KeyRoot(vmk: Uint8Array, handle = handle1, modern = true) {
+    let wrapMeta = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId },
+      ]),
+      { rpId: location.hostname, vaultUserHandle: handle },
+    )
+    if (modern) {
+      wrapMeta = vault.withRootMetadata(wrapMeta, await vault.protectRootMetadata(vmk, daemonRootMeta, wrapMeta))
+    }
+    return wrapMeta
+  }
+
+  it("mode=add (1->2): keeps VMK & copies[0] byte-identical, retains legacy text handle, supports protectedCount=0, enforces provider rules, and verifies Tap 3", async () => {
+    const vmk = vault.newVmk()
+    const oldWrapMeta = await make1KeyRoot(vmk, "avibe-vault") // legacy non-base64 text handle!
+    const oldParsed = vault.parseWrapMeta(oldWrapMeta)
+
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_add_1",
+      nonce: b64(bytes(0x01, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(oldWrapMeta),
+      factors: [cred0],
+    }
+    signRotateContext(authCtx)
+
+    // Tap 1
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: oldWrapMeta,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(authCtx, cred0.credentialId, null),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    expect(getActivePasskeyRotatePrfSalt(rotationId)).toBe(b64(sharedSalt))
+
+    // Reject Apple-beside-Apple (even dd4ec289 iCloud Managed beside fbfc3007!)
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({
+          credentialId: cred1.credentialId,
+          aaguidHex: "dd4ec289-e01d-41c9-bb89-70fa845d4bf2",
+        }),
+        prfOutput: new Uint8Array(prf1),
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_same_store_apple" })
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+
+    // Re-authorize and reject identical PRF output (constant-time !equalBytes)
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: oldWrapMeta,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(authCtx, cred0.credentialId, null),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({
+          credentialId: cred1.credentialId,
+          aaguidHex: "bada5566-a7aa-401f-bd96-45619a55120d",
+        }),
+        prfOutput: new Uint8Array(prf0), // IDENTICAL to key 0!
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_same_store" })
+
+    // Re-authorize and succeed with all-zero AAGUID (accepted as independence="unverified")
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: oldWrapMeta,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(authCtx, cred0.credentialId, null),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    const createRes = await completeReplacementPasskeyCreation({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle2,
+      rpId: location.hostname,
+      createdCredential: cred1,
+      createdRegistration: makeRegistration({ credentialId: cred1.credentialId, aaguidHex: ZERO_AAGUID }),
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: sharedSalt,
+    })
+    expect(createRes.provider).toMatchObject({ providerId: "unknown", independence: "unverified" })
+    const newParsed = vault.parseWrapMeta(createRes.newWrapMeta)
+    expect(newParsed.copies).toHaveLength(2)
+    // copies[0] MUST be byte-identical to original!
+    expect(newParsed.copies[0]).toEqual(oldParsed.copies[0])
+    expect(newParsed.copies[1].credential_id).toBe(cred1.credentialId)
+    expect(newParsed.copies[1].prf_salt).toBe(b64(sharedSalt))
+    // Legacy text vault_user_handle retained!
+    expect(newParsed.vault_user_handle).toBe("avibe-vault")
+    // Both copies unwrap the SAME VMK and open re-sealed root_meta
+    expect(await vault.unwrapVmk(createRes.newWrapMeta, { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId })).toEqual(vmk)
+    expect(await vault.unwrapVmk(createRes.newWrapMeta, { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId })).toEqual(vmk)
+    expect(await vault.openRootMetadata(createRes.newWrapMeta, vmk)).toEqual(daemonRootMeta)
+
+    // Tap 3 in cold sandbox with protectedCount === 0 and sampleRecord: null
+    const verifyCtx: PasskeyRotateVerifyContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_VERIFY_PURPOSE,
+      rotationId,
+      challengeId: "chg_add_3",
+      nonce: b64(bytes(0x02, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(oldWrapMeta),
+      newRootSha256: rootWrapMetaSha256(createRes.newWrapMeta),
+      serverNonce,
+      factor: cred1,
+    }
+    signRotateContext(verifyCtx)
+    const verifyRes = await verifyReplacementPasskeyProof({
+      context: verifyCtx,
+      stagedNewWrapMeta: createRes.newWrapMeta,
+      sampleRecord: null,
+      assertion: makeRotateAssertion(verifyCtx, cred1.credentialId, handle2),
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: sharedSalt,
+    })
+    expect(verifyRes.tag2).toBe(createRes.tag1)
+  })
+
+  it("mode=replace (2->2, VMK-renewing): authorizes with surviving key only, renews VMK, re-wraps DEKs (incl. extra fields), proves old key CANNOT unwrap VMK_new or DEKs, and allows replacing broken Apple key when surviving is 1Password", async () => {
+    const oldVmk = vault.newVmk()
+    const oldWrapMeta = await make2KeyRoot(oldVmk, handle1)
+    const oldParsed = vault.parseWrapMeta(oldWrapMeta)
+
+    // Seal 3 records: static default, static extra field, and ed25519 keypair
+    const staticCtx: vault.ProtectedRecordContext = { name: "OPENAI", kind: "static" }
+    const extraCtx: vault.ProtectedRecordContext = { name: "OPENAI.org_id", kind: "static" }
+    const edPriv = bytes(0x3a, 32)
+    const kpCtx: vault.ProtectedRecordContext = { name: "SOL_SIGNER", kind: "keypair", curve: "ed25519", publicKey: bytesToHex(ed25519.getPublicKey(edPriv)) }
+
+    const s1 = await vault.sealProtected(utf8.encode("sk-secret-1"), oldVmk, staticCtx)
+    const s2 = await vault.sealProtected(utf8.encode("org-extra-2"), oldVmk, extraCtx)
+    const s3 = await vault.sealProtected(edPriv, oldVmk, kpCtx)
+
+    const records: PasskeyRotateRecordInput[] = [
+      { record_key: "sec_1:", name: "OPENAI", field: null, dek_nonce: s1.dek_nonce, wrapped_dek: s1.wrapped_dek, record_meta: { kind: "static" } },
+      { record_key: "sec_1:org_id", name: "OPENAI", field: "org_id", dek_nonce: s2.dek_nonce, wrapped_dek: s2.wrapped_dek, record_meta: { kind: "static" } },
+      { record_key: "sec_2:", name: "SOL_SIGNER", field: null, dek_nonce: s3.dek_nonce, wrapped_dek: s3.wrapped_dek, record_meta: { kind: "keypair", curve: "ed25519", public_key: kpCtx.publicKey! } },
+    ]
+
+    // Surviving key is cred1 (1Password); target (broken/lost) key is cred0 (Apple Passwords)
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "replace",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_rep2_1",
+      nonce: b64(bytes(0x10, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 2, // 2 protected secrets, 3 records with extra field!
+      oldRootSha256: rootWrapMetaSha256(oldWrapMeta),
+      factors: [cred1], // strictly surviving factor ONLY
+    }
+    signRotateContext(authCtx)
+
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: oldWrapMeta,
+      existingProviderId: "1password",
+      assertion: makeRotateAssertion(authCtx, cred1.credentialId, handle1),
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: sharedSalt,
+    })
+
+    // Replacing broken Apple Passwords key with a fresh Apple Passwords key while surviving is 1Password SUCCEEDS!
+    // (excludeCredentials on server contains ONLY [cred1], not cred0.)
+    const createPayload = parsePasskeyRotateCreatePayload({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle3,
+      authzRegistrationOptions: {
+        webauthn: {
+          user: { id: handle3 },
+          excludeCredentials: [{ type: "public-key", id: cred1.credentialId }],
+        },
+      },
+      records,
+      existingProviderId: "1password",
+    })
+    assertReplacementPasskeyCreationAllowed(createPayload)
+
+    const createRes = await completeReplacementPasskeyCreation({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle3,
+      rpId: location.hostname,
+      createdCredential: cred2,
+      createdRegistration: makeRegistration({
+        credentialId: cred2.credentialId,
+        aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd", // Apple Passwords!
+      }),
+      records,
+      existingProviderId: "1password",
+      prfOutput: new Uint8Array(prf2),
+      prfSalt: sharedSalt,
+    })
+    expect(createRes.provider).toMatchObject({ providerId: "apple_passwords", independence: "verified" })
+    expect(createRes.rewrappedRecords).toHaveLength(3)
+    expect(createRes.rewrappedDigest).toBe(computeRewrappedRecordsDigest(createRes.rewrappedRecords!))
+
+    // Verify newWrapMeta structure & surviving copy nonce changed while S_old kept
+    const newParsed = vault.parseWrapMeta(createRes.newWrapMeta)
+    expect(newParsed.copies).toHaveLength(2)
+    expect(newParsed.copies[0].credential_id).toBe(cred1.credentialId)
+    expect(newParsed.copies[0].prf_salt).toBe(b64(sharedSalt))
+    expect(newParsed.copies[0].nonce).not.toBe(oldParsed.copies[1].nonce)
+    expect(newParsed.copies[1].credential_id).toBe(cred2.credentialId)
+    expect(newParsed.copies[1].prf_salt).toBe(b64(sharedSalt))
+    expect(newParsed.vault_user_handle).toBe(handle1) // retained on 2-key replace!
+
+    // Unwrap VMK_new with surviving Key 1 and new Key 2; verify VMK_new !== oldVmk
+    const vmkNewFromKey1 = await vault.unwrapVmk(createRes.newWrapMeta, {
+      kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId,
+    })
+    const vmkNewFromKey2 = await vault.unwrapVmk(createRes.newWrapMeta, {
+      kind: "passkey", prfOutput: prf2, prfSalt: sharedSalt, credentialId: cred2.credentialId,
+    })
+    expect(vmkNewFromKey1).toEqual(vmkNewFromKey2)
+    expect(vmkNewFromKey1).not.toEqual(oldVmk)
+
+    // CRITICAL SECURITY INVARIANT: replaced old key (cred0 / prf0) CANNOT unwrap VMK_new OR any rewrapped DEK!
+    await expect(
+      vault.unwrapVmk(createRes.newWrapMeta, {
+        kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_wrong_credential" })
+    const rw1 = createRes.rewrappedRecords!.find((r) => r.record_key === "sec_1:")!
+    expect(rw1.dek_nonce).not.toBe(s1.dek_nonce)
+    await expect(
+      vault.unwrapProtectedDek({ ...s1, dek_nonce: rw1.dek_nonce, wrapped_dek: rw1.wrapped_dek }, oldVmk, staticCtx),
+    ).rejects.toThrow()
+
+    // New VMK decrypts all 3 original ciphertexts cleanly!
+    expect(new TextDecoder().decode(await vault.openProtected({ ...s1, dek_nonce: rw1.dek_nonce, wrapped_dek: rw1.wrapped_dek }, vmkNewFromKey2, staticCtx))).toBe("sk-secret-1")
+    const rw2 = createRes.rewrappedRecords!.find((r) => r.record_key === "sec_1:org_id")!
+    expect(new TextDecoder().decode(await vault.openProtected({ ...s2, dek_nonce: rw2.dek_nonce, wrapped_dek: rw2.wrapped_dek }, vmkNewFromKey2, extraCtx))).toBe("org-extra-2")
+    const rw3 = createRes.rewrappedRecords!.find((r) => r.record_key === "sec_2:")!
+    expect(await vault.openProtected({ ...s3, dek_nonce: rw3.dek_nonce, wrapped_dek: rw3.wrapped_dek }, vmkNewFromKey2, kpCtx)).toEqual(edPriv)
+
+    // Verify independent v2 proof tag formula
+    const expectedV2Msg = stableJson({
+      domain: "avibe:vault:passkey-rotate-proof:v2",
+      mode: "replace",
+      rotationId,
+      serverNonce,
+      newWrapMeta: JSON.parse(createRes.newWrapMeta),
+      rewrappedDigest: createRes.rewrappedDigest,
+    })
+    const proofKey = hkdfSync("sha256", vmkNewFromKey2, new Uint8Array(0), "avibe:vault:passkey-rotate-proof-key:v1", 32)
+    expect(createRes.tag1).toBe(createHmac("sha256", new Uint8Array(proofKey)).update(expectedV2Msg).digest("hex"))
+
+    // Tap 3 in cold sandbox verifies real ciphertext decryption under VMK_new + staged rewrapped DEK!
+    const stagedSample = {
+      name: "OPENAI",
+      ...vault.packProtectedRecord(
+        { ciphertext: s1.ciphertext, nonce: s1.nonce, dek_nonce: rw1.dek_nonce, wrapped_dek: rw1.wrapped_dek },
+        createRes.newWrapMeta,
+        staticCtx,
+      ),
+    }
+    const verifyCtx: PasskeyRotateVerifyContext = {
+      v: 1,
+      mode: "replace",
+      purpose: PASSKEY_ROTATE_VERIFY_PURPOSE,
+      rotationId,
+      challengeId: "chg_rep2_3",
+      nonce: b64(bytes(0x11, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 2,
+      oldRootSha256: rootWrapMetaSha256(oldWrapMeta),
+      newRootSha256: rootWrapMetaSha256(createRes.newWrapMeta),
+      rewrappedDigest: createRes.rewrappedDigest,
+      serverNonce,
+      factor: cred2,
+    }
+    signRotateContext(verifyCtx)
+    const verifyRes = await verifyReplacementPasskeyProof({
+      context: verifyCtx,
+      stagedNewWrapMeta: createRes.newWrapMeta,
+      sampleRecord: stagedSample,
+      assertion: makeRotateAssertion(verifyCtx, cred2.credentialId, handle3),
+      prfOutput: new Uint8Array(prf2),
+      prfSalt: sharedSalt,
+    })
+    expect(verifyRes.tag2).toBe(createRes.tag1)
+
+    // Corrupted ciphertext MUST fail Tap 3 in VMK-renewing replace mode (proving real plaintext decryption check!)
+    await expect(
+      verifyReplacementPasskeyProof({
+        context: verifyCtx,
+        stagedNewWrapMeta: createRes.newWrapMeta,
+        sampleRecord: { ...stagedSample, ciphertext: b64(bytes(0xee, 48)) },
+        assertion: makeRotateAssertion(verifyCtx, cred2.credentialId, handle3),
+        prfOutput: new Uint8Array(prf2),
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toThrow()
+  })
+
+  it("mode=replace (1->1, VMK-renewing): generates fresh S_new & VMK_new, updates vault_user_handle, and old key cannot unwrap", async () => {
+    const oldVmk = vault.newVmk()
+    const oldWrapMeta = await make1KeyRoot(oldVmk, handle1)
+    const ctx: vault.ProtectedRecordContext = { name: "SECRET_A", kind: "static" }
+    const sealed = await vault.sealProtected(utf8.encode("top-secret-1to1"), oldVmk, ctx)
+    const records: PasskeyRotateRecordInput[] = [
+      { record_key: "sec_a:", name: "SECRET_A", field: null, dek_nonce: sealed.dek_nonce, wrapped_dek: sealed.wrapped_dek, record_meta: { kind: "static" } },
+    ]
+
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "replace",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_rep1_1",
+      nonce: b64(bytes(0x21, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 1,
+      oldRootSha256: rootWrapMetaSha256(oldWrapMeta),
+      factors: [cred0],
+    }
+    signRotateContext(authCtx)
+
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: oldWrapMeta,
+      assertion: makeRotateAssertion(authCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    // 1-key replace gets undefined prfSalt so popup generates fresh S_new
+    expect(getActivePasskeyRotatePrfSalt(rotationId)).toBeUndefined()
+
+    const createRes = await completeReplacementPasskeyCreation({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle2,
+      rpId: location.hostname,
+      createdCredential: cred1,
+      records,
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: freshSalt,
+    })
+    const newParsed = vault.parseWrapMeta(createRes.newWrapMeta)
+    expect(newParsed.copies).toHaveLength(1)
+    expect(newParsed.copies[0].prf_salt).toBe(b64(freshSalt))
+    expect(newParsed.vault_user_handle).toBe(handle2) // updated on 1-key replace!
+
+    const vmkNew = await vault.unwrapVmk(createRes.newWrapMeta, {
+      kind: "passkey", prfOutput: prf1, prfSalt: freshSalt, credentialId: cred1.credentialId,
+    })
+    expect(vmkNew).not.toEqual(oldVmk)
+    await expect(
+      vault.unwrapVmk(createRes.newWrapMeta, { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId }),
+    ).rejects.toThrow()
+    const rw = createRes.rewrappedRecords![0]
+    expect(new TextDecoder().decode(await vault.openProtected({ ...sealed, dek_nonce: rw.dek_nonce, wrapped_dek: rw.wrapped_dek }, vmkNew, ctx))).toBe("top-secret-1to1")
+  })
+
+  it("halfway revoke (2->1, VMK-renewing, zero extra tap): returns exact 4-key payload, renews VMK, self-tests sampleRecord, and rejects non-2-key-replace sessions", async () => {
+    const oldVmk = vault.newVmk()
+    const oldWrapMeta = await make2KeyRoot(oldVmk, handle1)
+    const oldParsed = vault.parseWrapMeta(oldWrapMeta)
+    const ctx: vault.ProtectedRecordContext = { name: "TREASURY", kind: "static" }
+    const sealed = await vault.sealProtected(utf8.encode("revoke-test-plaintext"), oldVmk, ctx)
+    const sampleEnvelope = { name: "TREASURY", record_key: "sec_t:", ...vault.packProtectedRecord(sealed, oldWrapMeta, ctx) }
+    const records: PasskeyRotateRecordInput[] = [
+      { record_key: "sec_t:", name: "TREASURY", field: null, dek_nonce: sealed.dek_nonce, wrapped_dek: sealed.wrapped_dek, record_meta: { kind: "static" } },
+    ]
+
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "replace",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_rev_1",
+      nonce: b64(bytes(0x31, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 1,
+      oldRootSha256: rootWrapMetaSha256(oldWrapMeta),
+      factors: [cred0], // surviving key is cred0; revoking cred1
+    }
+    signRotateContext(authCtx)
+
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: oldWrapMeta,
+      assertion: makeRotateAssertion(authCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+
+    const revokeRes = await completeRevokePasskeyRotation(
+      parsePasskeyRotateRevokePayload({
+        rotationId,
+        records,
+        sampleRecord: sampleEnvelope,
+      }),
+    )
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+    // Exact 4 keys per CONTRACT-TWO-PASSKEYS.md §7 #3 (no unused tag1!)
+    expect(Object.keys(revokeRes).sort()).toEqual(["new_wrap_meta", "rewrapped_digest", "rewrapped_records", "rotation_id"])
+    expect(revokeRes.rotation_id).toBe(rotationId)
+    expect(revokeRes.rewrapped_digest).toBe(computeRewrappedRecordsDigest(revokeRes.rewrapped_records))
+
+    const newParsed = vault.parseWrapMeta(revokeRes.new_wrap_meta)
+    expect(newParsed.copies).toHaveLength(1)
+    expect(newParsed.copies[0].credential_id).toBe(cred0.credentialId)
+    expect(newParsed.copies[0].prf_salt).toBe(b64(sharedSalt))
+    expect(newParsed.copies[0].nonce).not.toBe(oldParsed.copies[0].nonce)
+    expect(newParsed.vault_user_handle).toBe(handle1)
+
+    const vmkNew = await vault.unwrapVmk(revokeRes.new_wrap_meta, {
+      kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId,
+    })
+    expect(vmkNew).not.toEqual(oldVmk)
+    expect(await vault.openRootMetadata(revokeRes.new_wrap_meta, vmkNew)).toEqual(daemonRootMeta)
+
+    // Revoked key (cred1 / prf1) CANNOT unwrap VMK_new or rewrapped DEK!
+    await expect(
+      vault.unwrapVmk(revokeRes.new_wrap_meta, {
+        kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_wrong_credential" })
+    const rw = revokeRes.rewrapped_records[0]
+    await expect(vault.unwrapProtectedDek({ ...sealed, dek_nonce: rw.dek_nonce, wrapped_dek: rw.wrapped_dek }, oldVmk, ctx)).rejects.toThrow()
+    expect(new TextDecoder().decode(await vault.openProtected({ ...sealed, dek_nonce: rw.dek_nonce, wrapped_dek: rw.wrapped_dek }, vmkNew, ctx))).toBe("revoke-test-plaintext")
+
+    // Revoke MUST fail closed if called on a 1-key add session!
+    const oneKeyWrap = await make1KeyRoot(oldVmk, handle1)
+    const addCtx: PasskeyRotateAuthorizeContext = {
+      ...authCtx,
+      mode: "add",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(oneKeyWrap),
+      factors: [cred0],
+    }
+    signRotateContext(addCtx)
+    await beginAuthorizedRotationSession({
+      context: addCtx,
+      wrapMeta: oneKeyWrap,
+      assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    await expect(
+      completeRevokePasskeyRotation({ rotationId, records: [], sampleRecord: null }),
+    ).rejects.toMatchObject({ code: "rotation_session_invalid" })
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+  })
+
+  it("handles 300-record scale DEK re-wrap (static, extra fields, secp256k1/ed25519 keypairs, HD seed) without plaintext exposure", async () => {
+    const oldVmk = vault.newVmk()
+    const oldWrapMeta = await make2KeyRoot(oldVmk, handle1)
+    const seed = bytes(0x71, 64)
+    const hdMeta: vault.ProtectedRecordMetadata = { kind: "hd-seed", profile: HD_PROFILE, accounts: deriveHdAccounts(seed) }
+    const secpPriv = bytes(0x19, 32)
+    const secpPub = bytesToHex(secp256k1.getPublicKey(secpPriv))
+
+    const records: PasskeyRotateRecordInput[] = []
+    const sealedSamples: Array<{ record_key: string; ctx: vault.ProtectedRecordContext; sealed: vault.ProtectedSealed; plain: Uint8Array }> = []
+
+    for (let i = 0; i < 300; i++) {
+      let ctx: vault.ProtectedRecordContext
+      let plain: Uint8Array
+      let record_key: string
+      let name: string
+      let field: string | null = null
+      let record_meta: vault.ProtectedRecordMetadata
+
+      if (i === 0) {
+        name = "WALLET_HD"
+        record_key = `sec_${String(i).padStart(3, "0")}:`
+        ctx = { name, kind: "hd-seed", hd: hdMeta }
+        plain = encodeHdSeedOnlyPayload(seed)
+        record_meta = hdMeta
+      } else if (i === 1) {
+        name = "ETH_KEY"
+        record_key = `sec_${String(i).padStart(3, "0")}:`
+        ctx = { name, kind: "keypair", publicKey: secpPub }
+        plain = secpPriv
+        record_meta = { kind: "keypair", public_key: secpPub }
+      } else if (i % 3 === 0) {
+        name = `SECRET_${i}`
+        field = "token"
+        record_key = `sec_${String(i).padStart(3, "0")}:token`
+        ctx = { name: `${name}.${field}`, kind: "static" }
+        plain = utf8.encode(`extra-val-${i}`)
+        record_meta = { kind: "static" }
+      } else {
+        name = `SECRET_${i}`
+        record_key = `sec_${String(i).padStart(3, "0")}:`
+        ctx = { name, kind: "static" }
+        plain = utf8.encode(`val-${i}`)
+        record_meta = { kind: "static" }
+      }
+
+      const sealed = await vault.sealProtected(plain, oldVmk, ctx)
+      records.push({ record_key, name, field, dek_nonce: sealed.dek_nonce, wrapped_dek: sealed.wrapped_dek, record_meta })
+      if (i < 5 || i === 299) {
+        sealedSamples.push({ record_key, ctx, sealed, plain })
+      }
+    }
+
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "replace",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_scale_1",
+      nonce: b64(bytes(0x41, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 300,
+      oldRootSha256: rootWrapMetaSha256(oldWrapMeta),
+      factors: [cred0],
+    }
+    signRotateContext(authCtx)
+
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: oldWrapMeta,
+      assertion: makeRotateAssertion(authCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+
+    // Assert parsePasskeyRotateCreatePayload handles 300 records (> 64KB) cleanly!
+    const parsedCreate = parsePasskeyRotateCreatePayload({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle3,
+      authzRegistrationOptions: {
+        webauthn: {
+          user: { id: handle3 },
+          excludeCredentials: [{ type: "public-key", id: cred0.credentialId }],
+        },
+      },
+      records,
+    })
+    assertReplacementPasskeyCreationAllowed(parsedCreate)
+    expect(parsedCreate.records).toHaveLength(300)
+
+    const openSpy = vi.spyOn(vault, "openProtected")
+    const createRes = await completeReplacementPasskeyCreation({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle3,
+      rpId: location.hostname,
+      createdCredential: cred2,
+      records: parsedCreate.records,
+      prfOutput: new Uint8Array(prf2),
+      prfSalt: sharedSalt,
+    })
+    // Zero plaintext decryption during DEK re-wrap!
+    expect(openSpy).not.toHaveBeenCalled()
+    expect(createRes.rewrappedRecords).toHaveLength(300)
+
+    const vmkNew = await vault.unwrapVmk(createRes.newWrapMeta, {
+      kind: "passkey", prfOutput: prf2, prfSalt: sharedSalt, credentialId: cred2.credentialId,
+    })
+    for (let i = 0; i < 300; i++) {
+      const rw = createRes.rewrappedRecords![i]
+      const orig = records.find((r) => r.record_key === rw.record_key)!
+      expect(rw.dek_nonce).not.toBe(orig.dek_nonce)
+      expect(rw.wrapped_dek).not.toBe(orig.wrapped_dek)
+    }
+    for (const sample of sealedSamples) {
+      const rw = createRes.rewrappedRecords!.find((r) => r.record_key === sample.record_key)!
+      const decrypted = await vault.openProtected(
+        { ciphertext: sample.sealed.ciphertext, nonce: sample.sealed.nonce, dek_nonce: rw.dek_nonce, wrapped_dek: rw.wrapped_dek },
+        vmkNew,
+        sample.ctx,
+      )
+      expect(decrypted).toEqual(sample.plain)
+    }
+  })
+
+  it("rejects empty replace with wrong rewrappedDigest, non-null sampleRecord when protectedCount=0, and unknown fields", async () => {
+    const vmk = vault.newVmk()
+    const w1 = await make1KeyRoot(vmk, handle1)
+    const w2 = await make2KeyRoot(vmk, handle1)
+
+    const baseVerify: PasskeyRotateVerifyContext = {
+      v: 1,
+      mode: "replace",
+      purpose: PASSKEY_ROTATE_VERIFY_PURPOSE,
+      rotationId,
+      challengeId: "chg_neg_1",
+      nonce: b64(bytes(0x77, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w1),
+      newRootSha256: rootWrapMetaSha256(w2),
+      rewrappedDigest: EMPTY_REWRAPPED_RECORDS_DIGEST,
+      serverNonce,
+      factor: cred1,
+    }
+    // Valid empty replace parses cleanly
+    expect(parsePasskeyRotateVerifyPayload({ context: baseVerify, stagedNewWrapMeta: w2, sampleRecord: null }, location).sampleRecord).toBeNull()
+    // Wrong empty digest rejected
+    expect(() =>
+      parsePasskeyRotateVerifyPayload(
+        { context: { ...baseVerify, rewrappedDigest: "0".repeat(64) }, stagedNewWrapMeta: w2, sampleRecord: null },
+        location,
+      ),
+    ).toThrow()
+    // Missing rewrappedDigest in replace mode rejected
+    const { rewrappedDigest: _omit, ...missingDigest } = baseVerify
+    expect(() =>
+      parsePasskeyRotateVerifyPayload({ context: missingDigest, stagedNewWrapMeta: w2, sampleRecord: null }, location),
+    ).toThrow()
+    // 2-key replace authorize context with 2 factors instead of 1 surviving factor rejected
+    expect(() =>
+      parsePasskeyRotateAuthorizePayload(
+        {
+          context: {
+            v: 1,
+            mode: "replace",
+            purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+            rotationId,
+            challengeId: "chg_neg_2",
+            nonce: b64(bytes(0x78, 32)),
+            expiresAt: new Date(Date.now() + 90_000).toISOString(),
+            rpId: location.hostname,
+            origin: location.origin,
+            vaultHost: "test-host",
+            protectedCount: 0,
+            oldRootSha256: rootWrapMetaSha256(w2),
+            factors: [cred0, cred1],
+          },
+          wrapMeta: w2,
+        },
+        location,
+      ),
+    ).toThrow()
+  })
+
+  it("enforces excludeCredentials fail-closed across add, 2-key replace, and 1-key replace, and rejects existingProviderId: null downgrade on Tap 2", async () => {
+    const vmk = vault.newVmk()
+    const w1 = await make1KeyRoot(vmk, handle1)
+    const w2 = await make2KeyRoot(vmk, handle1)
+
+    // 1. mode="add": requires excludeCredentials = [cred0] strictly; accepts base64 & base64url; rejects omitted/empty/wrong/2-element
+    const addAuthCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_excl_add",
+      nonce: b64(bytes(0x81, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [cred0],
+    }
+    signRotateContext(addAuthCtx)
+    await beginAuthorizedRotationSession({
+      context: addAuthCtx,
+      wrapMeta: w1,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(addAuthCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+
+    for (const badExclude of [
+      undefined,
+      [],
+      [{ type: "public-key", id: cred1.credentialId }],
+      [{ type: "public-key", id: cred0.credentialId }, { type: "public-key", id: cred1.credentialId }],
+      [{ type: "wrong", id: cred0.credentialId }],
+    ]) {
+      const badPayload = parsePasskeyRotateCreatePayload({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        authzRegistrationOptions: {
+          webauthn: { user: { id: handle2 }, ...(badExclude !== undefined ? { excludeCredentials: badExclude } : {}) },
+        },
+      })
+      expect(() => assertReplacementPasskeyCreationAllowed(badPayload)).toThrow(
+        expect.objectContaining({ code: "invalid_payload" }),
+      )
+    }
+
+    // Valid [cred0] in base64 and base64url passes
+    for (const goodId of [cred0.credentialId, url(cred0.credentialId)]) {
+      const okPayload = parsePasskeyRotateCreatePayload({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        authzRegistrationOptions: { webauthn: { user: { id: handle2 }, excludeCredentials: [{ type: "public-key", id: goodId }] } },
+      })
+      expect(() => assertReplacementPasskeyCreationAllowed(okPayload)).not.toThrow()
+    }
+
+    // existingProviderId: null downgrade on Tap 2 MUST be rejected (both before create AND in completeReplacementPasskeyCreation)
+    const downgradePayload = parsePasskeyRotateCreatePayload({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle2,
+      authzRegistrationOptions: { webauthn: { user: { id: handle2 }, excludeCredentials: [{ type: "public-key", id: cred0.credentialId }] } },
+      existingProviderId: null,
+    })
+    expect(() => assertReplacementPasskeyCreationAllowed(downgradePayload)).toThrow(/existingProviderId mismatch/)
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd" }),
+        existingProviderId: null,
+        prfOutput: new Uint8Array(prf1),
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_payload" })
+
+    // 2. 2-key mode="replace": requires excludeCredentials = [cred_surviving] ONLY (never cred_target or both!)
+    const rep2Ctx: PasskeyRotateAuthorizeContext = {
+      ...addAuthCtx,
+      mode: "replace",
+      challengeId: "chg_excl_rep2",
+      oldRootSha256: rootWrapMetaSha256(w2),
+      factors: [cred1], // surviving=cred1, target=cred0
+    }
+    signRotateContext(rep2Ctx)
+    await beginAuthorizedRotationSession({
+      context: rep2Ctx,
+      wrapMeta: w2,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(rep2Ctx, cred1.credentialId, handle1),
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: sharedSalt,
+    })
+    for (const badExclude of [
+      undefined,
+      [],
+      [{ type: "public-key", id: cred0.credentialId }], // cred_target MUST be rejected!
+      [{ type: "public-key", id: cred1.credentialId }, { type: "public-key", id: cred0.credentialId }],
+    ]) {
+      const p = parsePasskeyRotateCreatePayload({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle3,
+        authzRegistrationOptions: {
+          webauthn: { user: { id: handle3 }, ...(badExclude !== undefined ? { excludeCredentials: badExclude } : {}) },
+        },
+        records: [],
+      })
+      expect(() => assertReplacementPasskeyCreationAllowed(p)).toThrow(expect.objectContaining({ code: "invalid_payload" }))
+    }
+    const okRep2 = parsePasskeyRotateCreatePayload({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle3,
+      authzRegistrationOptions: { webauthn: { user: { id: handle3 }, excludeCredentials: [{ type: "public-key", id: cred1.credentialId }] } },
+      records: [],
+    })
+    expect(() => assertReplacementPasskeyCreationAllowed(okRep2)).not.toThrow()
+    cancelPasskeyRotateSession()
+
+    // 3. 1-key mode="replace": requires excludeCredentials to be undefined or [] (rejects non-empty)
+    const rep1Ctx: PasskeyRotateAuthorizeContext = {
+      ...addAuthCtx,
+      mode: "replace",
+      challengeId: "chg_excl_rep1",
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [cred0],
+    }
+    signRotateContext(rep1Ctx)
+    await beginAuthorizedRotationSession({
+      context: rep1Ctx,
+      wrapMeta: w1,
+      assertion: makeRotateAssertion(rep1Ctx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    for (const okExclude of [undefined, []]) {
+      const p = parsePasskeyRotateCreatePayload({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        authzRegistrationOptions: {
+          webauthn: { user: { id: handle2 }, ...(okExclude !== undefined ? { excludeCredentials: okExclude } : {}) },
+        },
+        records: [],
+      })
+      expect(() => assertReplacementPasskeyCreationAllowed(p)).not.toThrow()
+    }
+    const badRep1 = parsePasskeyRotateCreatePayload({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle2,
+      authzRegistrationOptions: { webauthn: { user: { id: handle2 }, excludeCredentials: [{ type: "public-key", id: cred0.credentialId }] } },
+      records: [],
+    })
+    expect(() => assertReplacementPasskeyCreationAllowed(badRep1)).toThrow(expect.objectContaining({ code: "invalid_payload" }))
+  })
+
+  it("rejects indefinite-length CBOR, non-text/duplicate top-level map keys, trailing bytes, excessive depth, and short authData (< 53B)", async () => {
+    const validAuthData = new Uint8Array(55)
+    validAuthData.set(sha(location.hostname), 0)
+    validAuthData[32] = 0x5d // UP|UV|BE|BS|AT
+    const encT = (s: string) => Uint8Array.from([0x60 | s.length, ...utf8.encode(s)])
+    const encB = (b: Uint8Array) => Uint8Array.from([0x58, b.length, ...b])
+    const concat = (...parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0))
+      let off = 0
+      for (const p of parts) { out.set(p, off); off += p.length }
+      return out
+    }
+
+    // 1. Indefinite-length top-level map (0xbf ... 0xff)
+    const indefMap = concat(Uint8Array.from([0xbf]), encT("authData"), encB(validAuthData), Uint8Array.from([0xff]))
+    expect(() => extractAaguidFromAttestationObject(indefMap)).toThrow(/indefinite-length/)
+
+    // 2. Indefinite-length text string value (0x7f 0x64 "none" 0xff)
+    const indefText = concat(
+      Uint8Array.from([0xa2]),
+      encT("fmt"), Uint8Array.from([0x7f]), encT("none"), Uint8Array.from([0xff]),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(indefText)).toThrow(/indefinite-length/)
+
+    // 3. Indefinite-length byte string value (0x5f ... 0xff)
+    const indefBytes = concat(
+      Uint8Array.from([0xa1]),
+      encT("authData"), Uint8Array.from([0x5f]), encB(validAuthData), Uint8Array.from([0xff]),
+    )
+    expect(() => extractAaguidFromAttestationObject(indefBytes)).toThrow(/indefinite-length/)
+
+    // 4. Indefinite-length map key
+    const indefKey = concat(
+      Uint8Array.from([0xa1]),
+      Uint8Array.from([0x7f]), encT("authData"), Uint8Array.from([0xff]),
+      encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(indefKey)).toThrow(/indefinite-length/)
+
+    // 5. Non-text top-level map key (integer 1)
+    const nonTextKey = concat(
+      Uint8Array.from([0xa2]),
+      Uint8Array.from([0x01, 0x02]),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(nonTextKey)).toThrow(/UTF-8 text string/)
+
+    // 6. Duplicate top-level key "fmt"
+    const dupFmt = concat(
+      Uint8Array.from([0xa3]),
+      encT("fmt"), encT("none"),
+      encT("fmt"), encT("packed"),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(dupFmt)).toThrow(/duplicate key/)
+
+    // 7. Duplicate top-level key "authData"
+    const dupAuthData = concat(
+      Uint8Array.from([0xa2]),
+      encT("authData"), encB(validAuthData),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(dupAuthData)).toThrow(/duplicate key/)
+
+    // 8. Trailing bytes after valid CBOR map
+    const trailing = concat(buildCborAttestationObject({ aaguidHex: ZERO_AAGUID }), Uint8Array.from([0x00]))
+    expect(() => extractAaguidFromAttestationObject(trailing)).toThrow(/trailing bytes/)
+
+    // 9. Nesting depth > 16 inside attStmt
+    const deepNested = concat(
+      Uint8Array.from([0xa2]),
+      encT("attStmt"),
+      new Uint8Array(18).fill(0x81), // 18 nested 1-element arrays
+      Uint8Array.from([0x00]),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(deepNested)).toThrow(/nesting exceeds bound/)
+
+    // 10. authData shorter than 53 bytes with AT flag set (52 bytes)
+    const shortAuth = new Uint8Array(52)
+    shortAuth.set(sha(location.hostname), 0)
+    shortAuth[32] = 0x5d
+    const shortAtt = concat(Uint8Array.from([0xa1]), encT("authData"), encB(shortAuth))
+    expect(() => extractAaguidFromAttestationObject(shortAtt)).toThrow(/truncated/)
+
+    // 11. buildPasskeyCopy and rewrapProtectedDek reject invalid inputs cleanly after try/finally wipe refactor
+    const vmk = vault.newVmk()
+    await expect(
+      vault.buildPasskeyCopy(vmk, { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt }, { forbiddenNonces: [null as unknown as Uint8Array] }),
+    ).rejects.toThrow(/must be bytes/)
+    await expect(
+      vault.rewrapProtectedDek({ dek_nonce: b64(bytes(1, 12)), wrapped_dek: b64(bytes(2, 48)) }, vmk, null as unknown as Uint8Array, { name: "A", kind: "static" }),
+    ).rejects.toThrow(/must be bytes/)
+  })
+
+  it("enforces legacy Key 1 (existingProviderId=null) + Apple Passwords fail-closed guard (§2b) without weakening hard Apple-beside-Apple refusal", async () => {
+    const appleClassified = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd" }),
+    )
+    // Unit level: null/undefined + apple_passwords refuses by default, succeeds only with allowLegacyAppleConfirm: true
+    expect(() => assertIndependentPasskeyStore(null, appleClassified)).toThrow(
+      expect.objectContaining({ code: "passkey_legacy_apple_unconfirmed" }),
+    )
+    expect(() => assertIndependentPasskeyStore(undefined, appleClassified)).toThrow(
+      expect.objectContaining({ code: "passkey_legacy_apple_unconfirmed" }),
+    )
+    expect(assertIndependentPasskeyStore(null, appleClassified, { allowLegacyAppleConfirm: true }).providerId).toBe(
+      "apple_passwords",
+    )
+    // Hard Apple-beside-Apple refusal is NEVER overridable by allowLegacyAppleConfirm: true!
+    expect(() =>
+      assertIndependentPasskeyStore("apple_passwords", appleClassified, { allowLegacyAppleConfirm: true }),
+    ).toThrow(expect.objectContaining({ code: "passkey_same_store_apple" }))
+
+    // Flow level (mode="add"): legacy Key 1 (existingProviderId=null) + Apple Passwords
+    const vmk = vault.newVmk()
+    const w1 = await make1KeyRoot(vmk, handle1)
+    const addCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_legacy_apple",
+      nonce: b64(bytes(0x91, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [cred0],
+    }
+    signRotateContext(addCtx)
+
+    // 1. Refused by default when allowLegacyAppleConfirm is omitted or false
+    for (const confirmFlag of [undefined, false] as const) {
+      await beginAuthorizedRotationSession({
+        context: addCtx,
+        wrapMeta: w1,
+        existingProviderId: null,
+        assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+        prfOutput: new Uint8Array(prf0),
+        prfSalt: sharedSalt,
+      })
+      await expect(
+        completeReplacementPasskeyCreation({
+          rotationId,
+          serverNonce,
+          vaultUserHandle: handle2,
+          rpId: location.hostname,
+          createdCredential: cred1,
+          createdRegistration: makeRegistration({
+            credentialId: cred1.credentialId,
+            aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+          }),
+          ...(confirmFlag !== undefined ? { allowLegacyAppleConfirm: confirmFlag } : {}),
+          prfOutput: new Uint8Array(prf1),
+          prfSalt: sharedSalt,
+        }),
+      ).rejects.toMatchObject({ code: "passkey_legacy_apple_unconfirmed" })
+    }
+
+    // 2. With allowLegacyAppleConfirm: true, STILL enforces cred_new != cred_old and PRF_new != PRF_old!
+    await beginAuthorizedRotationSession({
+      context: addCtx,
+      wrapMeta: w1,
+      existingProviderId: null,
+      assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({
+          credentialId: cred1.credentialId,
+          aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+        }),
+        allowLegacyAppleConfirm: true,
+        prfOutput: new Uint8Array(prf0), // identical PRF still blocked!
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_same_store" })
+
+    // 3. With allowLegacyAppleConfirm: true + distinct cred & PRF -> succeeds!
+    await beginAuthorizedRotationSession({
+      context: addCtx,
+      wrapMeta: w1,
+      existingProviderId: null,
+      assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    const okAdd = await completeReplacementPasskeyCreation({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle2,
+      rpId: location.hostname,
+      createdCredential: cred1,
+      createdRegistration: makeRegistration({
+        credentialId: cred1.credentialId,
+        aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+      }),
+      allowLegacyAppleConfirm: true,
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: sharedSalt,
+    })
+    expect(okAdd.provider?.providerId).toBe("apple_passwords")
+
+    // 4. Known existingProviderId="apple_passwords" + allowLegacyAppleConfirm: true -> STILL hard-refused!
+    await beginAuthorizedRotationSession({
+      context: addCtx,
+      wrapMeta: w1,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({
+          credentialId: cred1.credentialId,
+          aaguidHex: "dd4ec289-e01d-41c9-bb89-70fa845d4bf2",
+        }),
+        allowLegacyAppleConfirm: true,
+        prfOutput: new Uint8Array(prf1),
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_same_store_apple" })
+  })
+})
