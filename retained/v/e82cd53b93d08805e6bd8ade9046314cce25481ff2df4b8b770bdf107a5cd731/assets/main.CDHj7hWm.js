@@ -279,7 +279,7 @@ const Ip = () => {
   sandboxVersion: "0.1.0",
   // Resource hashes are the authority; this source-input identity additionally
   // binds ready/handshake and same-release top-level ceremony pairing.
-  buildHash: "9f006482a693bffb325012b02dc60380b08e1e47b01a5b74af110f4c6cf47fab"
+  buildHash: "e82cd53b93d08805e6bd8ade9046314cce25481ff2df4b8b770bdf107a5cd731"
 };
 function Tw(e) {
   if (!cd(e)) return;
@@ -23561,14 +23561,19 @@ function _x(e, t) {
   const n = Nr(e);
   if (n.length === 0) throw new Error("passkey-not-configured");
   const r = n.filter(
-    (a) => typeof a.credentialId == "string" && t.some((c) => c.credentialId === a.credentialId)
+    (c) => typeof c.credentialId == "string" && t.some((d) => d.credentialId === c.credentialId)
   );
   if (r.length === 0)
     throw new g("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set");
-  const i = r[0].prfSalt, s = r.filter((a) => oe(a.prfSalt, i)).slice(0, 2).map((a) => a.credentialId);
+  const i = r[0].prfSalt, o = r.filter((c) => oe(c.prfSalt, i)), s = [], a = [];
+  for (const c of o) {
+    const d = V(c.credentialId);
+    if (!s.some((l) => oe(l, d)) && (s.push(d), a.push(c.credentialId), a.length === 2))
+      break;
+  }
   return {
-    credentialId: s[0],
-    ...s.length > 1 ? { credentialIds: s } : {},
+    credentialId: a[0],
+    ...a.length > 1 ? { credentialIds: a } : {},
     prfSalt: J(i)
   };
 }

@@ -2462,7 +2462,15 @@ function selectStandardUpgradePrfUnlock(
   }
   const selectedSalt = matchedEntries[0].prfSalt
   const sameSaltMatched = matchedEntries.filter((entry) => equalBytes(entry.prfSalt, selectedSalt))
-  const credentialIds = sameSaltMatched.slice(0, 2).map((entry) => entry.credentialId)
+  const seenCredBytes: Uint8Array[] = []
+  const credentialIds: string[] = []
+  for (const entry of sameSaltMatched) {
+    const credBytes = base64ToBytes(entry.credentialId)
+    if (seenCredBytes.some((seen) => equalBytes(seen, credBytes))) continue
+    seenCredBytes.push(credBytes)
+    credentialIds.push(entry.credentialId)
+    if (credentialIds.length === 2) break
+  }
   return {
     credentialId: credentialIds[0],
     ...(credentialIds.length > 1 ? { credentialIds } : {}),

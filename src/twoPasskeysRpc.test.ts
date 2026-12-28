@@ -1046,11 +1046,17 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
       }
     })
 
-    // 2a. authorizeStandardUpgrade: 1-of-2 present (only cred1), 0-of-2 present (only cred2), 2-of-2 present
-    for (const [label, factors, expectOk, expectedCredId, expectedIds] of [
-      ["1-of-2", [{ factorId: "f1", credentialId: cred1Id }], true, cred1Id, undefined],
-      ["0-of-2", [{ factorId: "f2", credentialId: cred2Id }], false, undefined, undefined],
-      ["2-of-2", [{ factorId: "f0", credentialId: cred0Id }, { factorId: "f1", credentialId: cred1Id }], true, cred0Id, [cred0Id, cred1Id]],
+    // 2a. authorizeStandardUpgrade: 1-of-2 present (only cred1), 0-of-2 present (only cred2), 2-of-2 present,
+    //     plus corrupt duplicate-credential_id sibling deduplicated cleanly!
+    const dupCredWrap2 = JSON.stringify({
+      ...valid2,
+      copies: [valid2.copies[0], { ...valid2.copies[1], credential_id: cred0Id }],
+    })
+    for (const [label, rootMeta, factors, expectOk, expectedCredId, expectedIds] of [
+      ["1-of-2", wrap2, [{ factorId: "f1", credentialId: cred1Id }], true, cred1Id, undefined],
+      ["0-of-2", wrap2, [{ factorId: "f2", credentialId: cred2Id }], false, undefined, undefined],
+      ["2-of-2", wrap2, [{ factorId: "f0", credentialId: cred0Id }, { factorId: "f1", credentialId: cred1Id }], true, cred0Id, [cred0Id, cred1Id]],
+      ["dup-cred", dupCredWrap2, [{ factorId: "f0", credentialId: cred0Id }], true, cred0Id, undefined],
     ] as const) {
       expect((await rtUpgrade.rpc("lock", {})).ok).toBe(true)
       seenPrfUnlockBox.current = undefined
@@ -1073,7 +1079,7 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
         factors: [...factors],
       }
       const winId = `preopen_su_${label.replace(/\W+/g, "_")}_123456`
-      const authPromise = rtUpgrade.rpc("authorizeStandardUpgrade", { upgradeSessionId, context: ctx, wrapMeta: wrap2 }, winId)
+      const authPromise = rtUpgrade.rpc("authorizeStandardUpgrade", { upgradeSessionId, context: ctx, wrapMeta: rootMeta }, winId)
       if (expectOk) rtUpgrade.preopenWindow(winId)
       const reply = await authPromise
       if (expectOk) {
@@ -1086,14 +1092,15 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
       }
     }
 
-    // 2b. authorizeStandardUpgradeKey: 1-of-2 present (only cred1), 0-of-2 present (only cred2), 2-of-2 present
+    // 2b. authorizeStandardUpgradeKey: 1-of-2, 0-of-2, 2-of-2, and duplicate-credential_id corrupt sibling
     const edPubBytes = ed25519.getPublicKey(bytes(0x41, 32))
     const edPubHex = bytesToHex(edPubBytes)
     const solAddress = base58Encode(edPubBytes)
-    for (const [label, factors, expectOk, expectedCredId, expectedIds] of [
-      ["1-of-2", [{ factorId: "f1", credentialId: cred1Id }], true, cred1Id, undefined],
-      ["0-of-2", [{ factorId: "f2", credentialId: cred2Id }], false, undefined, undefined],
-      ["2-of-2", [{ factorId: "f0", credentialId: cred0Id }, { factorId: "f1", credentialId: cred1Id }], true, cred0Id, [cred0Id, cred1Id]],
+    for (const [label, rootMeta, factors, expectOk, expectedCredId, expectedIds] of [
+      ["1-of-2", wrap2, [{ factorId: "f1", credentialId: cred1Id }], true, cred1Id, undefined],
+      ["0-of-2", wrap2, [{ factorId: "f2", credentialId: cred2Id }], false, undefined, undefined],
+      ["2-of-2", wrap2, [{ factorId: "f0", credentialId: cred0Id }, { factorId: "f1", credentialId: cred1Id }], true, cred0Id, [cred0Id, cred1Id]],
+      ["dup-cred", dupCredWrap2, [{ factorId: "f0", credentialId: cred0Id }], true, cred0Id, undefined],
     ] as const) {
       expect((await rtUpgrade.rpc("lock", {})).ok).toBe(true)
       seenPrfUnlockBox.current = undefined
@@ -1122,7 +1129,7 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
         factors: [...factors],
       }
       const winId = `preopen_suk_${label.replace(/\W+/g, "_")}_123456`
-      const authPromise = rtUpgrade.rpc("authorizeStandardUpgradeKey", { upgradeSessionId, context: ctx, wrapMeta: wrap2 }, winId)
+      const authPromise = rtUpgrade.rpc("authorizeStandardUpgradeKey", { upgradeSessionId, context: ctx, wrapMeta: rootMeta }, winId)
       if (expectOk) rtUpgrade.preopenWindow(winId)
       const reply = await authPromise
       if (expectOk) {

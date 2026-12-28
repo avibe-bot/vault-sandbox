@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "buildHash": "9f006482a693bffb325012b02dc60380b08e1e47b01a5b74af110f4c6cf47fab",
+  "buildHash": "e82cd53b93d08805e6bd8ade9046314cce25481ff2df4b8b770bdf107a5cd731",
   "inputs": {
     "index.html": "sha256-9l3JbbT1sU+VTxfxRpMTYnBD3nY71SNO3TSlArsA3uc=",
     "package-lock.json": "sha256-I4aPy+X06EHJSb/z/0mnRpJrlJ65G7azpMEle+VTPRs=",
@@ -65,7 +65,7 @@
     "src/hdPhrase.test.ts": "sha256-XK7T/4H+iB/nhjNVfBJ0thpoRSWyrdHyiP02XjZzoq0=",
     "src/hdPhrase.ts": "sha256-GGanflG8+aJjdsSUiYM3PU2O0bul+o6Bqle3SeWg4yA=",
     "src/i18n.ts": "sha256-t/hodyNDsNx1UpwlWIyqFVo8SYdu8u8w+HsBg8O25Eg=",
-    "src/main.ts": "sha256-4pEMlPWpzr3dkhhEielkFeVvGCwcbhs4C8ae8pj/E5U=",
+    "src/main.ts": "sha256-/BYtP5HNPEOeLAcdIXl4OaEANXUWMlrMlMeQwEZqbAM=",
     "src/nodeCryptoShim.ts": "sha256-n6seFIMDKWKJe+3FSg86OHyDUaCO/txOsykd/MjB9M0=",
     "src/operationContext.ts": "sha256-j0HrwP/h5DoOoVH1eueStknh1IIErFD+h9g4hyHo6Ow=",
     "src/operationUi.test.ts": "sha256-GPxrKctGJ0IF53cV0f2wnBnSKN6lfnBSAwJbTsv0WeQ=",
@@ -162,7 +162,7 @@
     "src/totp.test.ts": "sha256-r+3gxOJXq8dKek99kWlyQq01CP8ewLfqYgxD2mwcUH4=",
     "src/totp.ts": "sha256-dQCRSulaGcaysV1AfGizIPfKA1Ublg0oMwNADlh24o8=",
     "src/twoPasskeys.test.ts": "sha256-6YpNW5zyYPPfT1SsDA0rQ/oIbsRucjltCDmGNGeoYlg=",
-    "src/twoPasskeysRpc.test.ts": "sha256-sBz6pESptgdJEbvC/oUR24OmrehFrVgK2GzhA4e/u2Y=",
+    "src/twoPasskeysRpc.test.ts": "sha256-E4djwDCVJ6G1HcquenflXaXMfXSv8ybAu+clqaic8tQ=",
     "src/typedReviewFallback.test.ts": "sha256-7/hCOxwFSha0dGsWBT9xXGzH9nAAaJpv8mMo5aSFo7s=",
     "src/vaultCrypto.test.ts": "sha256-GO1i9BO8104sbhCuZhFlzI38AlX3vgeq7L9Hs4L7ubw=",
     "src/vaultCrypto.ts": "sha256-Q5A6RYpqkEcpoN4YJWvXtofbq5u1AWeJojE/th07sqk=",
