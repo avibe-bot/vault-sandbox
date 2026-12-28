@@ -10,6 +10,8 @@ import {
   type PasskeyProviderClassification,
   type PasskeyProviderId,
 } from "./passkeyProvider"
+import type { PasskeyDisplayInfo } from "./passkeyKeyDisplay"
+import type { PasskeyRotateUiContext } from "./passkeyRotateUi"
 import { RpcError } from "./rpc"
 import {
   WRAP_SCHEME,
@@ -18,6 +20,7 @@ import {
   buildPasskeyCopy,
   buildWrapMeta,
   bytesToBase64,
+  computeRollbackClearCommitment,
   newVmk,
   openProtected,
   openRootMetadata,
@@ -34,6 +37,7 @@ import {
   type PasskeyPrfCopy,
   type ProtectedRecordEnvelope,
   type ProtectedRecordMetadata,
+  type RootMetaBox,
   type VaultRootMetadata,
   type WrapMeta,
 } from "./vaultCrypto"
@@ -50,7 +54,40 @@ export const PASSKEY_ROTATE_PROOF_DOMAIN_V2 = "avibe:vault:passkey-rotate-proof:
 const PASSKEY_ROTATE_PROOF_KEY_INFO = "avibe:vault:passkey-rotate-proof-key:v1"
 export const PASSKEY_ROTATE_SESSION_TTL_MS = 5 * 60 * 1000
 export const PASSKEY_ROTATE_HANDOFF_TTL_MS = 30 * 1000
+export const PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS = 5
 export const EMPTY_REWRAPPED_RECORDS_DIGEST = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+
+export const RETRYABLE_PASSKEY_ROTATE_CREATE_CODES = new Set<string>([
+  "passkey_same_store_blocked",
+  "passkey_same_store_apple",
+  "passkey_same_store",
+  "passkey_prf_unavailable",
+  "passkey_legacy_apple_unconfirmed",
+  "passkey_cancelled",
+])
+
+export function isRetryablePasskeyRotateCreateCode(code: string): boolean {
+  return RETRYABLE_PASSKEY_ROTATE_CREATE_CODES.has(code)
+}
+
+export class PasskeyRotateConcurrentCreateError extends RpcError {
+  constructor() {
+    super("rotation_session_invalid", "passkey creation is already in progress", true)
+    this.name = "PasskeyRotateConcurrentCreateError"
+  }
+}
+
+export class PasskeyRotateLegacyAppleUnconfirmedError extends RpcError {
+  readonly attemptId: number
+  constructor(attemptId: number) {
+    super(
+      "passkey_legacy_apple_unconfirmed",
+      "legacy passkey storage location is unknown; owner confirmation required before saving in Apple Passwords",
+    )
+    this.name = "PasskeyRotateLegacyAppleUnconfirmedError"
+    this.attemptId = attemptId
+  }
+}
 
 export type PasskeyRotateMode = "add" | "replace"
 
@@ -106,6 +143,7 @@ export type PasskeyRotateAuthorizePayload = {
   context: PasskeyRotateAuthorizeContext
   wrapMeta: string
   existingProviderId?: PasskeyProviderId | null
+  uiContext?: PasskeyRotateUiContext
 }
 export type PasskeyRotateCreatePayload = {
   rotationId: string
@@ -114,12 +152,13 @@ export type PasskeyRotateCreatePayload = {
   authzRegistrationOptions: Record<string, unknown>
   records?: PasskeyRotateRecordInput[]
   existingProviderId?: PasskeyProviderId | null
-  allowLegacyAppleConfirm?: boolean
+  uiContext?: PasskeyRotateUiContext
 }
 export type PasskeyRotateVerifyPayload = {
   context: PasskeyRotateVerifyContext
   stagedNewWrapMeta: string
   sampleRecord: PasskeyRotateSampleRecord | null
+  uiContext?: PasskeyRotateUiContext
 }
 export type PasskeyRotateRevokePayload = {
   rotationId: string
@@ -132,6 +171,8 @@ export type PasskeyRotateRevokeResult = {
   new_wrap_meta: string
   rewrapped_records: PasskeyRotateRewrappedRecord[]
   rewrapped_digest: string
+  rollback_clear_commitment: string
+  rollback_root_meta?: RootMetaBox
 }
 
 type PrfInput = { prfOutput: Uint8Array; prfSalt: Uint8Array; now?: number }
@@ -260,6 +301,37 @@ function parseOptionalProviderId(value: unknown): PasskeyProviderId | null | und
   return value
 }
 
+function parseOptionalDisplayInfo(value: unknown): PasskeyDisplayInfo | null | undefined {
+  if (value === undefined || value === null) return value
+  const row = exact(value, [], ["providerId", "createdAt"])
+  const providerId = parseOptionalProviderId(row.providerId)
+  const createdAt = row.createdAt !== undefined ? text(row.createdAt, 64) : undefined
+  if (createdAt !== undefined && !Number.isFinite(Date.parse(createdAt))) {
+    invalid("invalid uiContext createdAt")
+  }
+  return {
+    ...(providerId !== undefined ? { providerId } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }
+}
+
+function parseOptionalUiContext(value: unknown): PasskeyRotateUiContext | undefined {
+  if (value === undefined) return undefined
+  const row = exact(value, [], ["firstKey", "targetKey", "otherKey", "newProviderId"])
+  const firstKey = row.firstKey !== undefined ? parseOptionalDisplayInfo(row.firstKey) : undefined
+  if (firstKey === null) invalid("uiContext.firstKey cannot be null")
+  const targetKey = row.targetKey !== undefined ? parseOptionalDisplayInfo(row.targetKey) : undefined
+  if (targetKey === null) invalid("uiContext.targetKey cannot be null")
+  const otherKey = parseOptionalDisplayInfo(row.otherKey)
+  const newProviderId = parseOptionalProviderId(row.newProviderId)
+  return {
+    ...(firstKey !== undefined ? { firstKey } : {}),
+    ...(targetKey !== undefined ? { targetKey } : {}),
+    ...(otherKey !== undefined ? { otherKey } : {}),
+    ...(newProviderId !== undefined ? { newProviderId } : {}),
+  }
+}
+
 function parseRotateMode(value: unknown): PasskeyRotateMode | undefined {
   if (value === undefined) return undefined
   if (value === "add" || value === "replace") return value
@@ -284,38 +356,64 @@ function rootMetadata(value: unknown): VaultRootMetadata {
   return root as VaultRootMetadata
 }
 
-function baseRoot(
-  raw: string,
+function validateStrictPasskeyCopy(rawCopy: unknown): {
+  copy: PasskeyPrfCopy
+  credBytes: Uint8Array
+  nonceBytes: Uint8Array
+  saltBytes: Uint8Array
+} {
+  const copy = exact(rawCopy, ["kind", "kdf", "credential_id", "nonce", "wrapped", "prf_salt"])
+  if (copy.kind !== "passkey" || copy.kdf !== "webauthn-prf-hkdf-sha256") invalid("unexpected VMK copy")
+  const credBytes = base64(copy.credential_id, 1, 1023)
+  const nonceBytes = base64(copy.nonce, 12)
+  base64(copy.wrapped, 48)
+  const saltBytes = base64(copy.prf_salt, 32)
+  return {
+    copy: {
+      kind: "passkey",
+      kdf: "webauthn-prf-hkdf-sha256",
+      credential_id: copy.credential_id as string,
+      prf_salt: copy.prf_salt as string,
+      nonce: copy.nonce as string,
+      wrapped: copy.wrapped as string,
+    },
+    credBytes,
+    nonceBytes,
+    saltBytes,
+  }
+}
+
+function tryValidateStrictPasskeyCopy(rawCopy: unknown): PasskeyPrfCopy | null {
+  try {
+    return validateStrictPasskeyCopy(rawCopy).copy
+  } catch {
+    return null
+  }
+}
+
+function tryExtractTargetCredentialId(rawCopy: unknown): string | undefined {
+  if (!rawCopy || typeof rawCopy !== "object" || Array.isArray(rawCopy)) return undefined
+  const credId = (rawCopy as Record<string, unknown>).credential_id
+  if (typeof credId !== "string" || !credId.length) return undefined
+  try {
+    base64(credId, 1, 1023)
+    return credId
+  } catch {
+    return undefined
+  }
+}
+
+function validateTopLevelRootFields(
+  meta: WrapMeta,
   staged: boolean,
-  options: { minCopies?: number; maxCopies?: number; requireEncodedHandle?: boolean } = {},
-): WrapMeta {
-  const meta = parseWrapMeta(parseJson(raw) as WrapMeta)
+  options: { minCopies: number; maxCopies: number; requireEncodedHandle?: boolean },
+): void {
   exact(meta, ["v", "copies"], ["rp_id", "vault_user_handle", "root_meta", ...(!staged ? ["scheme"] : [])])
   if (meta.scheme !== undefined && meta.scheme !== WRAP_SCHEME) invalid("unexpected wrap scheme")
-  const minCopies = options.minCopies ?? 1
-  const maxCopies = options.maxCopies ?? 1
-  if (meta.copies.length < minCopies || meta.copies.length > maxCopies) {
-    invalid(`rotation requires ${minCopies === maxCopies ? minCopies : `${minCopies}-${maxCopies}`} VMK copies`)
-  }
-  let sharedSalt: Uint8Array | undefined
-  const seenCredIds: Uint8Array[] = []
-  const seenNonces: Uint8Array[] = []
-  for (const rawCopy of meta.copies) {
-    const copy = exact(rawCopy, ["kind", "kdf", "credential_id", "nonce", "wrapped", "prf_salt"])
-    if (copy.kind !== "passkey" || copy.kdf !== "webauthn-prf-hkdf-sha256") invalid("unexpected VMK copy")
-    const credBytes = base64(copy.credential_id, 1, 1023)
-    const nonceBytes = base64(copy.nonce, 12)
-    base64(copy.wrapped, 48)
-    const saltBytes = base64(copy.prf_salt, 32)
-    if (!sharedSalt) {
-      sharedSalt = saltBytes
-    } else if (!equalBytes(saltBytes, sharedSalt)) {
-      invalid("mismatched passkey PRF salt across copies")
-    }
-    if (seenCredIds.some((seen) => equalBytes(seen, credBytes))) invalid("duplicate credential_id in rotation root")
-    if (seenNonces.some((seen) => equalBytes(seen, nonceBytes))) invalid("duplicate nonce in rotation root")
-    seenCredIds.push(credBytes)
-    seenNonces.push(nonceBytes)
+  if (meta.copies.length < options.minCopies || meta.copies.length > options.maxCopies) {
+    invalid(
+      `rotation requires ${options.minCopies === options.maxCopies ? options.minCopies : `${options.minCopies}-${options.maxCopies}`} VMK copies`,
+    )
   }
   if (meta.rp_id !== undefined) text(meta.rp_id, 253)
   if (meta.vault_user_handle !== undefined) {
@@ -329,7 +427,79 @@ function baseRoot(
     base64(box.nonce, 12)
     base64(box.ciphertext, 16, MAX_JSON)
   }
+}
+
+function baseRoot(
+  raw: string,
+  staged: boolean,
+  options: { minCopies?: number; maxCopies?: number; requireEncodedHandle?: boolean } = {},
+): WrapMeta {
+  const meta = parseWrapMeta(parseJson(raw) as WrapMeta)
+  const minCopies = options.minCopies ?? 1
+  const maxCopies = options.maxCopies ?? 1
+  validateTopLevelRootFields(meta, staged, {
+    minCopies,
+    maxCopies,
+    ...(options.requireEncodedHandle !== undefined ? { requireEncodedHandle: options.requireEncodedHandle } : {}),
+  })
+  let sharedSalt: Uint8Array | undefined
+  const seenCredIds: Uint8Array[] = []
+  const seenNonces: Uint8Array[] = []
+  for (const rawCopy of meta.copies) {
+    const { credBytes, nonceBytes, saltBytes } = validateStrictPasskeyCopy(rawCopy)
+    if (!sharedSalt) {
+      sharedSalt = saltBytes
+    } else if (!equalBytes(saltBytes, sharedSalt)) {
+      invalid("mismatched passkey PRF salt across copies")
+    }
+    if (seenCredIds.some((seen) => equalBytes(seen, credBytes))) invalid("duplicate credential_id in rotation root")
+    if (seenNonces.some((seen) => equalBytes(seen, nonceBytes))) invalid("duplicate nonce in rotation root")
+    seenCredIds.push(credBytes)
+    seenNonces.push(nonceBytes)
+  }
   return meta
+}
+
+/**
+ * Validate a 2-key `replace` / `revoke` authorize root while tolerating a
+ * malformed/corrupt target copy being replaced or revoked. ONLY the surviving
+ * authorizing copy matching `survivingCredentialId` is strictly validated;
+ * the target copy is discarded completely (zero fields copied).
+ */
+function parseTwoKeyReplaceAuthorizeRoot(
+  raw: string,
+  survivingCredentialId: string,
+): {
+  meta: WrapMeta
+  authorizingCopyIndex: number
+  authorizingCopy: PasskeyPrfCopy
+  discardedTargetCredentialId?: string
+} {
+  const meta = parseWrapMeta(parseJson(raw) as WrapMeta)
+  validateTopLevelRootFields(meta, false, { minCopies: 2, maxCopies: 2 })
+  let authorizingCopyIndex = -1
+  let authorizingCopy: PasskeyPrfCopy | null = null
+  for (let i = 0; i < meta.copies.length; i++) {
+    const validated = tryValidateStrictPasskeyCopy(meta.copies[i])
+    if (validated && validated.credential_id === survivingCredentialId) {
+      authorizingCopyIndex = i
+      authorizingCopy = validated
+      break
+    }
+  }
+  if (authorizingCopyIndex < 0 || !authorizingCopy) {
+    invalid("authorizing factor does not match a valid copy in 2-key root")
+  }
+  const targetRaw = meta.copies[1 - authorizingCopyIndex]
+  const rawTargetCredId = tryExtractTargetCredentialId(targetRaw)
+  const discardedTargetCredentialId =
+    rawTargetCredId && !credentialIdsEqual(rawTargetCredId, survivingCredentialId) ? rawTargetCredId : undefined
+  return {
+    meta,
+    authorizingCopyIndex,
+    authorizingCopy,
+    ...(discardedTargetCredentialId ? { discardedTargetCredentialId } : {}),
+  }
 }
 
 function recordAadName(name: string, field: string | null): string {
@@ -574,41 +744,49 @@ function parseRevokeSampleRecord(raw: unknown): PasskeyRotateRevokeSampleRecord 
 
 export function parsePasskeyRotateAuthorizePayload(value: unknown, location: PasskeyRotateLocation, now = Date.now()): PasskeyRotateAuthorizePayload {
   return checked(() => {
-    const p = exact(value, ["context", "wrapMeta"], ["existingProviderId"])
+    const p = exact(value, ["context", "wrapMeta"], ["existingProviderId", "uiContext"])
     const context = parseContext(p.context, location, PASSKEY_ROTATE_AUTHORIZE_PURPOSE, now) as PasskeyRotateAuthorizeContext
-    if (context.mode === undefined && Object.hasOwn(p, "existingProviderId")) {
-      invalid("existingProviderId is not valid on legacy rotation")
+    if (context.mode === undefined && (Object.hasOwn(p, "existingProviderId") || Object.hasOwn(p, "uiContext"))) {
+      invalid("existingProviderId and uiContext are not valid on legacy rotation")
     }
     const existingProviderId = parseOptionalProviderId(p.existingProviderId)
+    const uiContext = parseOptionalUiContext(p.uiContext)
     const wrapMeta = text(p.wrapMeta, MAX_JSON)
-    const maxCopies = context.mode === "replace" ? 2 : 1
-    const meta = baseRoot(wrapMeta, false, { minCopies: 1, maxCopies })
-    if ((meta.rp_id !== undefined && meta.rp_id !== location.hostname) || rootWrapMetaSha256(wrapMeta) !== context.oldRootSha256) {
-      invalid("old rotation root mismatch")
-    }
-    if (context.mode === "replace" && meta.copies.length === 2) {
+    const rawMeta = parseWrapMeta(parseJson(wrapMeta) as WrapMeta)
+    let meta: WrapMeta
+    if (context.mode === "replace" && rawMeta.copies.length === 2) {
       if (context.factors.length !== 1) invalid("2-key replace requires exactly one authorizing surviving factor")
       const survivingId = context.factors[0].credentialId
-      if (!meta.copies.some((copy) => copy.credential_id === survivingId)) {
-        invalid("authorizing factor does not match any copy in 2-key root")
+      // Tolerate a corrupt/malformed target copy being replaced or revoked:
+      // validate ONLY the surviving authorizing copy strictly.
+      meta = parseTwoKeyReplaceAuthorizeRoot(wrapMeta, survivingId).meta
+    } else {
+      const maxCopies = context.mode === "replace" ? 2 : 1
+      meta = baseRoot(wrapMeta, false, { minCopies: 1, maxCopies })
+      if (!context.factors.some((f) => f.credentialId === meta.copies[0].credential_id)) {
+        invalid("old rotation root mismatch")
       }
-    } else if (!context.factors.some((f) => f.credentialId === meta.copies[0].credential_id)) {
+    }
+    if ((meta.rp_id !== undefined && meta.rp_id !== location.hostname) || rootWrapMetaSha256(wrapMeta) !== context.oldRootSha256) {
       invalid("old rotation root mismatch")
     }
     return {
       context,
       wrapMeta,
       ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+      ...(uiContext !== undefined ? { uiContext } : {}),
     }
   })
 }
 
 export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCreatePayload {
   return checked(() => {
+    // Reject allowLegacyAppleConfirm from the host page: legacy Apple confirmation
+    // is permitted ONLY from an explicit click inside the top-level sandbox window.
     const raw = exact(
       value,
       ["rotationId", "serverNonce", "vaultUserHandle", "authzRegistrationOptions"],
-      ["records", "existingProviderId", "allowLegacyAppleConfirm"],
+      ["records", "existingProviderId", "uiContext"],
     )
     const rotationId = text(raw.rotationId, 128, TOKEN)
     const serverNonce = text(raw.serverNonce, 128, TOKEN)
@@ -616,10 +794,7 @@ export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCr
     handleBytes(vaultUserHandle)
     const authzRegistrationOptions = object(snapshot(raw.authzRegistrationOptions, MAX_JSON))
     const existingProviderId = parseOptionalProviderId(raw.existingProviderId)
-    if (raw.allowLegacyAppleConfirm !== undefined && typeof raw.allowLegacyAppleConfirm !== "boolean") {
-      invalid("allowLegacyAppleConfirm must be a boolean")
-    }
-    const allowLegacyAppleConfirm = raw.allowLegacyAppleConfirm as boolean | undefined
+    const uiContext = parseOptionalUiContext(raw.uiContext)
     const records = raw.records !== undefined ? parseRecordInputList(snapshot(raw.records, MAX_RECORDS_JSON)) : undefined
     return {
       rotationId,
@@ -628,15 +803,19 @@ export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCr
       authzRegistrationOptions,
       ...(records !== undefined ? { records } : {}),
       ...(existingProviderId !== undefined ? { existingProviderId } : {}),
-      ...(allowLegacyAppleConfirm !== undefined ? { allowLegacyAppleConfirm } : {}),
+      ...(uiContext !== undefined ? { uiContext } : {}),
     }
   })
 }
 
 export function parsePasskeyRotateVerifyPayload(value: unknown, location: PasskeyRotateLocation, now = Date.now()): PasskeyRotateVerifyPayload {
   return checked(() => {
-    const p = exact(value, ["context", "stagedNewWrapMeta", "sampleRecord"])
+    const p = exact(value, ["context", "stagedNewWrapMeta", "sampleRecord"], ["uiContext"])
     const context = parseContext(p.context, location, PASSKEY_ROTATE_VERIFY_PURPOSE, now) as PasskeyRotateVerifyContext
+    if (context.mode === undefined && Object.hasOwn(p, "uiContext")) {
+      invalid("uiContext is not valid on legacy rotation")
+    }
+    const uiContext = parseOptionalUiContext(p.uiContext)
     const mode = context.mode
     const stagedNewWrapMeta = text(p.stagedNewWrapMeta, MAX_JSON)
     const minCopies = mode === "add" ? 2 : 1
@@ -661,7 +840,7 @@ export function parsePasskeyRotateVerifyPayload(value: unknown, location: Passke
 
     if (context.protectedCount === 0) {
       if (p.sampleRecord !== null) invalid("sampleRecord must be null when protectedCount is 0")
-      return { context, stagedNewWrapMeta, sampleRecord: null }
+      return { context, stagedNewWrapMeta, sampleRecord: null, ...(uiContext !== undefined ? { uiContext } : {}) }
     }
     if (p.sampleRecord === null) invalid("sampleRecord is required when protectedCount > 0")
     const sampleRecord = parseSampleRecord(p.sampleRecord)
@@ -670,45 +849,66 @@ export function parsePasskeyRotateVerifyPayload(value: unknown, location: Passke
     base64(unpacked.sealed.dek_nonce, 12)
     base64(unpacked.sealed.wrapped_dek, 48)
     const sampleRootHash = rootWrapMetaSha256(unpacked.vmkWrapMeta)
-    const sampleBase = baseRoot(unpacked.vmkWrapMeta, false, { minCopies: 1, maxCopies: mode === undefined ? 1 : 2 })
-
     if (mode === "replace") {
       // In VMK-renewing replace, sampleRecord carries the staged VMK_new-wrapped DEK
       // (either spliced with stagedNewWrapMeta or alongside the old base metadata).
+      // When spliced with oldRootSha256 during corrupt-target repair, tolerate a
+      // corrupt old target slot while keeping stagedNewWrapMeta 100% strict.
+      let sampleBase: WrapMeta
+      if (sampleRootHash === context.newRootSha256) {
+        sampleBase = baseRoot(unpacked.vmkWrapMeta, false, {
+          minCopies: 1,
+          maxCopies: 2,
+          requireEncodedHandle: meta.copies.length === 1,
+        })
+      } else if (sampleRootHash === context.oldRootSha256) {
+        sampleBase = parseWrapMeta(parseJson(unpacked.vmkWrapMeta) as WrapMeta)
+        validateTopLevelRootFields(sampleBase, false, { minCopies: 1, maxCopies: 2 })
+        if (
+          sampleBase.copies.some((rawCopy) => {
+            const valid = tryValidateStrictPasskeyCopy(rawCopy)
+            return valid !== null && valid.credential_id === context.factor.credentialId
+          })
+        ) {
+          invalid("invalid replace rotation sample or root transition")
+        }
+      } else {
+        invalid("invalid replace rotation sample or root transition")
+      }
       if (
-        (sampleRootHash !== context.newRootSha256 && sampleRootHash !== context.oldRootSha256) ||
-        (sampleRootHash === context.oldRootSha256 &&
-          sampleBase.copies.some((copy) => copy.credential_id === context.factor.credentialId)) ||
         (sampleBase.rp_id && sampleBase.rp_id !== location.hostname) ||
         (sampleBase.root_meta && !meta.root_meta) ||
         stableJson(packed.record_meta) !== stableJson(unpacked.recordMetadata)
       ) {
         invalid("invalid replace rotation sample or root transition")
       }
-    } else if (mode === "add") {
-      if (
-        sampleRootHash !== context.oldRootSha256 ||
-        sampleBase.copies.length !== 1 ||
-        (sampleBase.rp_id && sampleBase.rp_id !== location.hostname) ||
-        (sampleBase.root_meta && !meta.root_meta) ||
-        sampleBase.copies[0].credential_id !== meta.copies[0].credential_id ||
-        sampleBase.copies[0].credential_id === context.factor.credentialId ||
-        stableJson(packed.record_meta) !== stableJson(unpacked.recordMetadata)
-      ) {
-        invalid("invalid add rotation sample or root transition")
-      }
     } else {
-      if (
-        sampleRootHash !== context.oldRootSha256 ||
-        (sampleBase.rp_id && sampleBase.rp_id !== location.hostname) ||
-        (sampleBase.root_meta && !meta.root_meta) ||
-        sampleBase.copies[0].credential_id === context.factor.credentialId ||
-        stableJson(packed.record_meta) !== stableJson(unpacked.recordMetadata)
-      ) {
-        invalid("invalid rotation sample or root transition")
+      const sampleBase = baseRoot(unpacked.vmkWrapMeta, false, { minCopies: 1, maxCopies: mode === undefined ? 1 : 2 })
+      if (mode === "add") {
+        if (
+          sampleRootHash !== context.oldRootSha256 ||
+          sampleBase.copies.length !== 1 ||
+          (sampleBase.rp_id && sampleBase.rp_id !== location.hostname) ||
+          (sampleBase.root_meta && !meta.root_meta) ||
+          sampleBase.copies[0].credential_id !== meta.copies[0].credential_id ||
+          sampleBase.copies[0].credential_id === context.factor.credentialId ||
+          stableJson(packed.record_meta) !== stableJson(unpacked.recordMetadata)
+        ) {
+          invalid("invalid add rotation sample or root transition")
+        }
+      } else {
+        if (
+          sampleRootHash !== context.oldRootSha256 ||
+          (sampleBase.rp_id && sampleBase.rp_id !== location.hostname) ||
+          (sampleBase.root_meta && !meta.root_meta) ||
+          sampleBase.copies[0].credential_id === context.factor.credentialId ||
+          stableJson(packed.record_meta) !== stableJson(unpacked.recordMetadata)
+        ) {
+          invalid("invalid rotation sample or root transition")
+        }
       }
     }
-    return { context, stagedNewWrapMeta, sampleRecord }
+    return { context, stagedNewWrapMeta, sampleRecord, ...(uiContext !== undefined ? { uiContext } : {}) }
   })
 }
 
@@ -776,13 +976,30 @@ async function authenticatedMetadata(context: SignedContext, wrapMeta: string, v
 
 // The slot stays reachable during both async transitions, so a reset can wipe
 // custody immediately. A stale continuation must never publish or erase a successor.
+type PendingLegacyAppleCandidate = {
+  attemptId: number
+  rotationId: string
+  serverNonce: string
+  vaultUserHandle: string
+  rpId: string
+  credentialId: string
+  registration: AuthzRegistration
+  prfOutput: Uint8Array
+  prfSalt: Uint8Array
+  records?: PasskeyRotateRecordInput[]
+  provider: PasskeyProviderClassification
+}
+
 type RotationSession = {
   rotationId: string
   mode?: PasskeyRotateMode
   rpId: string
+  oldRpId?: string
   vaultHost: string
   oldWrapMeta: string
-  oldCopies: PasskeyPrfCopy[]
+  oldCopyCount: 1 | 2
+  authorizingCopy: PasskeyPrfCopy
+  discardedTargetCredentialId?: string
   oldCredentialId: string
   authorizingCopyIndex: number
   authorizingCopyNonce: string
@@ -790,11 +1007,17 @@ type RotationSession = {
   authorizingPrfOutput: Uint8Array | null
   existingProviderId: PasskeyProviderId | null
   oldVaultUserHandle?: string
+  oldRootMetaNonce?: string
   oldUserId: string | null
   oldVmk: Uint8Array | null
   existingRootMeta: VaultRootMetadata | null
   protectedCount: number
   phase: "authorizing" | "authorized" | "creating" | "revoking"
+  createAttemptCount: number
+  lastAttemptId: number
+  rejectedCredentialIds: Uint8Array[]
+  pendingCandidate: PendingLegacyAppleCandidate | null
+  madePasskey: boolean
   expiresAtMs: number
   controller: AbortController
   timer?: ReturnType<typeof setTimeout>
@@ -807,16 +1030,39 @@ export function getPasskeyRotateGeneration(): number {
   return generation
 }
 
-function destroy(session: RotationSession, reason: string): void {
+function wipePendingCandidate(session: RotationSession): void {
+  const pending = session.pendingCandidate
+  if (!pending) return
+  session.pendingCandidate = null
+  pending.prfOutput.fill(0)
+  pending.prfSalt.fill(0)
+}
+
+function recordRejectedCredentialId(session: RotationSession, credentialId: string): void {
+  session.madePasskey = true
+  try {
+    const bytes = base64ToBytes(credentialId)
+    if (bytes.length === 0) return
+    if (session.rejectedCredentialIds.some((seen) => equalBytes(seen, bytes))) return
+    session.rejectedCredentialIds.push(bytes)
+  } catch {
+    // Ignore malformed credential IDs on error paths.
+  }
+}
+
+function destroy(session: RotationSession, reason: string, abortCode = "authorization_cancelled"): void {
   if (active === session) active = null
   clearTimeout(session.timer)
+  wipePendingCandidate(session)
   session.oldVmk?.fill(0)
   session.oldVmk = null
   session.authorizingPrfOutput?.fill(0)
   session.authorizingPrfOutput = null
   session.oldPrfSalt?.fill(0)
   session.oldPrfSalt = null
-  session.controller.abort(new RpcError("authorization_cancelled", reason, true))
+  for (const id of session.rejectedCredentialIds) id.fill(0)
+  session.rejectedCredentialIds = []
+  session.controller.abort(new RpcError(abortCode, reason, true))
 }
 
 export function cancelPasskeyRotateSession(reason = "passkey rotation cancelled"): void {
@@ -877,10 +1123,47 @@ export function getActivePasskeyRotateMode(rotationId: string, now?: number): Pa
  */
 export function getActivePasskeyRotatePrfSalt(rotationId: string, now?: number): string | undefined {
   const session = authorized(rotationId, now)
-  if ((session.mode === "add" || (session.mode === "replace" && session.oldCopies.length === 2)) && session.oldPrfSalt) {
+  if ((session.mode === "add" || (session.mode === "replace" && session.oldCopyCount === 2)) && session.oldPrfSalt) {
     return bytesToBase64(session.oldPrfSalt)
   }
   return undefined
+}
+
+export function getActivePasskeyRotateCreateSessionInfo(rotationId: string, now = Date.now()): {
+  mode?: PasskeyRotateMode
+  oldCopyCount: 1 | 2
+  existingProviderId: PasskeyProviderId | null
+  vaultHost: string
+  expiresAtMs: number
+  prfSalt?: string
+  retriesRemaining: number
+  rejectedCredentialIds: Uint8Array[]
+} {
+  const session = authorized(rotationId, now)
+  const prfSalt =
+    (session.mode === "add" || (session.mode === "replace" && session.oldCopyCount === 2)) && session.oldPrfSalt
+      ? bytesToBase64(session.oldPrfSalt)
+      : undefined
+  return {
+    ...(session.mode !== undefined ? { mode: session.mode } : {}),
+    oldCopyCount: session.oldCopyCount,
+    existingProviderId: session.existingProviderId,
+    vaultHost: session.vaultHost,
+    expiresAtMs: session.expiresAtMs,
+    ...(prfSalt !== undefined ? { prfSalt } : {}),
+    retriesRemaining: Math.max(0, PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS - session.createAttemptCount),
+    rejectedCredentialIds: session.rejectedCredentialIds.map((id) => new Uint8Array(id)),
+  }
+}
+
+export function getActivePasskeyRotateRejectedCredentialIds(rotationId: string, now?: number): Uint8Array[] {
+  const session = authorized(rotationId, now)
+  return session.rejectedCredentialIds.map((id) => new Uint8Array(id))
+}
+
+export function didActivePasskeyRotateMakePasskey(rotationId: string): boolean {
+  if (!active || active.rotationId !== rotationId) return false
+  return active.madePasskey || active.rejectedCredentialIds.length > 0 || active.pendingCandidate !== null
 }
 
 function distinctHandle(session: RotationSession, handle: string): void {
@@ -914,12 +1197,8 @@ function decodeDescriptorCredentialId(value: unknown): Uint8Array {
 export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCreatePayload, now?: number): void {
   const session = authorized(payload.rotationId, now)
   if (session.mode === undefined) {
-    if (
-      payload.records !== undefined ||
-      payload.existingProviderId !== undefined ||
-      payload.allowLegacyAppleConfirm !== undefined
-    ) {
-      invalid("legacy rotation does not accept records, existingProviderId, or allowLegacyAppleConfirm")
+    if (payload.records !== undefined || payload.existingProviderId !== undefined) {
+      invalid("legacy rotation does not accept records or existingProviderId")
     }
   }
   if (session.mode !== "replace" && payload.records !== undefined) {
@@ -932,7 +1211,7 @@ export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCr
   ) {
     invalid("existingProviderId mismatch between authorize and create")
   }
-  const retainsVaultUserHandle = session.mode === "add" || (session.mode === "replace" && session.oldCopies.length === 2)
+  const retainsVaultUserHandle = session.mode === "add" || (session.mode === "replace" && session.oldCopyCount === 2)
   if (!retainsVaultUserHandle) {
     distinctHandle(session, payload.vaultUserHandle)
   } else if (!session.oldVaultUserHandle) {
@@ -941,7 +1220,7 @@ export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCr
   const options = payload.authzRegistrationOptions
   const webauthn = Object.hasOwn(options, "webauthn") ? object(options.webauthn) : options
   distinctHandle(session, text(object(webauthn.user).id, 88))
-  if (session.mode === "add" || (session.mode === "replace" && session.oldCopies.length === 2)) {
+  if (session.mode === "add" || (session.mode === "replace" && session.oldCopyCount === 2)) {
     const exclude = webauthn.excludeCredentials
     if (!Array.isArray(exclude) || exclude.length !== 1) {
       invalid("excludeCredentials must contain strictly the single surviving/existing credential")
@@ -955,11 +1234,113 @@ export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCr
     if (!equalBytes(excludedBytes, expectedBytes)) {
       invalid("excludeCredentials id must match the surviving/existing credential")
     }
-  } else if (session.mode === "replace" && session.oldCopies.length === 1) {
+  } else if (session.mode === "replace" && session.oldCopyCount === 1) {
     const exclude = webauthn.excludeCredentials
     if (exclude !== undefined && (!Array.isArray(exclude) || exclude.length !== 0)) {
       invalid("1-key replace must not exclude existing credentials")
     }
+  }
+}
+
+/**
+ * Synchronously claim a Step-2 create attempt BEFORE any await, preventing
+ * concurrent create races (Condition #1). Drops & zeroes any standing
+ * pendingCandidate before doing anything else (Condition #3).
+ */
+export function beginPasskeyRotateCreateAttempt(
+  payload: PasskeyRotateCreatePayload,
+  now = Date.now(),
+): {
+  attemptId: number
+  retriesRemaining: number
+  rejectedCredentialIds: Uint8Array[]
+} {
+  if (active && active.rotationId === payload.rotationId && active.phase === "creating") {
+    throw new PasskeyRotateConcurrentCreateError()
+  }
+  const session = authorized(payload.rotationId, now)
+  if (session.pendingCandidate) {
+    recordRejectedCredentialId(session, session.pendingCandidate.credentialId)
+    wipePendingCandidate(session)
+  }
+  assertReplacementPasskeyCreationAllowed(payload, now)
+  if (session.createAttemptCount >= PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS) {
+    destroy(session, "passkey rotation max retries reached")
+    throw new RpcError("passkey_rotate_retries_exhausted", "maximum passkey creation attempts reached")
+  }
+  session.phase = "creating"
+  session.createAttemptCount += 1
+  session.lastAttemptId += 1
+  return {
+    attemptId: session.lastAttemptId,
+    retriesRemaining: PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS - session.createAttemptCount,
+    rejectedCredentialIds: session.rejectedCredentialIds.map((id) => new Uint8Array(id)),
+  }
+}
+
+/**
+ * Release a claimed Step-2 create attempt on a retryable refusal (closed
+ * allowlist, max 5 tries, unchanged original TTL). Any non-allowlisted error
+ * or exhausted retry count destroys the session immediately.
+ */
+export function releasePasskeyRotateCreateAttemptForRefusal(input: {
+  rotationId: string
+  attemptId: number
+  code: string
+  rejectedCredentialId?: string
+  fromInvalidState?: boolean
+  now?: number
+}): {
+  keptAlive: boolean
+  attemptId: number
+  retriesRemaining: number
+  rejectedCredentialIds: Uint8Array[]
+  restartRequired: boolean
+} {
+  const now = input.now ?? Date.now()
+  const session = active
+  if (!session || session.rotationId !== input.rotationId || session.phase !== "creating" || session.lastAttemptId !== input.attemptId) {
+    throw new RpcError("rotation_session_invalid", "no matching in-progress rotation create attempt", true)
+  }
+  assertCurrent(session, now)
+  // passkey_same_store_blocked (WebAuthn InvalidStateError) failed BEFORE any
+  // passkey was created, so it carries NO credentialId and never mutates rejectedCredentialIds.
+  if (input.code !== "passkey_same_store_blocked" && input.rejectedCredentialId) {
+    recordRejectedCredentialId(session, input.rejectedCredentialId)
+  }
+  const retriesRemaining = Math.max(0, PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS - session.createAttemptCount)
+  if (isRetryablePasskeyRotateCreateCode(input.code) && retriesRemaining > 0) {
+    session.phase = "authorized"
+    return {
+      keptAlive: true,
+      attemptId: input.attemptId,
+      retriesRemaining,
+      rejectedCredentialIds: session.rejectedCredentialIds.map((id) => new Uint8Array(id)),
+      restartRequired: false,
+    }
+  }
+  destroy(session, "passkey rotation create failed")
+  return {
+    keptAlive: false,
+    attemptId: input.attemptId,
+    retriesRemaining: 0,
+    rejectedCredentialIds: [],
+    restartRequired: false,
+  }
+}
+
+/**
+ * Release an in-flight Step-2 create so halfway `revoke` can proceed cleanly
+ * on the same rotation session without destroying custody. Always wipes any
+ * standing `pendingCandidate` immediately.
+ */
+export function releasePasskeyRotateCreateForRevoke(rotationId: string, now = Date.now()): void {
+  const session = active
+  if (!session || session.rotationId !== rotationId) return
+  wipePendingCandidate(session)
+  if (session.phase === "creating") {
+    assertCurrent(session, now)
+    session.phase = "authorized"
   }
 }
 
@@ -982,25 +1363,37 @@ export async function beginAuthorizedRotationSession(
     sandboxLocation(input.context),
     now,
   )
-  const meta = parseWrapMeta(wrapMeta)
+  const rawMeta = parseWrapMeta(parseJson(wrapMeta) as WrapMeta)
+  const oldCopyCount = rawMeta.copies.length as 1 | 2
+  let meta: WrapMeta
   let authorizingCopyIndex = 0
-  if (context.mode === "replace" && meta.copies.length === 2) {
+  let authorizingCopy: PasskeyPrfCopy
+  let discardedTargetCredentialId: string | undefined
+  if (context.mode === "replace" && oldCopyCount === 2) {
     const targetCredId = context.factors[0].credentialId
-    authorizingCopyIndex = meta.copies.findIndex((copy) => copy.credential_id === targetCredId)
-    if (authorizingCopyIndex < 0) invalid("authorizing factor not found in 2-key root")
+    const parsedTwoKey = parseTwoKeyReplaceAuthorizeRoot(wrapMeta, targetCredId)
+    meta = parsedTwoKey.meta
+    authorizingCopyIndex = parsedTwoKey.authorizingCopyIndex
+    authorizingCopy = parsedTwoKey.authorizingCopy
+    discardedTargetCredentialId = parsedTwoKey.discardedTargetCredentialId
+  } else {
+    meta = rawMeta
+    authorizingCopy = validateStrictPasskeyCopy(meta.copies[0]).copy
   }
-  const authorizingCopy = meta.copies[authorizingCopyIndex]
   const oldCredentialId = authorizingCopy.credential_id!
   const assertion = validateAssertion(input.assertion, context, oldCredentialId)
-  const needsSharedSaltAndPrf = context.mode === "add" || (context.mode === "replace" && meta.copies.length === 2)
+  const needsSharedSaltAndPrf = context.mode === "add" || (context.mode === "replace" && oldCopyCount === 2)
 
   const session: RotationSession = {
     rotationId: context.rotationId,
     ...(context.mode !== undefined ? { mode: context.mode } : {}),
     rpId: context.rpId,
+    ...(meta.rp_id !== undefined ? { oldRpId: meta.rp_id } : {}),
     vaultHost: context.vaultHost,
     oldWrapMeta: wrapMeta,
-    oldCopies: meta.copies.map((copy) => ({ ...copy })),
+    oldCopyCount,
+    authorizingCopy: { ...authorizingCopy },
+    ...(discardedTargetCredentialId ? { discardedTargetCredentialId } : {}),
     oldCredentialId,
     authorizingCopyIndex,
     authorizingCopyNonce: authorizingCopy.nonce,
@@ -1008,11 +1401,17 @@ export async function beginAuthorizedRotationSession(
     authorizingPrfOutput: needsSharedSaltAndPrf ? new Uint8Array(input.prfOutput) : null,
     existingProviderId: existingProviderId ?? null,
     oldVaultUserHandle: meta.vault_user_handle,
+    ...(meta.root_meta ? { oldRootMetaNonce: meta.root_meta.nonce } : {}),
     oldUserId: assertion.response.userHandle as string | null,
     oldVmk: null,
     existingRootMeta: null,
     protectedCount: context.protectedCount,
     phase: "authorizing",
+    createAttemptCount: 0,
+    lastAttemptId: 0,
+    rejectedCredentialIds: [],
+    pendingCandidate: null,
+    madePasskey: false,
     controller: new AbortController(),
     expiresAtMs: Math.min(now + PASSKEY_ROTATE_SESSION_TTL_MS, Date.parse(context.expiresAt)),
   }
@@ -1023,7 +1422,10 @@ export async function beginAuthorizedRotationSession(
   if (previous) destroy(previous, "rotation superseded")
   try {
     assertCurrent(session, input.now)
-    session.timer = setTimeout(() => destroy(session, "passkey rotation expired"), session.expiresAtMs - (input.now ?? Date.now()))
+    session.timer = setTimeout(
+      () => destroy(session, "passkey rotation expired", "passkey_rotate_expired"),
+      session.expiresAtMs - (input.now ?? Date.now()),
+    )
     const vmk = await unwrapVmk(wrapMeta, { kind: "passkey", prfOutput, prfSalt: input.prfSalt, ...serializedAssertionFactor(assertion) })
     session.oldVmk = vmk
     assertCurrent(session, input.now)
@@ -1081,6 +1483,8 @@ type ReplacementInput = Omit<PasskeyRotateCreatePayload, "authzRegistrationOptio
   rpId: string
   createdCredential: { credentialId: string }
   createdRegistration?: AuthzRegistration
+  /** Supplied when the caller already claimed the attempt synchronously via beginPasskeyRotateCreateAttempt. */
+  claimedAttemptId?: number
 }
 
 export type ReplacementCreationResult = {
@@ -1090,6 +1494,12 @@ export type ReplacementCreationResult = {
   rewrappedRecords?: PasskeyRotateRewrappedRecord[]
   rewrappedDigest?: string
   provider?: PasskeyProviderClassification
+  confirmLegacyNotApple?: true
+}
+
+export type LegacyAppleConfirmResult = ReplacementCreationResult & {
+  registration: AuthzRegistration
+  confirmLegacyNotApple: true
 }
 
 function inspectBoundRegistration(registration: AuthzRegistration, credentialId: string): PasskeyProviderClassification {
@@ -1103,79 +1513,29 @@ function inspectBoundRegistration(registration: AuthzRegistration, credentialId:
   return inspectAttestationRegistration(registration)
 }
 
-/** Tap 2 consumes the slot and the supplied PRF output, including on failure. */
-export async function completeReplacementPasskeyCreation(input: ReplacementInput): Promise<ReplacementCreationResult> {
-  const { rotationId, serverNonce, vaultUserHandle, rpId, prfOutput, prfSalt, now } = input
-  // Consume the available slot on *any* attempted completion, even a wrong ID.
-  // A concurrent duplicate cannot take ownership away from the original claimant.
-  const claimed = active?.phase === "authorized" ? active : null
+async function wrapAndFinalizeExplicitCandidate(input: {
+  session: RotationSession
+  rotationId: string
+  serverNonce: string
+  vaultUserHandle: string
+  rpId: string
+  credentialId: string
+  prfOutput: Uint8Array
+  prfSalt: Uint8Array
+  records?: PasskeyRotateRecordInput[]
+  provider: PasskeyProviderClassification
+  now?: number
+}): Promise<ReplacementCreationResult> {
+  const { session, rotationId, serverNonce, vaultUserHandle, rpId, credentialId, prfOutput, prfSalt, provider, now } = input
+  const oldVmk = session.oldVmk!
   let temporary: Uint8Array | undefined
   let temporary2: Uint8Array | undefined
   let vmkNew: Uint8Array | undefined
   try {
-    const session = authorized(rotationId, now)
-    session.phase = "creating"
-    const oldVmk = session.oldVmk!
-    text(serverNonce, 128, TOKEN)
-    const credentialId = input.createdCredential.credentialId
-    checked(() => base64(credentialId, 1, 1023))
-    if (rpId !== session.rpId) invalid("replacement RP mismatch")
-    if (session.oldCopies.some((copy) => copy.credential_id !== undefined && credentialIdsEqual(copy.credential_id, credentialId))) {
-      invalid("replacement credential matches an existing credential")
-    }
-
-    if (
-      session.existingProviderId !== null &&
-      input.existingProviderId !== undefined &&
-      input.existingProviderId !== session.existingProviderId
-    ) {
-      invalid("existingProviderId mismatch between authorize and create")
-    }
-    const effectiveExistingProviderId = input.existingProviderId ?? session.existingProviderId
-
-    // --- Path A: Legacy 1-key rotation (mode === undefined) ---
-    if (session.mode === undefined) {
-      if (
-        input.records !== undefined ||
-        input.existingProviderId !== undefined ||
-        input.allowLegacyAppleConfirm !== undefined
-      ) {
-        invalid("legacy rotation does not accept records, existingProviderId, or allowLegacyAppleConfirm")
-      }
-      distinctHandle(session, vaultUserHandle)
-      const metadata = session.existingRootMeta
-      const factor = { kind: "passkey" as const, prfOutput, prfSalt, credentialId }
-      const base = await buildWrapMeta(oldVmk, [factor])
-      assertCurrent(session, now)
-      let newWrapMeta = withWrapMetaMetadata(base, { rpId, vaultUserHandle })
-      if (metadata) {
-        const box = await protectRootMetadata(oldVmk, metadata, newWrapMeta)
-        assertCurrent(session, now)
-        newWrapMeta = withRootMetadata(newWrapMeta, box)
-        const reopened = await openRootMetadata(newWrapMeta, oldVmk)
-        assertCurrent(session, now)
-        if (stableJson(reopened) !== stableJson(metadata)) invalid("replacement metadata did not authenticate")
-      }
-      temporary = await unwrapVmk(newWrapMeta, factor)
-      assertCurrent(session, now)
-      if (!equalBytes(temporary, oldVmk)) invalid("replacement VMK did not authenticate")
-      temporary.fill(0)
-      temporary = undefined
-      const tag1 = await computePasskeyRotateProofTag(oldVmk, { rotationId, serverNonce, newWrapMeta })
-      assertCurrent(session, now)
-      return { rotationId, newWrapMeta, tag1 }
-    }
-
-    // Explicit mode ("add" | "replace") MUST supply createdRegistration so
-    // AAGUID / provider-independence checks can never be skipped.
-    if (!input.createdRegistration) {
-      throw new RpcError("authorization_result_invalid", "createdRegistration is required for explicit passkey rotation")
-    }
-
-    // --- Path B: Mode "add" (1 -> 2, VMK unchanged) ---
+    // --- Mode "add" (1 -> 2, VMK unchanged) ---
     if (session.mode === "add") {
       if (input.records !== undefined) invalid("add mode does not accept records")
-      if (!session.oldPrfSalt || !session.authorizingPrfOutput || session.oldCopies.length !== 1) {
+      if (!session.oldPrfSalt || !session.authorizingPrfOutput || session.oldCopyCount !== 1) {
         invalid("add session state is incomplete")
       }
       if (prfSalt.length !== 32 || !equalBytes(prfSalt, session.oldPrfSalt)) {
@@ -1184,12 +1544,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       if (equalBytes(prfOutput, session.authorizingPrfOutput)) {
         throw new RpcError("passkey_same_store", "second passkey returned identical PRF output")
       }
-      const provider = assertIndependentPasskeyStore(
-        effectiveExistingProviderId,
-        inspectBoundRegistration(input.createdRegistration, credentialId),
-        { allowLegacyAppleConfirm: input.allowLegacyAppleConfirm === true },
-      )
-      const copy0 = { ...session.oldCopies[0] }
+      const copy0 = { ...session.authorizingCopy }
       const copy0Nonce = base64ToBytes(copy0.nonce)
       const copy1 = await buildPasskeyCopy(
         oldVmk,
@@ -1202,14 +1557,15 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       if (!session.oldVaultUserHandle) distinctHandle(session, retainedHandle)
       let newWrapMeta = withWrapMetaMetadata(base, { rpId, vaultUserHandle: retainedHandle })
       if (session.existingRootMeta) {
-        const box = await protectRootMetadata(oldVmk, session.existingRootMeta, newWrapMeta)
+        const box = await protectRootMetadata(oldVmk, session.existingRootMeta, newWrapMeta, {
+          forbiddenNonces: session.oldRootMetaNonce ? [base64ToBytes(session.oldRootMetaNonce)] : undefined,
+        })
         assertCurrent(session, now)
         newWrapMeta = withRootMetadata(newWrapMeta, box)
         const reopened = await openRootMetadata(newWrapMeta, oldVmk)
         assertCurrent(session, now)
         if (stableJson(reopened) !== stableJson(session.existingRootMeta)) invalid("add metadata did not authenticate")
       }
-      // Self-test unwrap BOTH copies against VMK before wiping authorizingPrfOutput.
       temporary = await unwrapVmk(newWrapMeta, {
         kind: "passkey",
         prfOutput: session.authorizingPrfOutput,
@@ -1241,11 +1597,11 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
         rotationId,
         newWrapMeta,
         tag1,
-        ...(provider ? { provider } : {}),
+        provider,
       }
     }
 
-    // --- Path C: Mode "replace" (1 -> 1 or 2 -> 2, VMK-renewing) ---
+    // --- Mode "replace" (1 -> 1 or 2 -> 2, VMK-renewing) ---
     const parsedRecords = input.records !== undefined ? parseRecordInputList(input.records) : []
     vmkNew = newVmk()
     if (equalBytes(vmkNew, oldVmk)) {
@@ -1254,8 +1610,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
     }
     if (equalBytes(vmkNew, oldVmk)) invalid("fresh VMK collided with old VMK")
 
-    const isTwoKey = session.oldCopies.length === 2
-    let provider: PasskeyProviderClassification
+    const isTwoKey = session.oldCopyCount === 2
     let base: string
     let nextVaultUserHandle: string
 
@@ -1269,11 +1624,6 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       if (equalBytes(prfOutput, session.authorizingPrfOutput)) {
         throw new RpcError("passkey_same_store", "replacement passkey returned identical PRF output to surviving passkey")
       }
-      provider = assertIndependentPasskeyStore(
-        effectiveExistingProviderId,
-        inspectBoundRegistration(input.createdRegistration, credentialId),
-        { allowLegacyAppleConfirm: input.allowLegacyAppleConfirm === true },
-      )
       const oldSurvivingNonce = base64ToBytes(session.authorizingCopyNonce)
       const copySurvivingNew = await buildPasskeyCopy(
         vmkNew,
@@ -1301,11 +1651,10 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       if (!session.oldVaultUserHandle) distinctHandle(session, nextVaultUserHandle)
     } else {
       distinctHandle(session, vaultUserHandle)
-      const oldSalt = base64ToBytes(session.oldCopies[0].prf_salt)
+      const oldSalt = base64ToBytes(session.authorizingCopy.prf_salt)
       if (prfSalt.length !== 32 || equalBytes(prfSalt, oldSalt)) {
         invalid("1-key replace requires a fresh 32-byte prf_salt")
       }
-      provider = inspectBoundRegistration(input.createdRegistration, credentialId)
       base = await buildWrapMeta(vmkNew, [{ kind: "passkey", prfOutput, prfSalt, credentialId }])
       assertCurrent(session, now)
       nextVaultUserHandle = vaultUserHandle
@@ -1313,7 +1662,9 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
 
     let newWrapMeta = withWrapMetaMetadata(base, { rpId, vaultUserHandle: nextVaultUserHandle })
     if (session.existingRootMeta) {
-      const box = await protectRootMetadata(vmkNew, session.existingRootMeta, newWrapMeta)
+      const box = await protectRootMetadata(vmkNew, session.existingRootMeta, newWrapMeta, {
+        forbiddenNonces: session.oldRootMetaNonce ? [base64ToBytes(session.oldRootMetaNonce)] : undefined,
+      })
       assertCurrent(session, now)
       newWrapMeta = withRootMetadata(newWrapMeta, box)
       const reopened = await openRootMetadata(newWrapMeta, vmkNew)
@@ -1364,14 +1715,296 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       rewrappedRecords,
       rewrappedDigest,
       tag1,
-      ...(provider ? { provider } : {}),
+      provider,
     }
   } finally {
-    if (claimed) destroy(claimed, "rotation creation finished")
     vmkNew?.fill(0)
     temporary?.fill(0)
     temporary2?.fill(0)
-    prfOutput.fill(0)
+  }
+}
+
+/**
+ * Tap 2 completion. Claims the session synchronously BEFORE any await.
+ * On allowlisted retryable refusals (`passkey_same_store_apple`,
+ * `passkey_same_store`, `passkey_legacy_apple_unconfirmed`), keeps the session
+ * alive on Step 2 (max 5 tries, unchanged original TTL) while wiping rejected
+ * PRF bytes immediately (or parking `pendingCandidate` in volatile session RAM
+ * for `passkey_legacy_apple_unconfirmed`, wiped on every exit path via destroy()).
+ * On ANY other failure, destroys the session immediately and wipes PRF bytes.
+ */
+export async function completeReplacementPasskeyCreation(input: ReplacementInput): Promise<ReplacementCreationResult> {
+  const { rotationId, serverNonce, vaultUserHandle, rpId, prfOutput, prfSalt, now } = input
+  // If an authorized session is waiting (not already creating), a wrong-ID probe
+  // still destroys it; an already-creating session is never disturbed by a concurrent call.
+  const claimedAuthorized = input.claimedAttemptId === undefined && active?.phase === "authorized" ? active : null
+  let session: RotationSession | null = null
+  let currentAttemptId = 0
+  let keepSessionAlive = false
+  let parkedPendingCandidate = false
+  let temporary: Uint8Array | undefined
+  try {
+    // 1. Synchronous claim-first before any await (Condition #1).
+    if (input.claimedAttemptId !== undefined) {
+      const current = active
+      if (
+        !current ||
+        current.rotationId !== rotationId ||
+        current.phase !== "creating" ||
+        current.lastAttemptId !== input.claimedAttemptId
+      ) {
+        throw new RpcError("rotation_session_invalid", "no matching in-progress rotation create attempt", true)
+      }
+      assertCurrent(current, now)
+      session = current
+      currentAttemptId = input.claimedAttemptId
+    } else {
+      if (active && active.rotationId === rotationId && active.phase === "creating") {
+        throw new PasskeyRotateConcurrentCreateError()
+      }
+      const current = authorized(rotationId, now)
+      if (current.pendingCandidate) {
+        recordRejectedCredentialId(current, current.pendingCandidate.credentialId)
+        wipePendingCandidate(current)
+      }
+      if (current.createAttemptCount >= PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS) {
+        destroy(current, "passkey rotation max retries reached")
+        throw new RpcError("passkey_rotate_retries_exhausted", "maximum passkey creation attempts reached")
+      }
+      current.phase = "creating"
+      current.createAttemptCount += 1
+      current.lastAttemptId += 1
+      session = current
+      currentAttemptId = current.lastAttemptId
+    }
+
+    const oldVmk = session.oldVmk!
+    text(serverNonce, 128, TOKEN)
+    const credentialId = input.createdCredential.credentialId
+    checked(() => base64(credentialId, 1, 1023))
+    if (rpId !== session.rpId) invalid("replacement RP mismatch")
+    if (
+      credentialIdsEqual(session.oldCredentialId, credentialId) ||
+      (session.discardedTargetCredentialId !== undefined &&
+        credentialIdsEqual(session.discardedTargetCredentialId, credentialId))
+    ) {
+      invalid("replacement credential matches an existing credential")
+    }
+
+    if (
+      session.existingProviderId !== null &&
+      input.existingProviderId !== undefined &&
+      input.existingProviderId !== session.existingProviderId
+    ) {
+      invalid("existingProviderId mismatch between authorize and create")
+    }
+    const effectiveExistingProviderId = input.existingProviderId ?? session.existingProviderId
+
+    // --- Path A: Legacy 1-key rotation (mode === undefined) ---
+    if (session.mode === undefined) {
+      if (input.records !== undefined || input.existingProviderId !== undefined) {
+        invalid("legacy rotation does not accept records or existingProviderId")
+      }
+      distinctHandle(session, vaultUserHandle)
+      const metadata = session.existingRootMeta
+      const factor = { kind: "passkey" as const, prfOutput, prfSalt, credentialId }
+      const base = await buildWrapMeta(oldVmk, [factor])
+      assertCurrent(session, now)
+      let newWrapMeta = withWrapMetaMetadata(base, { rpId, vaultUserHandle })
+      if (metadata) {
+        const box = await protectRootMetadata(oldVmk, metadata, newWrapMeta, {
+          forbiddenNonces: session.oldRootMetaNonce ? [base64ToBytes(session.oldRootMetaNonce)] : undefined,
+        })
+        assertCurrent(session, now)
+        newWrapMeta = withRootMetadata(newWrapMeta, box)
+        const reopened = await openRootMetadata(newWrapMeta, oldVmk)
+        assertCurrent(session, now)
+        if (stableJson(reopened) !== stableJson(metadata)) invalid("replacement metadata did not authenticate")
+      }
+      temporary = await unwrapVmk(newWrapMeta, factor)
+      assertCurrent(session, now)
+      if (!equalBytes(temporary, oldVmk)) invalid("replacement VMK did not authenticate")
+      temporary.fill(0)
+      temporary = undefined
+      const tag1 = await computePasskeyRotateProofTag(oldVmk, { rotationId, serverNonce, newWrapMeta })
+      assertCurrent(session, now)
+      return { rotationId, newWrapMeta, tag1 }
+    }
+
+    // Explicit mode ("add" | "replace") MUST supply createdRegistration so
+    // AAGUID / provider-independence checks can never be skipped.
+    if (!input.createdRegistration) {
+      throw new RpcError("authorization_result_invalid", "createdRegistration is required for explicit passkey rotation")
+    }
+
+    const isTwoKeyFlow = session.mode === "add" || (session.mode === "replace" && session.oldCopyCount === 2)
+    if (session.mode === "add") {
+      if (input.records !== undefined) invalid("add mode does not accept records")
+      if (!session.oldPrfSalt || !session.authorizingPrfOutput || session.oldCopyCount !== 1) {
+        invalid("add session state is incomplete")
+      }
+      if (prfSalt.length !== 32 || !equalBytes(prfSalt, session.oldPrfSalt)) {
+        invalid("add passkey must use the existing shared prf_salt")
+      }
+    } else if (isTwoKeyFlow) {
+      if (!session.oldPrfSalt || !session.authorizingPrfOutput) {
+        invalid("2-key replace session state is incomplete")
+      }
+      if (prfSalt.length !== 32 || !equalBytes(prfSalt, session.oldPrfSalt)) {
+        invalid("2-key replace must keep the existing shared prf_salt")
+      }
+    }
+
+    const inspected = inspectBoundRegistration(input.createdRegistration, credentialId)
+
+    // For 2-key flows ("add" and 2-key "replace"), check identical PRF & store independence.
+    let provider: PasskeyProviderClassification = inspected
+    if (isTwoKeyFlow) {
+      if (equalBytes(prfOutput, session.authorizingPrfOutput!)) {
+        recordRejectedCredentialId(session, credentialId)
+        if (session.createAttemptCount < PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS) {
+          session.phase = "authorized"
+          keepSessionAlive = true
+        }
+        throw new RpcError("passkey_same_store", "second passkey returned identical PRF output")
+      }
+      try {
+        // Never accept host-side allowLegacyAppleConfirm here: legacy Apple confirmation
+        // requires an explicit top-level sandbox window click via confirmPendingLegacyApplePasskeyCreation.
+        provider = assertIndependentPasskeyStore(effectiveExistingProviderId, inspected, {
+          allowLegacyAppleConfirm: false,
+        })
+      } catch (error) {
+        if (error instanceof RpcError && error.code === "passkey_legacy_apple_unconfirmed") {
+          assertCurrent(session, now)
+          // Option A: park candidate directly inside the active session (taking ownership
+          // of prfOutput Uint8Array without copying so destroy()/retry/revoke/confirm
+          // zeroes the exact byte buffer in place).
+          session.madePasskey = true
+          session.pendingCandidate = {
+            attemptId: currentAttemptId,
+            rotationId,
+            serverNonce,
+            vaultUserHandle,
+            rpId,
+            credentialId,
+            registration: input.createdRegistration,
+            prfOutput,
+            prfSalt: new Uint8Array(prfSalt),
+            ...(input.records !== undefined ? { records: parseRecordInputList(input.records) } : {}),
+            provider: inspected,
+          }
+          session.phase = "authorized"
+          keepSessionAlive = true
+          parkedPendingCandidate = true
+          throw new PasskeyRotateLegacyAppleUnconfirmedError(currentAttemptId)
+        }
+        if (error instanceof RpcError && (error.code === "passkey_same_store_apple" || error.code === "passkey_same_store")) {
+          recordRejectedCredentialId(session, credentialId)
+          if (session.createAttemptCount < PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS) {
+            session.phase = "authorized"
+            keepSessionAlive = true
+          }
+        }
+        throw error
+      }
+    }
+
+    return await wrapAndFinalizeExplicitCandidate({
+      session,
+      rotationId,
+      serverNonce,
+      vaultUserHandle,
+      rpId,
+      credentialId,
+      prfOutput,
+      prfSalt,
+      ...(input.records !== undefined ? { records: input.records } : {}),
+      provider,
+      now,
+    })
+  } finally {
+    const toDestroy = session ?? claimedAuthorized
+    if (toDestroy && !keepSessionAlive) {
+      destroy(toDestroy, "rotation creation finished")
+    }
+    temporary?.fill(0)
+    if (!parkedPendingCandidate) {
+      prfOutput.fill(0)
+    }
+  }
+}
+
+/**
+ * Confirm a parked `passkey_legacy_apple_unconfirmed` candidate from an
+ * explicit user click inside the top-level sandbox window ONLY.
+ *
+ * Security scope note: this guards against human mistake when a legacy Key #1
+ * has no recorded place (not against a hostile host page, since
+ * `existingProviderId` is supplied by the host).
+ *
+ * Returns `null` (strict no-op) if `attemptId` is stale. Consumes and wipes
+ * `pendingCandidate` on BOTH success and failure.
+ */
+export async function confirmPendingLegacyApplePasskeyCreation(input: {
+  rotationId: string
+  attemptId: number
+  confirmedInTopLevelWindow: boolean
+  now?: number
+}): Promise<LegacyAppleConfirmResult | null> {
+  if (input.confirmedInTopLevelWindow !== true) {
+    throw new RpcError(
+      "authorization_result_invalid",
+      "legacy apple confirmation is only permitted inside the top-level sandbox window",
+    )
+  }
+  const now = input.now ?? Date.now()
+  if (active && active.rotationId === input.rotationId && active.phase === "creating") {
+    throw new PasskeyRotateConcurrentCreateError()
+  }
+  const session = authorized(input.rotationId, now)
+  const pending = session.pendingCandidate
+  if (!pending) {
+    return null
+  }
+  // Stale attemptId click is a strict no-op (Condition #6 / Deputy #4).
+  if (pending.attemptId !== input.attemptId) {
+    return null
+  }
+  // Detach & claim synchronously BEFORE any await (single-use; Conditions #1 & #3).
+  session.pendingCandidate = null
+  session.phase = "creating"
+  try {
+    assertCurrent(session, now)
+    if (
+      credentialIdsEqual(session.oldCredentialId, pending.credentialId) ||
+      (session.discardedTargetCredentialId !== undefined &&
+        credentialIdsEqual(session.discardedTargetCredentialId, pending.credentialId))
+    ) {
+      invalid("replacement credential matches an existing credential")
+    }
+    const result = await wrapAndFinalizeExplicitCandidate({
+      session,
+      rotationId: pending.rotationId,
+      serverNonce: pending.serverNonce,
+      vaultUserHandle: pending.vaultUserHandle,
+      rpId: pending.rpId,
+      credentialId: pending.credentialId,
+      prfOutput: pending.prfOutput,
+      prfSalt: pending.prfSalt,
+      ...(pending.records !== undefined ? { records: pending.records } : {}),
+      provider: pending.provider,
+      now,
+    })
+    return {
+      ...result,
+      registration: pending.registration,
+      confirmLegacyNotApple: true,
+    }
+  } finally {
+    pending.prfOutput.fill(0)
+    pending.prfSalt.fill(0)
+    destroy(session, "legacy apple confirmation finished")
   }
 }
 
@@ -1395,7 +2028,9 @@ export async function completeRevokePasskeyRotation(
       ...(input.vaultUserHandle !== undefined ? { vaultUserHandle: input.vaultUserHandle } : {}),
     })
     const session = authorized(parsed.rotationId, input.now)
-    if (session.mode !== "replace" || session.oldCopies.length !== 2 || !session.authorizingPrfOutput || !session.oldPrfSalt) {
+    // Drop and zero any standing pendingCandidate BEFORE doing anything else (Condition #3).
+    wipePendingCandidate(session)
+    if (session.mode !== "replace" || session.oldCopyCount !== 2 || !session.authorizingPrfOutput || !session.oldPrfSalt) {
       throw new RpcError("rotation_session_invalid", "revoke requires an authorized 2-key replace session")
     }
     session.phase = "revoking"
@@ -1438,14 +2073,47 @@ export async function completeRevokePasskeyRotation(
       ? withWrapMetaMetadata(base, { rpId: session.rpId, vaultUserHandle: retainedHandle })
       : JSON.stringify({ ...parseWrapMeta(base), rp_id: session.rpId } satisfies WrapMeta)
 
+    const oldRootMetaNonce = session.oldRootMetaNonce ? base64ToBytes(session.oldRootMetaNonce) : undefined
+    let newRootMetaBox: RootMetaBox | undefined
+    let rollbackRootMeta: RootMetaBox | undefined
     if (session.existingRootMeta) {
-      const box = await protectRootMetadata(vmkNew, session.existingRootMeta, newWrapMeta)
+      newRootMetaBox = await protectRootMetadata(vmkNew, session.existingRootMeta, newWrapMeta, {
+        forbiddenNonces: oldRootMetaNonce ? [oldRootMetaNonce] : undefined,
+      })
       assertCurrent(session, input.now)
-      newWrapMeta = withRootMetadata(newWrapMeta, box)
+      newWrapMeta = withRootMetadata(newWrapMeta, newRootMetaBox)
       const reopened = await openRootMetadata(newWrapMeta, vmkNew)
       assertCurrent(session, input.now)
       if (stableJson(reopened) !== stableJson(session.existingRootMeta)) {
         invalid("revoke metadata did not authenticate")
+      }
+
+      // Option 1 (survivor-only rollback root_meta): construct 1-copy survivor-only
+      // oldSurvivorBase (ZERO target copy fields) and re-seal openedRootMetadata
+      // under oldVmk with a fresh 12B nonce distinct from old.root_meta.nonce,
+      // new.root_meta.nonce, and all old DEK nonces.
+      const oldSurvivorBase: WrapMeta = {
+        v: 1,
+        copies: [{ ...session.authorizingCopy }],
+        ...(session.oldRpId !== undefined ? { rp_id: session.oldRpId } : {}),
+        ...(session.oldVaultUserHandle !== undefined ? { vault_user_handle: session.oldVaultUserHandle } : {}),
+      }
+      const forbiddenRollbackNonces: Uint8Array[] = [
+        ...(oldRootMetaNonce ? [oldRootMetaNonce] : []),
+        base64ToBytes(newRootMetaBox.nonce),
+        ...parsed.records.map((r) => base64ToBytes(r.dek_nonce)),
+      ]
+      rollbackRootMeta = await protectRootMetadata(oldVmk, session.existingRootMeta, oldSurvivorBase, {
+        forbiddenNonces: forbiddenRollbackNonces,
+      })
+      assertCurrent(session, input.now)
+      const reopenedRollback = await openRootMetadata(
+        withRootMetadata(JSON.stringify(oldSurvivorBase), rollbackRootMeta),
+        oldVmk,
+      )
+      assertCurrent(session, input.now)
+      if (stableJson(reopenedRollback) !== stableJson(session.existingRootMeta)) {
+        invalid("revoke rollback metadata did not authenticate")
       }
     }
 
@@ -1517,11 +2185,18 @@ export async function completeRevokePasskeyRotation(
       decryptedSample = undefined
     }
 
+    // Compute rollback_clear_commitment = hex(SHA-256(proofBytes)) under vmkNew + newRootSha256.
+    // Never return proofBytes during revoke; proofBytes and vmkNew are wiped in finally.
+    const { rollbackClearCommitment } = await computeRollbackClearCommitment(vmkNew, newWrapMeta)
+    assertCurrent(session, input.now)
+
     return {
       rotation_id: session.rotationId,
       new_wrap_meta: newWrapMeta,
       rewrapped_records: rewrappedRecords,
       rewrapped_digest: rewrappedDigest,
+      rollback_clear_commitment: rollbackClearCommitment,
+      ...(rollbackRootMeta ? { rollback_root_meta: rollbackRootMeta } : {}),
     }
   } finally {
     if (claimed) destroy(claimed, "rotation revoke finished")

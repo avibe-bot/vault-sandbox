@@ -105,11 +105,13 @@ async function bootSandboxContext() {
     id: string
     closed: boolean
     requests: Array<Record<string, unknown>>
+    messages: Array<Record<string, unknown>>
     postMessage: (msg: Record<string, unknown>) => void
     close: ReturnType<typeof vi.fn>
     focus: ReturnType<typeof vi.fn>
   }> = []
   let onPopupRequest: (popup: (typeof openedPopups)[number], req: Record<string, unknown>) => void = () => {}
+  let onPopupMessage: (popup: (typeof openedPopups)[number], msg: Record<string, unknown>) => void = () => {}
 
   const dispatch = (source: unknown, data: unknown, evOrigin = SANDBOX_ORIGIN) => {
     const ev = new Event("message")
@@ -132,13 +134,17 @@ async function bootSandboxContext() {
         id,
         closed: false,
         requests: [] as Array<Record<string, unknown>>,
+        messages: [] as Array<Record<string, unknown>>,
         close: vi.fn(() => { popup.closed = true }),
         focus: vi.fn(),
         postMessage(msg: Record<string, unknown>) {
+          popup.messages.push(msg)
           if (msg.type === "authorization-request" && msg.request && typeof msg.request === "object") {
             const req = msg.request as Record<string, unknown>
             popup.requests.push(req)
             onPopupRequest(popup, req)
+          } else {
+            onPopupMessage(popup, msg)
           }
         },
       }
@@ -197,18 +203,21 @@ async function bootSandboxContext() {
     openedPopups,
     setGetHandler: (fn: (opts: CredentialRequestOptions) => Promise<unknown>) => { getImpl = fn },
     setPopupHandler: (fn: typeof onPopupRequest) => { onPopupRequest = fn },
+    setPopupMessageHandler: (fn: typeof onPopupMessage) => { onPopupMessage = fn },
     preopenWindow: (id: string) => {
       let timer: ReturnType<typeof setInterval> | null = null
       const popup = {
         id,
         closed: false,
         requests: [] as Array<Record<string, unknown>>,
+        messages: [] as Array<Record<string, unknown>>,
         close: vi.fn(() => {
           popup.closed = true
           if (timer) { clearInterval(timer); timer = null }
         }),
         focus: vi.fn(),
         postMessage(msg: Record<string, unknown>) {
+          popup.messages.push(msg)
           if (msg.type === "authorization-dismiss") {
             if (timer) { clearInterval(timer); timer = null }
             return
@@ -224,6 +233,8 @@ async function bootSandboxContext() {
                 if (!popup.closed) dispatch(popup, { build: BUILD, type: "authorization-ready", id })
               }, 10)
             }
+          } else {
+            onPopupMessage(popup, msg)
           }
         },
       }
@@ -653,11 +664,15 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
       "new_wrap_meta",
       "rewrapped_digest",
       "rewrapped_records",
+      "rollback_clear_commitment",
+      "rollback_root_meta",
       "rotation_id",
     ])
     expect(revokeReply.result!.rewrapped_digest).toBe(
       computeRewrappedRecordsDigest(revokeReply.result!.rewrapped_records as never),
     )
+    expect(revokeReply.result!.rollback_clear_commitment).toMatch(/^[0-9a-f]{64}$/)
+    expect(revokeReply.result!.rollback_root_meta).toMatchObject({ v: 1 })
 
     // Standard reveal with prfProbe through the same runtime
     const probeSalt = bytes(0x2d, 32)
@@ -697,6 +712,26 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
         prfProbe: { status: "matched", credentialId: cred0Id },
       },
     })
+
+    // Unlocking the revoked new_wrap_meta through a fresh RpcServer returns rootUnlockProof matching rollback_clear_commitment
+    const newWrapMetaAfterRevoke = revokeReply.result!.new_wrap_meta as string
+    const rtUnlockAfterRevoke = await bootSandboxContext()
+    rtUnlockAfterRevoke.setGetHandler(async () => ({
+      rawId: vault.base64ToBytes(cred0Id).buffer,
+      response: { authenticatorData: authDataWithFlags(0x1d) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prf0).buffer } } }),
+    }))
+    const unlockAfterRevokePromise = rtUnlockAfterRevoke.rpc("unlock", { wrapMeta: newWrapMetaAfterRevoke })
+    await rtUnlockAfterRevoke.clickContinue()
+    const unlockAfterRevoke = await unlockAfterRevokePromise
+    expect(unlockAfterRevoke.ok).toBe(true)
+    const unlockProof = unlockAfterRevoke.result!.rootUnlockProof as string
+    expect(unlockAfterRevoke.result!.rootSha256).toBe(rootWrapMetaSha256(newWrapMetaAfterRevoke))
+    expect(unlockProof).toMatch(/^[0-9a-f]{64}$/)
+    expect(unlockProof).not.toBe(revokeReply.result!.rollback_clear_commitment)
+    expect(createHash("sha256").update(Buffer.from(unlockProof, "hex")).digest("hex")).toBe(
+      revokeReply.result!.rollback_clear_commitment,
+    )
   })
 
   it("runs 2-key VMK-renewing replace (2->2) and Apple-beside-Apple refusal end-to-end through RpcServer", async () => {
@@ -1141,5 +1176,423 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
         expect(reply.error?.code).toBe("upgrade_factor_mismatch")
       }
     }
+  })
+
+  it("(d & e) interactive Step-2 retry loop: rejects host allowLegacyAppleConfirm, clears override link on legacy-apple -> passkey_same_store_blocked, ignores stale attemptId, supports halfway revoke after refusal, wipes pendingCandidate on popup close, and enforces fail-safe time-over-unknown -> resolvePasskeyRotateExpired", async () => {
+    const oldVmk = vault.newVmk()
+    const sharedSalt = bytes(0x5a, 32)
+    const prf0 = bytes(0x61, 32)
+    const prf1 = bytes(0x72, 32)
+    const prf2 = bytes(0x83, 32)
+    const cred0Raw = bytes(0xa1, 16)
+    const cred1Raw = bytes(0xb2, 16)
+    const cred2Raw = bytes(0xc3, 16)
+    const cred0Id = b64(cred0Raw)
+    const cred1Id = b64(cred1Raw)
+    const cred2Id = b64(cred2Raw)
+    const handle1 = b64(bytes(0x11, 32))
+    const handle3 = b64(bytes(0x33, 32))
+    const daemonPriv = bytes(0x31, 32)
+    const daemonMeta: vault.VaultRootMetadata = {
+      daemon: { verificationKeys: [{ keyId: "dk1", alg: "ed25519", publicKey: b64(ed25519.getPublicKey(daemonPriv)) }] },
+    }
+    const signCtx = (c: PasskeyRotateAuthorizeContext) => {
+      const { daemonSignature: _s, ...u } = c
+      c.daemonSignature = {
+        alg: "ed25519",
+        keyId: "dk1",
+        value: b64(ed25519.sign(utf8.encode("avibe:vault:passkey-rotate-context:v1\n" + stableJson(u)), daemonPriv)),
+      }
+    }
+    const makeAssertion = (challenge: Uint8Array, credId: string, userHandle: string | null): SerializedCredential => {
+      const auth = new Uint8Array(37)
+      auth.set(sha("sandbox.avibe.bot"), 0)
+      auth[32] = 0x05
+      return {
+        id: url(credId),
+        rawId: credId,
+        type: "public-key",
+        response: {
+          clientDataJSON: b64(utf8.encode(JSON.stringify({ type: "webauthn.get", origin: SANDBOX_ORIGIN, challenge: Buffer.from(challenge).toString("base64url") }))),
+          authenticatorData: b64(auth),
+          signature: b64(bytes(0x55, 64)),
+          userHandle,
+        },
+      }
+    }
+
+    let wrap2 = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(oldVmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0Id },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1Id },
+      ]),
+      { rpId: "sandbox.avibe.bot", vaultUserHandle: handle1 },
+    )
+    wrap2 = vault.withRootMetadata(wrap2, await vault.protectRootMetadata(oldVmk, daemonMeta, wrap2))
+
+    const rt = await bootSandboxContext()
+    const rotationId = "rpc_step2_interactive_123456"
+    const serverNonce = "rpc_step2_server_nonce_123456"
+    const makeAuthCtx = (expiresAtMs = Date.now() + 90_000): PasskeyRotateAuthorizeContext => {
+      const ctx: PasskeyRotateAuthorizeContext = {
+        v: 1,
+        mode: "replace",
+        purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+        rotationId,
+        challengeId: "chg_step2_rpc_1",
+        nonce: b64(bytes(0x09, 32)),
+        expiresAt: new Date(expiresAtMs).toISOString(),
+        rpId: "sandbox.avibe.bot",
+        origin: SANDBOX_ORIGIN,
+        vaultHost: "app.avibe.bot",
+        protectedCount: 0,
+        oldRootSha256: rootWrapMetaSha256(wrap2),
+        factors: [{ factorId: "f0", credentialId: cred0Id }],
+      }
+      signCtx(ctx)
+      return ctx
+    }
+
+    const baseCreatePayload = {
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle3,
+      authzRegistrationOptions: {
+        challenge_id: "reg_s2_1",
+        webauthn: {
+          rp: { id: "sandbox.avibe.bot", name: "Avibe Vault" },
+          user: { id: handle3, name: "avibe-vault", displayName: "Avibe Vault" },
+          challenge: "AQIDBA==",
+          excludeCredentials: [{ type: "public-key", id: cred0Id }],
+        },
+      },
+      records: [],
+    }
+
+    // (e) Host sending allowLegacyAppleConfirm: true in createReplacementPasskey RPC payload is REFUSED!
+    const rejectHostFlag = await rt.rpc("createReplacementPasskey", {
+      ...baseCreatePayload,
+      allowLegacyAppleConfirm: true,
+    })
+    expect(rejectHostFlag.ok).toBe(false)
+    expect(rejectHostFlag.error?.code).toBe("invalid_payload")
+
+    // (d1) Steward 22953 #2 + Deputy #7:
+    //   legacy-apple-unconfirmed (parks pendingCandidate, NO override clicked)
+    //   -> retry hits passkey_same_store_blocked (wipes pendingCandidate, clears override link, NO phantom credId)
+    //   -> stale attemptId=1 confirm click is a strict NO-OP
+    //   -> user clicks halfway revoke in SAME window -> revokePasskeyRotate succeeds cleanly!
+    const prfBuf1 = new Uint8Array(prf2)
+    const feedbacks: Array<Record<string, unknown>> = []
+    let step2PopupRef: { id: string; closed: boolean } | undefined
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        step2PopupRef = popup
+        expect(req.interactiveStep2).toBe(true)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred2Id,
+          registration: {
+            challenge_id: "reg_s2_1",
+            credential: {
+              id: url(cred2Id),
+              rawId: cred2Id,
+              type: "public-key",
+              response: {
+                clientDataJSON: "e30=",
+                attestationObject: b64(buildCborAttestationObject("fbfc3007-154e-4ecc-8c0b-6e020557d7bd", cred2Raw)),
+                transports: ["internal"],
+              },
+            },
+          },
+          prfOutput: prfBuf1,
+          prfSalt: new Uint8Array(sharedSalt),
+        })
+      }
+    })
+    rt.setPopupMessageHandler((popup, msg) => {
+      if (msg.type === "passkey-rotate-step2-feedback") {
+        feedbacks.push(msg)
+        if (feedbacks.length === 1) {
+          expect(msg.refusal).toBe("legacy-apple-unconfirmed")
+          expect(msg.confirmAttemptId).toBe(1)
+          expect(prfBuf1.some((b) => b !== 0)).toBe(true)
+
+          // Retry -> WebAuthn InvalidStateError -> passkey_same_store_blocked!
+          rt.dispatch(popup, {
+            build: BUILD,
+            type: "passkey-rotate-step2-error",
+            id: popup.id,
+            attemptId: msg.nextAttemptId,
+            code: "passkey_same_store_blocked",
+            fromInvalidState: true,
+          })
+        } else if (feedbacks.length === 2) {
+          // 2nd feedback: refusal="held", confirmAttemptId MUST be undefined (override link cleared!),
+          // and pendingCandidate prfBuf1 MUST be zeroed to all 0x00!
+          expect(msg.refusal).toBe("held")
+          expect(msg.confirmAttemptId).toBeUndefined()
+          expect(msg.rejectedCredentialIds).toEqual([cred2Id])
+          expect(Array.from(prfBuf1)).toEqual(new Array(32).fill(0))
+
+          // Stale attemptId=1 confirm click is a strict NO-OP!
+          rt.dispatch(popup, {
+            build: BUILD,
+            type: "passkey-rotate-step2-confirm-legacy-apple",
+            id: popup.id,
+            attemptId: 1,
+          })
+          // Halfway revoke inside the SAME open Step-2 window!
+          rt.dispatch(popup, {
+            build: BUILD,
+            type: "passkey-rotate-step2-revoke",
+            id: popup.id,
+            attemptId: msg.nextAttemptId,
+          })
+        }
+      }
+    })
+
+    const win1 = "preopen_s2_revoke_123456"
+    const auth1 = rt.rpc("authorizePasskeyRotate", { context: makeAuthCtx(), wrapMeta: wrap2, existingProviderId: null }, win1)
+    rt.preopenWindow(win1)
+    expect((await auth1).ok).toBe(true)
+
+    // resolvePasskeyRotateExpired MUST fail while a live session is still active!
+    const earlyResolve = await rt.rpc("resolvePasskeyRotateExpired", { outcome: "unchanged", flow: "replace" })
+    expect(earlyResolve.ok).toBe(false)
+    expect(earlyResolve.error?.code).toBe("rotation_session_invalid")
+
+    const createRevokeRes = await rt.rpc("createReplacementPasskey", baseCreatePayload)
+    expect(createRevokeRes).toMatchObject({ ok: true, result: { action: "revoke", rotationId } })
+    expect(step2PopupRef?.closed).toBe(false)
+
+    const revokeRes = await rt.rpc("revokePasskeyRotate", { rotationId, records: [], sampleRecord: null })
+    expect(revokeRes.ok).toBe(true)
+    expect(revokeRes.result!.rollback_clear_commitment).toMatch(/^[0-9a-f]{64}$/)
+    expect(revokeRes.result!.rollback_root_meta).toMatchObject({ v: 1 })
+    expect(step2PopupRef?.closed).toBe(true)
+
+    // (d2) Top-level legacy-Apple confirm click with exact attemptId succeeds with confirmLegacyNotApple: true & wipes prfBuf2!
+    const prfBuf2 = new Uint8Array(prf2)
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred2Id,
+          registration: {
+            challenge_id: "reg_s2_1",
+            credential: {
+              id: url(cred2Id),
+              rawId: cred2Id,
+              type: "public-key",
+              response: {
+                clientDataJSON: "e30=",
+                attestationObject: b64(buildCborAttestationObject("fbfc3007-154e-4ecc-8c0b-6e020557d7bd", cred2Raw)),
+                transports: ["internal"],
+              },
+            },
+          },
+          prfOutput: prfBuf2,
+          prfSalt: new Uint8Array(sharedSalt),
+        })
+      }
+    })
+    rt.setPopupMessageHandler((popup, msg) => {
+      if (msg.type === "passkey-rotate-step2-feedback" && msg.refusal === "legacy-apple-unconfirmed") {
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-confirm-legacy-apple",
+          id: popup.id,
+          attemptId: msg.confirmAttemptId,
+        })
+      }
+    })
+    const win2 = "preopen_s2_confirm_12345"
+    const auth2 = rt.rpc("authorizePasskeyRotate", { context: makeAuthCtx(), wrapMeta: wrap2, existingProviderId: null }, win2)
+    rt.preopenWindow(win2)
+    expect((await auth2).ok).toBe(true)
+    const confirmedRes = await rt.rpc("createReplacementPasskey", baseCreatePayload)
+    expect(confirmedRes.ok).toBe(true)
+    expect(confirmedRes.result).toMatchObject({
+      rotationId,
+      providerId: "apple_passwords",
+      confirmLegacyNotApple: true,
+    })
+    expect(Array.from(prfBuf2)).toEqual(new Array(32).fill(0))
+
+    // (d3) Window close while pendingCandidate stands wipes pendingCandidate.prfBytes to all 0x00!
+    const prfBuf3 = new Uint8Array(prf2)
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred2Id,
+          registration: {
+            challenge_id: "reg_s2_1",
+            credential: {
+              id: url(cred2Id),
+              rawId: cred2Id,
+              type: "public-key",
+              response: {
+                clientDataJSON: "e30=",
+                attestationObject: b64(buildCborAttestationObject("fbfc3007-154e-4ecc-8c0b-6e020557d7bd", cred2Raw)),
+                transports: ["internal"],
+              },
+            },
+          },
+          prfOutput: prfBuf3,
+          prfSalt: new Uint8Array(sharedSalt),
+        })
+      }
+    })
+    rt.setPopupMessageHandler((popup, msg) => {
+      if (msg.type === "passkey-rotate-step2-feedback" && msg.refusal === "legacy-apple-unconfirmed") {
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-error",
+          id: popup.id,
+          code: "authorization_window_closed",
+          message: "authorization window closed",
+          retryable: true,
+        })
+        popup.close()
+      }
+    })
+    const win3 = "preopen_s2_close_1234567"
+    const auth3 = rt.rpc("authorizePasskeyRotate", { context: makeAuthCtx(), wrapMeta: wrap2, existingProviderId: null }, win3)
+    rt.preopenWindow(win3)
+    expect((await auth3).ok).toBe(true)
+    const closedRes = await rt.rpc("createReplacementPasskey", baseCreatePayload)
+    expect(closedRes.ok).toBe(false)
+    expect(closedRes.error?.code).toBe("authorization_window_closed")
+    expect(Array.from(prfBuf3)).toEqual(new Array(32).fill(0))
+
+    // (d4) Direct revokePasskeyRotate RPC arriving while Step-2 create is STILL open cancels create cleanly without destroying custody!
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      }
+    })
+    rt.setPopupMessageHandler(() => {})
+    const win4 = "preopen_s2_direct_rev_12"
+    const auth4 = rt.rpc("authorizePasskeyRotate", { context: makeAuthCtx(), wrapMeta: wrap2, existingProviderId: "apple_passwords" }, win4)
+    rt.preopenWindow(win4)
+    expect((await auth4).ok).toBe(true)
+    const pendingCreatePromise = rt.rpc("createReplacementPasskey", baseCreatePayload)
+    await new Promise((r) => setTimeout(r, 30))
+    const directRevoke = await rt.rpc("revokePasskeyRotate", { rotationId, records: [], sampleRecord: null })
+    expect(directRevoke.ok).toBe(true)
+    expect(directRevoke.result!.rollback_clear_commitment).toMatch(/^[0-9a-f]{64}$/)
+    const abortedCreate = await pendingCreatePromise
+    expect(abortedCreate.ok).toBe(false)
+
+    // (d5) Product hard rule on TTL expiry:
+    //   sandbox NEVER emits "unchanged" on its own — sends outcome="unknown", rejects with
+    //   { code: "passkey_rotate_expired", madePasskey: false }, destroys session immediately,
+    //   and flips popup to "unchanged" ONLY when host calls resolvePasskeyRotateExpired!
+    const shortAuthCtx = makeAuthCtx(Date.now() + 90)
+    const expiredPopupMessages: Array<Record<string, unknown>> = []
+    let expiredPopupRef: { closed: boolean } | undefined
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        expiredPopupRef = popup
+      }
+    })
+    rt.setPopupMessageHandler((_popup, msg) => {
+      expiredPopupMessages.push(msg)
+    })
+    const win5 = "preopen_s2_expire_123456"
+    const auth5 = rt.rpc("authorizePasskeyRotate", { context: shortAuthCtx, wrapMeta: wrap2, existingProviderId: "apple_passwords" }, win5)
+    rt.preopenWindow(win5)
+    expect((await auth5).ok).toBe(true)
+    const expiredCreate = await rt.rpc("createReplacementPasskey", baseCreatePayload)
+    expect(expiredCreate.ok).toBe(false)
+    expect(expiredCreate.error).toMatchObject({ code: "passkey_rotate_expired", madePasskey: false })
+    expect(expiredPopupRef?.closed).toBe(false)
+    // Default expired message from sandbox is STRICTLY "unknown" (never "unchanged" on its own!)
+    expect(expiredPopupMessages).toContainEqual(
+      expect.objectContaining({ type: "passkey-rotate-step2-expired", outcome: "unknown", flow: "replace" }),
+    )
+    expect(expiredPopupMessages.some((m) => m.outcome === "unchanged" || m.outcome === "unchanged-made")).toBe(false)
+
+    // ONLY after host confirms via resolvePasskeyRotateExpired does the popup receive "unchanged"!
+    const resolved = await rt.rpc("resolvePasskeyRotateExpired", { outcome: "unchanged", flow: "replace" })
+    expect(resolved).toMatchObject({ ok: true, result: { ok: true, delivered: true } })
+    expect(expiredPopupMessages).toContainEqual(
+      expect.objectContaining({ type: "passkey-rotate-step2-expired", outcome: "unchanged", flow: "replace" }),
+    )
   })
 })

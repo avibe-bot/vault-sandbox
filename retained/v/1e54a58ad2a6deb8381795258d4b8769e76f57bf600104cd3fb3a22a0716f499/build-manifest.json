@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "algorithm": "sha256",
+  "sandboxOrigin": "https://sandbox.avibe.bot",
+  "sandboxVersion": "0.1.0",
+  "buildHash": "1e54a58ad2a6deb8381795258d4b8769e76f57bf600104cd3fb3a22a0716f499",
+  "resources": {
+    "/v/1e54a58ad2a6deb8381795258d4b8769e76f57bf600104cd3fb3a22a0716f499/assets/avibe-vault-sandbox.D1qbajD0.css": "sha256-UV0TMy4JFU5Ozpkz2YLhHuZKuYeWB2AyGIG8Q5tklOw=",
+    "/v/1e54a58ad2a6deb8381795258d4b8769e76f57bf600104cd3fb3a22a0716f499/assets/main.B5AwuVpv.js": "sha256-MNfjOoBfN/vjXAgtwHoLjzXi41jZbBRNiy73rxEjPAo=",
+    "/v/1e54a58ad2a6deb8381795258d4b8769e76f57bf600104cd3fb3a22a0716f499/index.html": "sha256-YWBVFej1+ALh6RN83t/gwYEpiTeo7MJhj5PzuXe7piU="
+  }
+}

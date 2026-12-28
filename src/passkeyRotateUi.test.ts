@@ -9,6 +9,10 @@ import {
 import {
   passkeyRotateAuthorizeCard,
   passkeyRotateCreateCard,
+  passkeyRotateExpiredCard,
+  passkeyRotateNothingOpensCard,
+  passkeyRotateOpenWithOtherCard,
+  passkeyRotateRevokeCard,
   passkeyRotateVerifyCard,
   passkeyRotateWaitingSpec,
   renderPasskeyRotateTarget,
@@ -19,9 +23,12 @@ type FakeElement = {
   tagName: string
   className: string
   textContent: string
+  open?: boolean
   dataset: Record<string, string>
+  attributes: Record<string, string>
   children: FakeElement[]
   append: (...nodes: FakeElement[]) => void
+  setAttribute: (name: string, value: string) => void
 }
 
 function makeFakeElement(tag: string): FakeElement {
@@ -30,11 +37,20 @@ function makeFakeElement(tag: string): FakeElement {
     className: "",
     textContent: "",
     dataset: {},
+    attributes: {},
     children: [],
     append(...nodes) {
       this.children.push(...nodes)
     },
+    setAttribute(name, value) {
+      this.attributes[name] = value
+    },
   }
+}
+
+function collectText(node: FakeElement): string {
+  if (node.children.length === 0) return node.textContent
+  return node.children.map(collectText).join("")
 }
 
 function renderFacts(facts: PasskeyRotateCardFacts): FakeElement {
@@ -241,5 +257,121 @@ describe("passkeyRotateUi Tap 1 / Waiting / Tap 2 / Tap 3 cards", () => {
       expect(zhVal).not.toBe(key)
       expect(zhVal).not.toBe(enVal)
     }
+  })
+
+  it("renders approved two-passkeys single-window screens verbatim in ZH with zero delete advice, locked unrecorded/held/time-over variants, and EN parity", () => {
+    setLocale("zh")
+
+    // Add Step 1 & Step 2 refusals
+    const add1 = passkeyRotateAuthorizeCard(authorizeContext({ mode: "add" }), {
+      existingProviderId: "apple_passwords",
+    })
+    expect(t(add1.title as string)).toBe("添加第二把通行密钥")
+    expect(t(add1.confirmLabel as string)).toBe("用现有通行密钥确认")
+    expect(collectText(renderFacts(add1.passkeyRotate))).toContain("没有 1Password，还能存到哪里？")
+
+    // Same-place refusal: zero delete advice!
+    const add2Same = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "add",
+      existingProviderId: "apple_passwords",
+      refusal: "same-place",
+    })
+    const sameText = collectText(renderFacts(add2Same.passkeyRotate))
+    expect(sameText).toContain("这把也存在苹果「密码」里，和第一把是同一个位置，没有加到保险库里。请选别的位置再试一次。")
+    expect(sameText).toContain("苹果「密码」里会多出今天建的这把，留着不碍事。先别去删，免得删错原来那把。")
+    expect(sameText).not.toContain("可以删掉")
+    expect(add2Same.quietConfirmLabel).toBeUndefined()
+
+    // passkey_same_store_blocked ("held"): 「没有再建」 ONLY, NO aside, NO override link!
+    const add2Held = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "add",
+      existingProviderId: null,
+      refusal: "held",
+    })
+    const heldText = collectText(renderFacts(add2Held.passkeyRotate))
+    expect(heldText).toContain("这个位置已经有一把了，没有再建。请选别的位置再试一次。")
+    expect(heldText).not.toContain("多出今天建的这把")
+    expect(add2Held.quietConfirmLabel).toBeUndefined()
+    expect(add2Held.quietConfirmHint).toBeUndefined()
+
+    // Legacy Apple unconfirmed (add & replace): exact Designer copy + quiet hint + quiet override link
+    const add2Unrec = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "add",
+      existingProviderId: null,
+      refusal: "legacy-apple-unconfirmed",
+      confirmAttemptId: 2,
+    })
+    const add2UnrecText = collectText(renderFacts(add2Unrec.passkeyRotate))
+    expect(add2UnrecText).toContain("第一把存在哪里没有记录，它可能也在苹果「密码」里，所以这把没有加到保险库里。请把这把存到别的地方。")
+    expect(add2UnrecText).toContain("苹果「密码」里会多出今天建的这把，留着不碍事。先别去删，免得删错原来那把。")
+    expect(t(add2Unrec.quietConfirmHint as string)).toBe("拿不准就打开「密码」搜 avibe：不止一把，第一把多半就在里面。")
+    expect(t(add2Unrec.quietConfirmLabel as string)).toBe("第一把不在苹果「密码」里，就存这里")
+    expect(add2Unrec.quietConfirmAttemptId).toBe(2)
+
+    const rep2Unrec = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "replace",
+      twoKey: true,
+      existingProviderId: null,
+      refusal: "legacy-apple-unconfirmed",
+      confirmAttemptId: 3,
+    })
+    expect(t(rep2Unrec.quietConfirmHint as string)).toBe("拿不准就打开「密码」搜 avibe：不止一把，另一把多半就在里面。")
+    expect(t(rep2Unrec.quietConfirmLabel as string)).toBe("另一把不在苹果「密码」里，就存这里")
+    expect(t(rep2Unrec.secondaryLinkLabel as string)).toBe("手边没有新的，先让旧的作废")
+
+    // Replace Step 1 locked backup wording + Revoke card
+    const rep1 = passkeyRotateAuthorizeCard(authorizeContext({ mode: "replace" }), {
+      twoKey: true,
+      uiContext: {
+        targetKey: { providerId: "apple_passwords", createdAt: "2025-12-27T08:00:00Z" },
+        otherKey: { providerId: "1password", createdAt: "2026-01-04T08:00:00Z" },
+      },
+    })
+    expect(collectText(renderFacts(rep1.passkeyRotate))).toContain(
+      "换完后旧通行密钥再也打不开现在的保险库；但更早的备份抹不掉，谁拿到旧备份和旧通行密钥，里面的内容他仍能打开。",
+    )
+    const revCard = passkeyRotateRevokeCard("demo-app.avibe.bot", {
+      targetKey: { providerId: "apple_passwords" },
+      otherKey: { providerId: "1password" },
+    })
+    expect(t(revCard.title as string)).toBe("先让旧的作废")
+    expect(t(revCard.cancelLabel as string)).toBe("返回")
+    expect(t(revCard.confirmLabel as string)).toBe("确认作废旧钥匙")
+
+    // TimeOverWindow: unknown NEVER says 「保险库没有改动」; unchanged / unchanged-made do; single 「关闭」 button
+    const expUnknownAdd = passkeyRotateExpiredCard({ vaultHost: "demo-app.avibe.bot", outcome: "unknown", flow: "add" })
+    expect(t(expUnknownAdd.title as string)).toBe("时间到了")
+    expect(expUnknownAdd.hideCancel).toBe(true)
+    expect(t(expUnknownAdd.confirmLabel as string)).toBe("关闭")
+    const expUnknownAddText = collectText(renderFacts(expUnknownAdd.passkeyRotate))
+    expect(expUnknownAddText).toBe("暂时无法确认添加结果。请先保留新旧两个通行密钥，稍后重新确认。")
+    expect(expUnknownAddText).not.toContain("保险库没有改动")
+
+    const expUnchanged = passkeyRotateExpiredCard({ vaultHost: "demo-app.avibe.bot", outcome: "unchanged", flow: "replace" })
+    expect(t(expUnchanged.title as string)).toBe("时间到了，保险库没有改动")
+    expect(collectText(renderFacts(expUnchanged.passkeyRotate))).toBe(
+      "这几步要在 5 分钟内做完。现有的通行密钥照常能用，关掉这个窗口再从头来一次就好。",
+    )
+
+    const expMade = passkeyRotateExpiredCard({ vaultHost: "demo-app.avibe.bot", outcome: "unchanged-made", flow: "add" })
+    expect(collectText(renderFacts(expMade.passkeyRotate))).toContain("今天建的那把没有用上，留着不碍事，先别去删。")
+
+    // Failover cards: other-key + none-open + none-open-only
+    const otherKey = passkeyRotateOpenWithOtherCard({
+      subject: "STRIPE_LIVE_KEY",
+      failedKey: { providerId: "apple_passwords" },
+      otherKey: { providerId: "1password" },
+    })
+    expect(collectText(renderFacts(otherKey.passkeyRotate))).toContain("条目都在，用另一把就能打开。")
+    const noneBoth = passkeyRotateNothingOpensCard({ subject: "STRIPE_LIVE_KEY", only: false })
+    expect(t(noneBoth.title as string)).toBe("两把通行密钥都打不开保护档")
+    const noneOnly = passkeyRotateNothingOpensCard({ subject: "STRIPE_LIVE_KEY", only: true })
+    expect(t(noneOnly.title as string)).toBe("这把通行密钥打不开保护档了")
+
+    // EN parity smoke
+    setLocale("en")
+    expect(t(expUnknownAdd.title as string)).toBe("Time is up")
+    expect(collectText(renderFacts(expUnknownAdd.passkeyRotate))).not.toContain("nothing changed")
+    expect(t(expUnchanged.title as string)).toBe("Time is up — nothing changed")
   })
 })

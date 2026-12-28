@@ -738,6 +738,55 @@ export function createPasskeyCredential(input: {
   })
 }
 
+export class PasskeyPrfUnavailableError extends RpcError {
+  readonly createdCredentialId?: string
+  constructor(createdCredentialId?: string) {
+    super("passkey_prf_unavailable", "passkey-prf-unavailable")
+    this.name = "PasskeyPrfUnavailableError"
+    if (createdCredentialId) this.createdCredentialId = createdCredentialId
+  }
+}
+
+export class PasskeyInvalidStateError extends RpcError {
+  readonly fromInvalidState = true
+  constructor() {
+    super("passkey_same_store_blocked", "a passkey for this vault already exists in this authenticator")
+    this.name = "PasskeyInvalidStateError"
+  }
+}
+
+export function extractCreatedCredentialIdFromError(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined
+  const value = (error as { createdCredentialId?: unknown }).createdCredentialId
+  return typeof value === "string" && value.length > 0 ? value : undefined
+}
+
+export function isPasskeyInvalidStateError(error: unknown): boolean {
+  return (
+    error instanceof PasskeyInvalidStateError ||
+    (typeof error === "object" && error !== null && (error as { fromInvalidState?: unknown }).fromInvalidState === true) ||
+    isWebAuthnInvalidStateError(error)
+  )
+}
+
+function appendExtraExcludeCredentials(
+  options: PublicKeyCredentialCreationOptions,
+  extraExcludeCredentialIds?: Uint8Array[],
+): void {
+  if (!extraExcludeCredentialIds || extraExcludeCredentialIds.length === 0) return
+  const existing = [...(options.excludeCredentials ?? [])]
+  const seenBytes: Uint8Array[] = existing.map((entry) => copyBytes(entry.id, "excludeCredentials.id"))
+  for (const rawId of extraExcludeCredentialIds) {
+    if (!(rawId instanceof Uint8Array) || rawId.byteLength === 0) continue
+    if (seenBytes.some((seen) => equalBytes(seen, rawId))) continue
+    seenBytes.push(new Uint8Array(rawId))
+    existing.push({ type: "public-key", id: bufferSource(rawId) })
+  }
+  if (existing.length > 0) {
+    options.excludeCredentials = existing
+  }
+}
+
 /**
  * Create a new Passkey credential and obtain its PRF output for `prfSalt`.
  * Prefers WebAuthn L3 create-time PRF evaluation (single tap); if the
@@ -751,6 +800,7 @@ export async function createPasskeyCredentialWithPrf(input: {
   authzCreationOptions: unknown
   prfSalt: Uint8Array
   abortSignal?: AbortSignal
+  extraExcludeCredentialIds?: Uint8Array[]
 }): Promise<{
   credentialId: string
   authzRegistration: AuthzRegistration
@@ -764,6 +814,7 @@ export async function createPasskeyCredentialWithPrf(input: {
     authzCreationOptions: input.authzCreationOptions,
     prfSalt: input.prfSalt,
   })
+  appendExtraExcludeCredentials(options, input.extraExcludeCredentialIds)
   let credential: PublicKeyCredential | null
   try {
     credential = (await navigator.credentials.create({
@@ -772,10 +823,7 @@ export async function createPasskeyCredentialWithPrf(input: {
     })) as PublicKeyCredential | null
   } catch (error) {
     if (isWebAuthnInvalidStateError(error)) {
-      throw new RpcError(
-        "passkey_same_store",
-        "a passkey for this vault already exists in this authenticator",
-      )
+      throw new PasskeyInvalidStateError()
     }
     throw error
   }
@@ -793,12 +841,22 @@ export async function createPasskeyCredentialWithPrf(input: {
   const first = ext?.prf?.results?.first
   if (first) {
     const prfOutput = copyBytes(first, "passkey PRF output")
-    if (prfOutput.byteLength === 0) throw new Error("passkey-prf-unavailable")
+    if (prfOutput.byteLength === 0) throw new PasskeyPrfUnavailableError(credentialId)
     return { credentialId, authzRegistration, prfOutput, prfSalt: input.prfSalt }
   }
   if (ext?.prf?.enabled === false) {
-    throw new Error("passkey-prf-unavailable")
+    throw new PasskeyPrfUnavailableError(credentialId)
   }
-  const prf = await assertPasskeyPrf([{ credentialId, prfSalt: input.prfSalt }], input.rpId, input.abortSignal)
-  return { credentialId, authzRegistration, prfOutput: prf.prfOutput, prfSalt: prf.prfSalt }
+  try {
+    const prf = await assertPasskeyPrf([{ credentialId, prfSalt: input.prfSalt }], input.rpId, input.abortSignal)
+    return { credentialId, authzRegistration, prfOutput: prf.prfOutput, prfSalt: prf.prfSalt }
+  } catch (error) {
+    if (error instanceof Error && error.message === "passkey-prf-unavailable") {
+      throw new PasskeyPrfUnavailableError(credentialId)
+    }
+    if (error instanceof Error) {
+      ;(error as Error & { createdCredentialId?: string }).createdCredentialId = credentialId
+    }
+    throw error
+  }
 }
