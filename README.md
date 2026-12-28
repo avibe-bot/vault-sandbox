@@ -14,6 +14,12 @@ The main app talks to this sandbox **only** through a narrow, typed `postMessage
 output, private keys, and plaintext **never** cross that boundary — only operation results (sealed
 envelopes, signatures, blind boxes, status, WebAuthn assertions) do.
 
+After an authenticated-decryption failure, `passkey_wrong_credential`, `passkey_uv_missing`,
+and `passkey_prf_mismatch` may include `error.diagnostics`: optional boolean `auth_flags`
+(`up`, `uv`, `be`, `bs`), `factor_match` (`matched`, `unmatched`, or `unknown`), and a
+zero-based `copy_index` only for a match. These hints never authorize or block an unlock.
+No credential IDs, key material, or exception text belong in diagnostics.
+
 Full design lives in the Avibe repo: `docs/plans/vault-sandbox-protocol-v2.md`.
 
 ## Public & auditable by design

@@ -1,3 +1,4 @@
+import type { PasskeyAuthFlags } from "./rpc"
 import {
   base64ToBytes,
   bytesToBase64,
@@ -335,27 +336,49 @@ export function readPasskeyPrfResult(credential: PublicKeyCredential | null): Ui
   return prfOutput
 }
 
-function readAssertionUv(credential: PublicKeyCredential | null): boolean | undefined {
-  if (!credential) return undefined
+function assertionFlags(data: Uint8Array): PasskeyAuthFlags | undefined {
+  if (data.byteLength < 33) return undefined
+  const flags = data[32]
+  return { up: (flags & 0x01) !== 0, uv: (flags & 0x04) !== 0, be: (flags & 0x08) !== 0, bs: (flags & 0x10) !== 0 }
+}
+
+function readAssertionFlags(credential: PublicKeyCredential): PasskeyAuthFlags | undefined {
   try {
-    const response = (credential as { response?: { authenticatorData?: unknown } }).response
-    if (!response || response.authenticatorData === undefined || response.authenticatorData === null) {
-      return undefined
-    }
-    const authData = copyBytes(response.authenticatorData as ArrayBuffer | ArrayBufferView | ArrayLike<number>, "authenticatorData")
-    if (authData.byteLength < 33) return false
-    return (authData[32] & 0x04) !== 0
+    const data = (credential.response as AuthenticatorAssertionResponse).authenticatorData
+    if (!(data instanceof ArrayBuffer) && !ArrayBuffer.isView(data)) return undefined
+    return assertionFlags(copyBytes(data))
   } catch {
     // Diagnostic metadata must never throw or block an otherwise valid unlock.
     return undefined
   }
 }
 
+// Bound upgrade and rotation results already carry the validated assertion.
+// Derive diagnostics from that assertion, not a second set of popup fields.
+export function serializedAssertionFactor(assertion: SerializedCredential) {
+  const credentialId = assertion.rawId
+  try {
+    const data = assertion.response.authenticatorData
+    const authFlags = typeof data === "string" ? assertionFlags(base64ToBytes(data)) : undefined
+    return { credentialId, ...(authFlags ? { authFlags, uv: authFlags.uv } : {}) }
+  } catch {
+    return { credentialId }
+  }
+}
+
+type PasskeyPrfResult = {
+  prfOutput: Uint8Array
+  prfSalt: Uint8Array
+  credentialId: string
+  uv?: boolean
+  authFlags?: PasskeyAuthFlags
+}
+
 export async function assertPasskeyPrf(
   entries: PasskeyPrfSalt[],
   currentRpId: string,
   abortSignal?: AbortSignal,
-): Promise<{ prfOutput: Uint8Array; prfSalt: Uint8Array; credentialId: string; uv?: boolean }> {
+): Promise<PasskeyPrfResult> {
   const assertion = (await navigator.credentials.get(
     credentialRequestOptions(passkeyPrfAssertionOptions(entries, currentRpId), abortSignal),
   )) as PublicKeyCredential | null
@@ -363,13 +386,13 @@ export async function assertPasskeyPrf(
   const prfOutput = readPasskeyPrfResult(assertion)
   try {
     const credentialId = bytesToBase64(assertion.rawId)
-    const uv = readAssertionUv(assertion)
+    const authFlags = readAssertionFlags(assertion)
     const used = entries.find((entry) => entry.credentialId === credentialId)
     return {
       prfOutput,
       prfSalt: used?.prfSalt ?? entries[0].prfSalt,
       credentialId,
-      ...(uv !== undefined ? { uv } : {}),
+      ...(authFlags ? { authFlags, uv: authFlags.uv } : {}),
     }
   } catch (error) {
     prfOutput.fill(0)
@@ -387,26 +410,20 @@ export async function assertPasskeyPrfWithAssertion(
   challenge: Uint8Array,
   abortSignal?: AbortSignal,
   timeout?: number,
-): Promise<{
-  prfOutput: Uint8Array
-  prfSalt: Uint8Array
-  credentialId: string
-  assertion: SerializedCredential
-}> {
+): Promise<PasskeyPrfResult & { assertion: SerializedCredential }> {
   const publicKey = passkeyPrfAssertionOptions(entries, currentRpId, challenge)
   if (timeout !== undefined) publicKey.timeout = timeout
   const credential = (await navigator.credentials.get(
     credentialRequestOptions(publicKey, abortSignal),
   )) as PublicKeyCredential | null
   if (!credential) throw new Error("passkey-cancelled")
-  const prfOutput = readPasskeyPrfResult(credential)
-  const credentialId = bytesToBase64(credential.rawId)
-  const used = entries.find((entry) => entry.credentialId === credentialId)
+  const assertion = serializeAssertionCredential(credential)
+  const used = entries.find((entry) => entry.credentialId === assertion.rawId)
   return {
-    prfOutput,
+    prfOutput: readPasskeyPrfResult(credential),
     prfSalt: used?.prfSalt ?? entries[0].prfSalt,
-    credentialId,
-    assertion: serializeAssertionCredential(credential),
+    ...serializedAssertionFactor(assertion),
+    assertion,
   }
 }
 
@@ -416,9 +433,14 @@ export async function confirmWithPasskeyUv(
   challenge: Uint8Array,
   abortSignal?: AbortSignal,
 ): Promise<void> {
-  const assertion = (await navigator.credentials.get(
-    credentialRequestOptions(passkeyUserVerificationOptions(entries, currentRpId, challenge), abortSignal),
-  )) as PublicKeyCredential | null
+  const options = credentialRequestOptions(passkeyUserVerificationOptions(entries, currentRpId, challenge), abortSignal)
+  let assertion: Credential | null
+  try {
+    assertion = await navigator.credentials.get(options)
+  } catch (error) {
+    // UV-only confirmation has no unlock factor. Never forward browser text.
+    throw new Error(isWebAuthnCancellationError(error) ? "passkey-cancelled" : "passkey-verification-failed")
+  }
   if (!assertion) throw new Error("passkey-cancelled")
 }
 

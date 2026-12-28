@@ -70,12 +70,52 @@ interface RpcSuccess {
   result: unknown
 }
 
+export type PasskeyAuthFlags = { up: boolean; uv: boolean; be: boolean; bs: boolean }
+export type PasskeyErrorDiagnostics = {
+  auth_flags?: PasskeyAuthFlags
+  factor_match?: "matched" | "unmatched" | "unknown"
+  copy_index?: number
+}
+
+// Project, never spread, data from a popup or an exception into the public RPC.
+export function sanitizeAuthFlags(value: unknown): PasskeyAuthFlags | undefined {
+  if (!isRecord(value)) return undefined
+  const { up, uv, be, bs } = value
+  if (typeof up !== "boolean" || typeof uv !== "boolean" || typeof be !== "boolean" || typeof bs !== "boolean") return undefined
+  return { up, uv, be, bs }
+}
+
+function sanitizeDiagnostics(value: unknown): PasskeyErrorDiagnostics | undefined {
+  if (!isRecord(value)) return undefined
+  const flags = sanitizeAuthFlags(value.auth_flags)
+  const { factor_match, copy_index } = value
+  const clean: PasskeyErrorDiagnostics = {}
+  if (flags) clean.auth_flags = flags
+  if (factor_match === "matched" || factor_match === "unmatched" || factor_match === "unknown") {
+    clean.factor_match = factor_match
+  }
+  // A zero-based JS array index, only meaningful for a match.
+  if (factor_match === "matched" && typeof copy_index === "number" && Number.isInteger(copy_index) && copy_index >= 0 && copy_index < 0xffffffff) {
+    clean.copy_index = copy_index
+  }
+  return flags || clean.factor_match ? clean : undefined
+}
+
+function passkeyFailureMessage(code: string): string | undefined {
+  switch (code) {
+    case "passkey_wrong_credential": return "passkey credential mismatch: the authenticator returned a different passkey than the one registered for this vault"
+    case "passkey_uv_missing": return "passkey user verification missing: the authenticator did not verify the user"
+    case "passkey_prf_mismatch": return "passkey PRF mismatch: the passkey returned a different key than the one that protects this vault"
+    default: return undefined
+  }
+}
+
 interface RpcFailure {
   channel: typeof CHANNEL
   version: typeof VERSION
   id: string
   ok: false
-  error: { code: string; message?: string; retryable?: boolean }
+  error: { code: string; message?: string; retryable?: boolean; diagnostics?: PasskeyErrorDiagnostics }
 }
 
 interface RpcEvent {
@@ -89,10 +129,19 @@ interface RpcEvent {
 export class RpcError extends Error {
   code: string
   retryable: boolean
-  constructor(code: string, message?: string, retryable = false) {
-    super(message ?? code)
+  diagnostics?: PasskeyErrorDiagnostics
+  constructor(code: string, message?: string, retryable = false, diagnostics?: PasskeyErrorDiagnostics) {
+    const fixedMessage = passkeyFailureMessage(code)
+    super(fixedMessage ?? message ?? code)
     this.code = code
     this.retryable = retryable
+    if (fixedMessage) this.diagnostics = sanitizeDiagnostics(diagnostics)
+  }
+
+  toPayload() {
+    const fixedMessage = passkeyFailureMessage(this.code)
+    const diagnostics = fixedMessage ? sanitizeDiagnostics(this.diagnostics) : undefined
+    return { code: this.code, message: fixedMessage ?? this.message, retryable: this.retryable, ...(diagnostics ? { diagnostics } : {}) }
   }
 }
 
@@ -275,10 +324,8 @@ export class RpcServer {
       })
     } catch (err) {
       // Never leak stack traces / exception objects across the boundary.
-      const code = err instanceof RpcError ? err.code : "internal_error"
-      const retryable = err instanceof RpcError ? err.retryable : false
-      const message = err instanceof RpcError ? err.message : undefined
-      this.reply(event.source, this.fail(req.id, code, message, retryable))
+      const error = err instanceof RpcError ? err.toPayload() : { code: "internal_error", retryable: false }
+      this.reply(event.source, { channel: CHANNEL, version: VERSION, id: req.id, ok: false, error })
       if (initialHandshake) this.clearPin()
     } finally {
       this.activeSurfaceSlots.delete(req.id)

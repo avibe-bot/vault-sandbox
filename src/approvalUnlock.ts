@@ -1,5 +1,6 @@
 import { passkeyPrfSaltEntries, unwrapVmk } from "./vaultCrypto"
 import { commitUnlockedVmk, rememberWrapMeta, type VaultOperationSnapshot } from "./vaultLifecycle"
+import type { PasskeyAuthFlags } from "./rpc"
 import { assertPasskeyPrf } from "./webauthn"
 import { type VaultSessionPolicy } from "./policy"
 
@@ -14,6 +15,7 @@ export type ApprovalUnlockAssertion = {
   prfSalt: Uint8Array
   credentialId?: string
   uv?: boolean
+  authFlags?: PasskeyAuthFlags
 }
 
 function abortReason(signal: AbortSignal): Error {
@@ -97,6 +99,7 @@ export async function unlockVmkFromPasskeyPrfAssertion(input: {
       prfSalt: input.assertion.prfSalt,
       ...(input.assertion.credentialId ? { credentialId: input.assertion.credentialId } : {}),
       ...(input.assertion.uv !== undefined ? { uv: input.assertion.uv } : {}),
+      ...(input.assertion.authFlags ? { authFlags: input.assertion.authFlags } : {}),
     })
     throwIfAborted(input.abortSignal)
     const unlocked = commitUnlockedVmk({

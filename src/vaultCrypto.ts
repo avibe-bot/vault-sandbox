@@ -9,7 +9,7 @@ import { keccak_256 } from "@noble/hashes/sha3.js"
 import { copyExactMessage, type ExactMessageInput } from "./exactMessage"
 import { parseHdRecordMetadata, parseHdWrapJson, validateHdEnvelopeFields, type HdRecordMetadata } from "./protectedHd"
 import { hasHdRecordMetadata } from "./protectedHdRaw"
-import { RpcError } from "./rpc"
+import { RpcError, type PasskeyAuthFlags, type PasskeyErrorDiagnostics } from "./rpc"
 
 export const BLIND_BOX_SCHEME = "hpke-x25519-hkdfsha256-aes256gcm-v1"
 export const BLIND_BOX_HPKE_INFO = "avault:blind-box:v1"
@@ -54,6 +54,7 @@ export type PasskeyUnlockFactor = {
   credentialId?: string
   credentialIdBytes?: BytesLike
   uv?: boolean
+  authFlags?: PasskeyAuthFlags
 }
 
 export type PasskeyPrfCopy = {
@@ -599,29 +600,27 @@ function isWellSizedPasskeyCopy(copy: PasskeyPrfCopy): boolean {
   }
 }
 
-function isCredentialIdMismatchAfterAuthFailure(copy: PasskeyPrfCopy, factor: PasskeyUnlockFactor): boolean {
-  if (typeof copy.credential_id !== "string" || copy.credential_id.length === 0) return false
-  if (factor.credentialIdBytes === undefined && (typeof factor.credentialId !== "string" || factor.credentialId.length === 0)) {
-    return false
-  }
+function credentialMatch(copy: PasskeyPrfCopy, factor: PasskeyUnlockFactor): boolean | undefined {
+  if (!copy.credential_id || (!factor.credentialId && factor.credentialIdBytes === undefined)) return undefined
   try {
     const stored = base64ToBytes(copy.credential_id)
     const returned =
       factor.credentialIdBytes !== undefined
         ? toUint8Array(factor.credentialIdBytes, "credentialId")
         : base64ToBytes(factor.credentialId as string)
-    if (stored.length === 0 || returned.length === 0) return false
-    return !equalBytes(returned, stored)
+    if (stored.length === 0 || returned.length === 0) return undefined
+    return equalBytes(returned, stored)
   } catch {
-    return false
+    return undefined
   }
 }
 
 export async function unwrapVmk(wrapMeta: string | WrapMeta, factor: PasskeyUnlockFactor): Promise<Uint8Array> {
   const meta = parseWrapMeta(wrapMeta)
   let sawValidCopyAuthError = false
-  let wrongCredential = false
-  for (const copy of meta.copies) {
+  let matchedIndex: number | null = null
+  let sawAnyStoredCredentialId = false
+  for (const [index, copy] of meta.copies.entries()) {
     try {
       if (copy.kind === "passkey") {
         const vmk = await unwrapPasskeyCopy(copy, factor)
@@ -636,30 +635,24 @@ export async function unwrapVmk(wrapMeta: string | WrapMeta, factor: PasskeyUnlo
     } catch (error) {
       if (copy.kind === "passkey" && error instanceof CopyDecryptAuthError && isWellSizedPasskeyCopy(copy)) {
         sawValidCopyAuthError = true
-        if (isCredentialIdMismatchAfterAuthFailure(copy, factor)) {
-          wrongCredential = true
-        }
+        const match = credentialMatch(copy, factor)
+        if (match !== undefined) sawAnyStoredCredentialId = true
+        if (match && matchedIndex === null) matchedIndex = index
       }
       // Wrong factor or corrupt copy; try the next independent VMK copy.
     }
   }
   if (sawValidCopyAuthError) {
-    if (wrongCredential) {
-      throw new RpcError(
-        "passkey_wrong_credential",
-        "passkey credential mismatch: the authenticator returned a different passkey than the one registered for this vault",
-      )
+    // Only comparable IDs can establish a mismatch. A match wins over any
+    // other failed copy, regardless of order, and never gates a valid unwrap.
+    const diagnostics: PasskeyErrorDiagnostics = {
+      ...(factor.authFlags ? { auth_flags: factor.authFlags } : {}),
+      factor_match: matchedIndex !== null ? "matched" : sawAnyStoredCredentialId ? "unmatched" : "unknown",
+      ...(matchedIndex !== null ? { copy_index: matchedIndex } : {}),
     }
-    if (factor.uv === false) {
-      throw new RpcError(
-        "passkey_uv_missing",
-        "passkey user verification missing: the authenticator did not verify the user",
-      )
-    }
-    throw new RpcError(
-      "passkey_prf_mismatch",
-      "passkey PRF mismatch: the passkey returned a different key than the one that protects this vault",
-    )
+    const code = diagnostics.factor_match === "unmatched" ? "passkey_wrong_credential"
+      : (factor.authFlags?.uv ?? factor.uv) === false ? "passkey_uv_missing" : "passkey_prf_mismatch"
+    throw new RpcError(code, undefined, false, diagnostics)
   }
   throw new Error("no protected VMK copy could be unwrapped")
 }
