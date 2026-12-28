@@ -142,7 +142,7 @@ describe("passkeyRotateUi Tap 1 / Waiting / Tap 2 / Tap 3 cards", () => {
 
     // Tap 1 -> Tap 2 waiting state
     const waiting = passkeyRotateWaitingSpec()
-    expect(t(waiting.subtitle)).toBe("更换通行密钥 · 第 2 次，共 3 次")
+    expect(t(waiting.subtitle as string)).toBe("更换通行密钥 · 第 2 次，共 3 次")
     expect(t(waiting.status)).toBe("正在准备下一步…")
 
     // Tap 2 (change-tap2)
@@ -188,7 +188,7 @@ describe("passkeyRotateUi Tap 1 / Waiting / Tap 2 / Tap 3 cards", () => {
     })
 
     const waiting = passkeyRotateWaitingSpec()
-    expect(t(waiting.subtitle)).toBe("Change Passkey · 2 of 3")
+    expect(t(waiting.subtitle as string)).toBe("Change Passkey · 2 of 3")
     expect(t(waiting.status)).toBe("Preparing next step…")
 
     const tap2 = passkeyRotateCreateCard("max-app.avibe.bot")
@@ -368,10 +368,37 @@ describe("passkeyRotateUi Tap 1 / Waiting / Tap 2 / Tap 3 cards", () => {
     const noneOnly = passkeyRotateNothingOpensCard({ subject: "STRIPE_LIVE_KEY", only: true })
     expect(t(noneOnly.title as string)).toBe("这把通行密钥打不开保护档了")
 
-    // EN parity smoke
+    // EN parity smoke + Designer #6/#7 checks
     setLocale("en")
     expect(t(expUnknownAdd.title as string)).toBe("Time is up")
     expect(collectText(renderFacts(expUnknownAdd.passkeyRotate))).not.toContain("nothing changed")
     expect(t(expUnchanged.title as string)).toBe("Time is up — nothing changed")
+    expect(t(rep2Unrec.secondaryLinkLabel as string)).toBe("Can't create a new one now? Revoke the old one first")
+
+    // Capitalize "Passkey created ..." at start of EN OpenWithOther title
+    const unplacedFailEn = passkeyRotateOpenWithOtherCard({
+      subject: "STRIPE_LIVE_KEY",
+      failedKey: { createdAt: "2025-12-27T08:00:00Z" },
+      otherKey: { providerId: "1password", createdAt: "2026-01-04T08:00:00Z" },
+    })
+    expect(t((unplacedFailEn.title as { key: string; params: Record<string, string> }).key, (unplacedFailEn.title as { key: string; params: Record<string, string> }).params)).toMatch(/^Passkey created /)
+
+    // Waiting spec for two-passkeys add/replace uses 「第 2 步，共 3 步」 (not legacy 「更换通行密钥 · 第 2 次」)
+    setLocale("zh")
+    const addWaiting = passkeyRotateWaitingSpec("add", "demo-app.avibe.bot")
+    expect(t(addWaiting.title)).toBe("在另一个位置创建第二把")
+    expect((addWaiting.subtitle as { text: string }).text).toBe("第 2 步，共 3 步 · demo-app.avibe.bot")
+    const repWaiting = passkeyRotateWaitingSpec("replace", "demo-app.avibe.bot")
+    expect(t(repWaiting.title)).toBe("创建新的通行密钥")
+    expect((repWaiting.subtitle as { text: string }).text).toBe("第 2 步，共 3 步 · demo-app.avibe.bot")
+
+    // Two-passkeys Step 1 and Step 3 cards keep Cancel visible (hideCancel omitted) & Step 3 failed renders retry alert
+    expect(add1.hideCancel).toBeUndefined()
+    const add3Failed = passkeyRotateVerifyCard(verifyContext({ mode: "add" }), {
+      newProviderId: "1password",
+      failed: true,
+    })
+    expect(add3Failed.hideCancel).toBeUndefined()
+    expect(collectText(renderFacts(add3Failed.passkeyRotate))).toContain("这一次没能打开，现有设置没有改动。可以再试一次。")
   })
 })

@@ -126,7 +126,7 @@ export type PasskeyRotateCardFacts =
 
 export type PasskeyRotateWaitingSpec = {
   title: I18nKey
-  subtitle: I18nKey
+  subtitle: TextSpec
   status: I18nKey
 }
 
@@ -412,10 +412,14 @@ export function passkeyRotateOpenWithOtherCard(input: {
   hideCancel?: boolean
 }): PasskeyRotateCardSpec {
   const locale = getLocale()
-  const failedName =
+  const rawFailedName =
     input.failedKey.label && input.failedKey.label.length > 0
       ? input.failedKey.label
       : formatPasskeyName(input.failedKey, locale, input.otherKey)
+  const failedName =
+    locale === "en" && rawFailedName.length > 0
+      ? rawFailedName.charAt(0).toUpperCase() + rawFailedName.slice(1)
+      : rawFailedName
   const otherShort =
     input.otherKey.label && input.otherKey.label.length > 0
       ? (locale === "zh" ? setIntoZh(input.otherKey.label) : input.otherKey.label)
@@ -454,7 +458,17 @@ export function passkeyRotateNothingOpensCard(input: {
   }
 }
 
-export function passkeyRotateWaitingSpec(): PasskeyRotateWaitingSpec {
+export function passkeyRotateWaitingSpec(
+  mode?: PasskeyRotateMode,
+  vaultHost?: string,
+): PasskeyRotateWaitingSpec {
+  if (mode === "add" || mode === "replace") {
+    return {
+      title: mode === "add" ? "passkeyTwoKeys.addStep2Title" : "passkeyTwoKeys.replaceStep2Title",
+      subtitle: vaultHost ? stepSubtitle(2, vaultHost) : i18nText("passkeyTwoKeys.step", { step: 2 }),
+      status: "passkeyRotate.tap2Waiting",
+    }
+  }
   return {
     title: "passkeyRotate.tap2Title",
     subtitle: "passkeyRotate.tap2Step",

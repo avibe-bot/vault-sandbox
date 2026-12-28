@@ -470,7 +470,7 @@ const STRINGS = {
     "passkeyTwoKeys.replaceStep2OnlyWhere": "You can save it in the same place as the old one or choose another place.",
     "passkeyTwoKeys.replaceStep2OtherWhere": "Save it in a place separate from {{taken}}.",
     "passkeyTwoKeys.replaceStep2Confirm": "Create new passkey",
-    "passkeyTwoKeys.replaceStep2RevokeLink": "No new device handy — revoke the old one first",
+    "passkeyTwoKeys.replaceStep2RevokeLink": "Can't create a new one now? Revoke the old one first",
     "passkeyTwoKeys.revokeTitle": "Revoke the old passkey first",
     "passkeyTwoKeys.revokeLead": "After you confirm, Protected entries will be re-encrypted and {{oldKey}} will be revoked immediately.",
     "passkeyTwoKeys.revokeBody": "Only {{otherKey}} will remain. Add a second passkey again soon as a backup.",

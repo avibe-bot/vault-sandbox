@@ -2080,5 +2080,68 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     })
     rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))!.click()
     expect((await malformedP).ok).toBe(false)
+
+    // Sequence 5 (Designer #2 / Vault lead 23174): Step-3 verifyReplacementPasskey expiry
+    // emits passkey_rotate_expired (madePasskey: true), leaves popup open on fail-safe
+    // time-over-unknown, and accepts resolvePasskeyRotateExpired("unchanged-made")!
+    const rtStep3 = await bootSandboxContext()
+    const step3Msgs: Array<Record<string, unknown>> = []
+    let step3PopupRef: { closed: boolean } | undefined
+    rtStep3.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-verify") {
+        step3PopupRef = popup
+        // Popup hits unchanged expiresAt / 5-retry cap in Step 3
+        rtStep3.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-error",
+          id: popup.id,
+          code: "passkey_rotate_expired",
+          message: "passkey rotation expired",
+          retryable: true,
+          madePasskey: true,
+        })
+      }
+    })
+    rtStep3.setPopupMessageHandler((_popup, msg) => { step3Msgs.push(msg) })
+    const w2New = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0Id },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1Id },
+      ]),
+      { rpId: "sandbox.avibe.bot", vaultUserHandle: handle1 },
+    )
+    const verCtxExp: PasskeyRotateVerifyContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_VERIFY_PURPOSE,
+      rotationId: "rpc_step3_expire_rot_1234",
+      challengeId: "chg_step3_exp",
+      nonce: b64(bytes(0x88, 32)),
+      serverNonce: "rpc_step3_srv_nonce_12345",
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: "sandbox.avibe.bot",
+      origin: SANDBOX_ORIGIN,
+      vaultHost: "app.avibe.bot",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(wrap2),
+      newRootSha256: rootWrapMetaSha256(w2New),
+      factor: { factorId: "f1", credentialId: cred1Id },
+    }
+    const winStep3 = "preopen_step3_exp_12345"
+    const step3P = rtStep3.rpc(
+      "verifyReplacementPasskey",
+      { context: verCtxExp, stagedNewWrapMeta: w2New, sampleRecord: null },
+      winStep3,
+    )
+    rtStep3.preopenWindow(winStep3)
+    const step3Res = await step3P
+    expect(step3Res.ok).toBe(false)
+    expect(step3Res.error).toMatchObject({ code: "passkey_rotate_expired", madePasskey: true })
+    expect(step3PopupRef?.closed).toBe(false)
+    const step3Resolved = await rtStep3.rpc("resolvePasskeyRotateExpired", { outcome: "unchanged-made", flow: "add" })
+    expect(step3Resolved).toMatchObject({ ok: true, result: { ok: true, delivered: true } })
+    expect(step3Msgs).toContainEqual(
+      expect.objectContaining({ type: "passkey-rotate-step2-expired", outcome: "unchanged-made", flow: "add" }),
+    )
   })
 })
