@@ -3237,6 +3237,9 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
         createdRegistration: createdResult.registration,
         ...(parsed.records !== undefined ? { records: parsed.records } : {}),
         ...(parsed.existingProviderId !== undefined ? { existingProviderId: parsed.existingProviderId } : {}),
+        ...(parsed.allowLegacyAppleConfirm !== undefined
+          ? { allowLegacyAppleConfirm: parsed.allowLegacyAppleConfirm }
+          : {}),
         prfOutput,
         prfSalt,
       })

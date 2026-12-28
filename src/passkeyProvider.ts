@@ -292,19 +292,32 @@ export function inspectAttestationRegistration(registration: AuthzRegistration):
 
 /**
  * Enforce independence rules between an existing/surviving passkey's provider
- * and a newly created passkey's provider (CONTRACT-TWO-PASSKEYS.md §2):
- *  - Apple Passwords beside Apple Passwords -> RpcError("passkey_same_store_apple")
+ * and a newly created passkey's provider (CONTRACT-TWO-PASSKEYS.md §2 & §2b):
+ *  - Apple Passwords beside Apple Passwords -> RpcError("passkey_same_store_apple") (never overridable)
+ *  - Legacy unrecorded-place key (null/undefined) + Apple Passwords -> RpcError("passkey_legacy_apple_unconfirmed")
+ *    unless `allowLegacyAppleConfirm === true`
  *  - Same synced cloud password manager -> RpcError("passkey_same_store")
  *  - Unknown / all-zero AAGUID -> ACCEPTED with independence: "unverified"
  */
 export function assertIndependentPasskeyStore<T extends { providerId: PasskeyProviderId; independence: PasskeyIndependence }>(
   existingProviderId: PasskeyProviderId | null | undefined,
   newProvider: T,
+  options?: { allowLegacyAppleConfirm?: boolean },
 ): T {
   if (existingProviderId === "apple_passwords" && newProvider.providerId === "apple_passwords") {
     throw new RpcError(
       "passkey_same_store_apple",
       "second passkey cannot be stored in Apple Passwords alongside an existing Apple Passwords passkey",
+    )
+  }
+  if (
+    (existingProviderId === null || existingProviderId === undefined) &&
+    newProvider.providerId === "apple_passwords" &&
+    options?.allowLegacyAppleConfirm !== true
+  ) {
+    throw new RpcError(
+      "passkey_legacy_apple_unconfirmed",
+      "cannot store second passkey in Apple Passwords without confirming the legacy passkey is stored elsewhere",
     )
   }
   if (

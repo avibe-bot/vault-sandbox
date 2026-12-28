@@ -1567,4 +1567,149 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       vault.rewrapProtectedDek({ dek_nonce: b64(bytes(1, 12)), wrapped_dek: b64(bytes(2, 48)) }, vmk, null as unknown as Uint8Array, { name: "A", kind: "static" }),
     ).rejects.toThrow(/must be bytes/)
   })
+
+  it("enforces legacy Key 1 (existingProviderId=null) + Apple Passwords fail-closed guard (§2b) without weakening hard Apple-beside-Apple refusal", async () => {
+    const appleClassified = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd" }),
+    )
+    // Unit level: null/undefined + apple_passwords refuses by default, succeeds only with allowLegacyAppleConfirm: true
+    expect(() => assertIndependentPasskeyStore(null, appleClassified)).toThrow(
+      expect.objectContaining({ code: "passkey_legacy_apple_unconfirmed" }),
+    )
+    expect(() => assertIndependentPasskeyStore(undefined, appleClassified)).toThrow(
+      expect.objectContaining({ code: "passkey_legacy_apple_unconfirmed" }),
+    )
+    expect(assertIndependentPasskeyStore(null, appleClassified, { allowLegacyAppleConfirm: true }).providerId).toBe(
+      "apple_passwords",
+    )
+    // Hard Apple-beside-Apple refusal is NEVER overridable by allowLegacyAppleConfirm: true!
+    expect(() =>
+      assertIndependentPasskeyStore("apple_passwords", appleClassified, { allowLegacyAppleConfirm: true }),
+    ).toThrow(expect.objectContaining({ code: "passkey_same_store_apple" }))
+
+    // Flow level (mode="add"): legacy Key 1 (existingProviderId=null) + Apple Passwords
+    const vmk = vault.newVmk()
+    const w1 = await make1KeyRoot(vmk, handle1)
+    const addCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_legacy_apple",
+      nonce: b64(bytes(0x91, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [cred0],
+    }
+    signRotateContext(addCtx)
+
+    // 1. Refused by default when allowLegacyAppleConfirm is omitted or false
+    for (const confirmFlag of [undefined, false] as const) {
+      await beginAuthorizedRotationSession({
+        context: addCtx,
+        wrapMeta: w1,
+        existingProviderId: null,
+        assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+        prfOutput: new Uint8Array(prf0),
+        prfSalt: sharedSalt,
+      })
+      await expect(
+        completeReplacementPasskeyCreation({
+          rotationId,
+          serverNonce,
+          vaultUserHandle: handle2,
+          rpId: location.hostname,
+          createdCredential: cred1,
+          createdRegistration: makeRegistration({
+            credentialId: cred1.credentialId,
+            aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+          }),
+          ...(confirmFlag !== undefined ? { allowLegacyAppleConfirm: confirmFlag } : {}),
+          prfOutput: new Uint8Array(prf1),
+          prfSalt: sharedSalt,
+        }),
+      ).rejects.toMatchObject({ code: "passkey_legacy_apple_unconfirmed" })
+    }
+
+    // 2. With allowLegacyAppleConfirm: true, STILL enforces cred_new != cred_old and PRF_new != PRF_old!
+    await beginAuthorizedRotationSession({
+      context: addCtx,
+      wrapMeta: w1,
+      existingProviderId: null,
+      assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({
+          credentialId: cred1.credentialId,
+          aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+        }),
+        allowLegacyAppleConfirm: true,
+        prfOutput: new Uint8Array(prf0), // identical PRF still blocked!
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_same_store" })
+
+    // 3. With allowLegacyAppleConfirm: true + distinct cred & PRF -> succeeds!
+    await beginAuthorizedRotationSession({
+      context: addCtx,
+      wrapMeta: w1,
+      existingProviderId: null,
+      assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    const okAdd = await completeReplacementPasskeyCreation({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle2,
+      rpId: location.hostname,
+      createdCredential: cred1,
+      createdRegistration: makeRegistration({
+        credentialId: cred1.credentialId,
+        aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd",
+      }),
+      allowLegacyAppleConfirm: true,
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: sharedSalt,
+    })
+    expect(okAdd.provider?.providerId).toBe("apple_passwords")
+
+    // 4. Known existingProviderId="apple_passwords" + allowLegacyAppleConfirm: true -> STILL hard-refused!
+    await beginAuthorizedRotationSession({
+      context: addCtx,
+      wrapMeta: w1,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(addCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({
+          credentialId: cred1.credentialId,
+          aaguidHex: "dd4ec289-e01d-41c9-bb89-70fa845d4bf2",
+        }),
+        allowLegacyAppleConfirm: true,
+        prfOutput: new Uint8Array(prf1),
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_same_store_apple" })
+  })
 })

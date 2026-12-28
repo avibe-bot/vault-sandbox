@@ -114,6 +114,7 @@ export type PasskeyRotateCreatePayload = {
   authzRegistrationOptions: Record<string, unknown>
   records?: PasskeyRotateRecordInput[]
   existingProviderId?: PasskeyProviderId | null
+  allowLegacyAppleConfirm?: boolean
 }
 export type PasskeyRotateVerifyPayload = {
   context: PasskeyRotateVerifyContext
@@ -604,13 +605,21 @@ export function parsePasskeyRotateAuthorizePayload(value: unknown, location: Pas
 
 export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCreatePayload {
   return checked(() => {
-    const raw = exact(value, ["rotationId", "serverNonce", "vaultUserHandle", "authzRegistrationOptions"], ["records", "existingProviderId"])
+    const raw = exact(
+      value,
+      ["rotationId", "serverNonce", "vaultUserHandle", "authzRegistrationOptions"],
+      ["records", "existingProviderId", "allowLegacyAppleConfirm"],
+    )
     const rotationId = text(raw.rotationId, 128, TOKEN)
     const serverNonce = text(raw.serverNonce, 128, TOKEN)
     const vaultUserHandle = text(raw.vaultUserHandle, 88)
     handleBytes(vaultUserHandle)
     const authzRegistrationOptions = object(snapshot(raw.authzRegistrationOptions, MAX_JSON))
     const existingProviderId = parseOptionalProviderId(raw.existingProviderId)
+    if (raw.allowLegacyAppleConfirm !== undefined && typeof raw.allowLegacyAppleConfirm !== "boolean") {
+      invalid("allowLegacyAppleConfirm must be a boolean")
+    }
+    const allowLegacyAppleConfirm = raw.allowLegacyAppleConfirm as boolean | undefined
     const records = raw.records !== undefined ? parseRecordInputList(snapshot(raw.records, MAX_RECORDS_JSON)) : undefined
     return {
       rotationId,
@@ -619,6 +628,7 @@ export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCr
       authzRegistrationOptions,
       ...(records !== undefined ? { records } : {}),
       ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+      ...(allowLegacyAppleConfirm !== undefined ? { allowLegacyAppleConfirm } : {}),
     }
   })
 }
@@ -904,8 +914,12 @@ function decodeDescriptorCredentialId(value: unknown): Uint8Array {
 export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCreatePayload, now?: number): void {
   const session = authorized(payload.rotationId, now)
   if (session.mode === undefined) {
-    if (payload.records !== undefined || payload.existingProviderId !== undefined) {
-      invalid("legacy rotation does not accept records or existingProviderId")
+    if (
+      payload.records !== undefined ||
+      payload.existingProviderId !== undefined ||
+      payload.allowLegacyAppleConfirm !== undefined
+    ) {
+      invalid("legacy rotation does not accept records, existingProviderId, or allowLegacyAppleConfirm")
     }
   }
   if (session.mode !== "replace" && payload.records !== undefined) {
@@ -1121,8 +1135,12 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
 
     // --- Path A: Legacy 1-key rotation (mode === undefined) ---
     if (session.mode === undefined) {
-      if (input.records !== undefined || input.existingProviderId !== undefined) {
-        invalid("legacy rotation does not accept records or existingProviderId")
+      if (
+        input.records !== undefined ||
+        input.existingProviderId !== undefined ||
+        input.allowLegacyAppleConfirm !== undefined
+      ) {
+        invalid("legacy rotation does not accept records, existingProviderId, or allowLegacyAppleConfirm")
       }
       distinctHandle(session, vaultUserHandle)
       const metadata = session.existingRootMeta
@@ -1165,6 +1183,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
         provider = assertIndependentPasskeyStore(
           effectiveExistingProviderId,
           inspectBoundRegistration(input.createdRegistration, credentialId),
+          { allowLegacyAppleConfirm: input.allowLegacyAppleConfirm === true },
         )
       }
       const copy0 = { ...session.oldCopies[0] }
@@ -1251,6 +1270,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
         provider = assertIndependentPasskeyStore(
           effectiveExistingProviderId,
           inspectBoundRegistration(input.createdRegistration, credentialId),
+          { allowLegacyAppleConfirm: input.allowLegacyAppleConfirm === true },
         )
       }
       const oldSurvivingNonce = base64ToBytes(session.authorizingCopyNonce)
