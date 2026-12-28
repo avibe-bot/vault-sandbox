@@ -103,6 +103,33 @@ export function sanitizeDiagnostics(value: unknown): PasskeyErrorDiagnostics | u
   return flags || clean.factor_match ? clean : undefined
 }
 
+export function sanitizeDriftedCopyIndices(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 16) return undefined
+  const seen = new Set<number>()
+  for (const item of value) {
+    if (typeof item !== "number" || !Number.isInteger(item) || item < 0 || item >= 16) return undefined
+    seen.add(item)
+  }
+  return seen.size > 0 ? Array.from(seen).sort((a, b) => a - b) : undefined
+}
+
+export function sanitizeDriftedDiagnostics(value: unknown): PasskeyErrorDiagnostics[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 16) return undefined
+  const byCopy = new Map<number, PasskeyErrorDiagnostics>()
+  const unindexed: PasskeyErrorDiagnostics[] = []
+  for (const item of value) {
+    const clean = sanitizeDiagnostics(item)
+    if (!clean) return undefined
+    if (clean.copy_index !== undefined) byCopy.set(clean.copy_index, clean)
+    else unindexed.push(clean)
+  }
+  const ordered = Array.from(byCopy.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, diag]) => diag)
+  const combined = [...ordered, ...unindexed]
+  return combined.length > 0 ? combined : undefined
+}
+
 function passkeyFailureMessage(code: string): string | undefined {
   switch (code) {
     case "passkey_wrong_credential": return "passkey credential mismatch: the authenticator returned a different passkey than the one registered for this vault"
@@ -122,6 +149,8 @@ interface RpcFailure {
     message?: string
     retryable?: boolean
     diagnostics?: PasskeyErrorDiagnostics
+    driftedCopyIndices?: number[]
+    driftedDiagnostics?: PasskeyErrorDiagnostics[]
     madePasskey?: boolean
   }
 }
@@ -138,19 +167,29 @@ export class RpcError extends Error {
   code: string
   retryable: boolean
   diagnostics?: PasskeyErrorDiagnostics
+  driftedCopyIndices?: number[]
+  driftedDiagnostics?: PasskeyErrorDiagnostics[]
   madePasskey?: boolean
   constructor(
     code: string,
     message?: string,
     retryable = false,
     diagnostics?: PasskeyErrorDiagnostics,
-    options?: { madePasskey?: boolean },
+    options?: {
+      madePasskey?: boolean
+      driftedCopyIndices?: number[]
+      driftedDiagnostics?: PasskeyErrorDiagnostics[]
+    },
   ) {
     const fixedMessage = passkeyFailureMessage(code)
     super(fixedMessage ?? message ?? code)
     this.code = code
     this.retryable = retryable
     if (fixedMessage) this.diagnostics = sanitizeDiagnostics(diagnostics)
+    if (code === "passkey_prf_mismatch") {
+      this.driftedCopyIndices = sanitizeDriftedCopyIndices(options?.driftedCopyIndices)
+      this.driftedDiagnostics = sanitizeDriftedDiagnostics(options?.driftedDiagnostics)
+    }
     if (code === "passkey_rotate_expired" && typeof options?.madePasskey === "boolean") {
       this.madePasskey = options.madePasskey
     }
@@ -159,11 +198,17 @@ export class RpcError extends Error {
   toPayload() {
     const fixedMessage = passkeyFailureMessage(this.code)
     const diagnostics = fixedMessage ? sanitizeDiagnostics(this.diagnostics) : undefined
+    const driftedCopyIndices =
+      this.code === "passkey_prf_mismatch" ? sanitizeDriftedCopyIndices(this.driftedCopyIndices) : undefined
+    const driftedDiagnostics =
+      this.code === "passkey_prf_mismatch" ? sanitizeDriftedDiagnostics(this.driftedDiagnostics) : undefined
     return {
       code: this.code,
       message: fixedMessage ?? this.message,
       retryable: this.retryable,
       ...(diagnostics ? { diagnostics } : {}),
+      ...(driftedCopyIndices ? { driftedCopyIndices } : {}),
+      ...(driftedDiagnostics ? { driftedDiagnostics } : {}),
       ...(this.code === "passkey_rotate_expired" && typeof this.madePasskey === "boolean"
         ? { madePasskey: this.madePasskey }
         : {}),

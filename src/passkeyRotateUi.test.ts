@@ -304,7 +304,7 @@ describe("passkeyRotateUi Tap 1 / Waiting / Tap 2 / Tap 3 cards", () => {
     const add2UnrecText = collectText(renderFacts(add2Unrec.passkeyRotate))
     expect(add2UnrecText).toContain("第一把存在哪里没有记录，它可能也在苹果「密码」里，所以这把没有加到保险库里。请把这把存到别的地方。")
     expect(add2UnrecText).toContain("苹果「密码」里会多出今天建的这把，留着不碍事。先别去删，免得删错原来那把。")
-    expect(t(add2Unrec.quietConfirmHint as string)).toBe("拿不准就打开「密码」搜 avibe：不止一把，第一把多半就在里面。")
+    expect(t(add2Unrec.quietConfirmHint as string)).toBe("拿不准就打开「密码」搜 avibe-vault：不止一把，第一把多半就在里面。")
     expect(t(add2Unrec.quietConfirmLabel as string)).toBe("第一把不在苹果「密码」里，就存这里")
     expect(add2Unrec.quietConfirmAttemptId).toBe(2)
 
@@ -315,7 +315,7 @@ describe("passkeyRotateUi Tap 1 / Waiting / Tap 2 / Tap 3 cards", () => {
       refusal: "legacy-apple-unconfirmed",
       confirmAttemptId: 3,
     })
-    expect(t(rep2Unrec.quietConfirmHint as string)).toBe("拿不准就打开「密码」搜 avibe：不止一把，另一把多半就在里面。")
+    expect(t(rep2Unrec.quietConfirmHint as string)).toBe("拿不准就打开「密码」搜 avibe-vault：不止一把，另一把多半就在里面。")
     expect(t(rep2Unrec.quietConfirmLabel as string)).toBe("另一把不在苹果「密码」里，就存这里")
     expect(t(rep2Unrec.secondaryLinkLabel as string)).toBe("手边没有新的，先让旧的作废")
 

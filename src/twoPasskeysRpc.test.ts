@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { ed25519 } from "@noble/curves/ed25519.js"
+import { secp256k1 } from "@noble/curves/secp256k1.js"
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import {
@@ -18,7 +19,8 @@ import {
   type PasskeyRotateAuthorizeContext,
   type PasskeyRotateVerifyContext,
 } from "./passkeyRotate"
-import { BUILD, CHANNEL, VERSION } from "./rpc"
+import { BUILD, CHANNEL, RpcError, VERSION } from "./rpc"
+import { revealEnvelopeHash } from "./revealRequest"
 import { STANDARD_REVEAL_PURPOSE, standardRevealChallenge, type StandardRevealContext } from "./standardReveal"
 import {
   STANDARD_UPGRADE_PURPOSE,
@@ -2936,6 +2938,465 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
       expect(excluded2).toContain(b64(oldRaw))
       expect(excluded2).toContain(b64(badRaw))
       expect(posted.at(-1)?.attemptId).toBe(2)
+    }
+  }, 20_000)
+
+  it("PR #73: multi-failed passkey_prf_mismatch reports driftedCopyIndices + driftedDiagnostics (popup cancel/close/timeout + real popup() + inline), approveRelease/reveal/sign return opening copyIndex + rootUnlockProof on unlock, and Gate Deputy Scene H stays on Key 2", async () => {
+    // 0. Closed RpcError sanitizer boundary checks
+    const dirtyErr = new RpcError(
+      "passkey_prf_mismatch",
+      undefined,
+      false,
+      { auth_flags: { up: true, uv: true, be: true, bs: true }, factor_match: "matched", copy_index: 1 },
+      {
+        driftedCopyIndices: [1, 0, 1],
+        driftedDiagnostics: [
+          { auth_flags: { up: true, uv: true, be: true, bs: true }, factor_match: "matched", copy_index: 1, extra: "drop" } as never,
+          { auth_flags: { up: true, uv: true, be: false, bs: false }, factor_match: "matched", copy_index: 0 },
+        ],
+      },
+    )
+    expect(dirtyErr.toPayload()).toEqual({
+      code: "passkey_prf_mismatch",
+      message: "passkey PRF mismatch: the passkey returned a different key than the one that protects this vault",
+      retryable: false,
+      diagnostics: { auth_flags: { up: true, uv: true, be: true, bs: true }, factor_match: "matched", copy_index: 1 },
+      driftedCopyIndices: [0, 1],
+      driftedDiagnostics: [
+        { auth_flags: { up: true, uv: true, be: false, bs: false }, factor_match: "matched", copy_index: 0 },
+        { auth_flags: { up: true, uv: true, be: true, bs: true }, factor_match: "matched", copy_index: 1 },
+      ],
+    })
+    // Invalid indices or non-mismatch codes never carry driftedCopyIndices / driftedDiagnostics
+    expect(new RpcError("passkey_prf_mismatch", undefined, false, undefined, { driftedCopyIndices: [-1] }).toPayload().driftedCopyIndices).toBeUndefined()
+    expect(new RpcError("authorization_cancelled", "cancel", true, undefined, { driftedCopyIndices: [0] }).toPayload().driftedCopyIndices).toBeUndefined()
+
+    const rt = await bootSandboxContext()
+    const vmk = vault.newVmk()
+    const sharedSalt = bytes(0x7e, 32)
+    const cred0Raw = bytes(0x55, 16)
+    const cred1Raw = bytes(0x56, 16)
+    const cred0Id = b64(cred0Raw)
+    const cred1Id = b64(cred1Raw)
+    const prf0 = bytes(0x65, 32)
+    const prf1 = bytes(0x66, 32)
+    const prfDrifted = bytes(0x6f, 32)
+    const handle1 = b64(bytes(0x75, 32))
+    const daemonPriv = bytes(0x76, 32)
+    const daemonMeta: vault.VaultRootMetadata = {
+      daemon: { verificationKeys: [{ keyId: "dk_73", alg: "ed25519", publicKey: b64(ed25519.getPublicKey(daemonPriv)) }] },
+    }
+    const wrap2Base = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0Id },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1Id },
+      ]),
+      { rpId: "sandbox.avibe.bot", vaultUserHandle: handle1 },
+    )
+    const wrap2 = vault.withRootMetadata(wrap2Base, await vault.protectRootMetadata(vmk, daemonMeta, wrap2Base))
+    const expectedProof = await vault.computeRootUnlockProof(vmk, wrap2)
+    const uiContext = {
+      subject: "STRIPE_LIVE_KEY",
+      keys: [
+        { credentialId: cred0Id, providerId: "apple_passwords" as const, createdAt: "2026-12-01T00:00:00Z" },
+        { credentialId: cred1Id, providerId: "1password" as const, createdAt: "2026-12-10T00:00:00Z" },
+      ],
+    }
+    const sealed = await vault.sealProtected(utf8.encode("sk_live_pr73"), vmk, { name: "STRIPE_LIVE_KEY", kind: "static" })
+    const packed = vault.packProtectedRecord(sealed, wrap2, { kind: "static", name: "STRIPE_LIVE_KEY" })
+    const avaultPub = (await vault.generateStandardUpgradeKeypair()).publicKeyB64
+    const fp = await vault.avaultPublicKeyFingerprint(avaultPub)
+    const opHash = vault.bytesToHexString(await vault.blindBoxAgentDeliverOperationHash("STRIPE_LIVE_KEY", 300))
+    const makeRelCtx = (reqId: string) => {
+      const expIso = new Date(Date.now() + 180_000).toISOString()
+      const unsigned = {
+        v: 2 as const,
+        purpose: "agent-deliver" as const,
+        requestId: reqId,
+        grantId: `grt_${reqId}`,
+        display: {
+          secrets: [{ name: "STRIPE_LIVE_KEY", kind: "static" as const }],
+          sessionLabel: "对账",
+          command: "python settle.py",
+          egress: "api.stripe.com",
+          source: { env: ["STRIPE_LIVE_KEY"] },
+          grantTtlSeconds: 300,
+        },
+        release: {
+          name: "STRIPE_LIVE_KEY",
+          ttlSecs: 300,
+          approvalNonce: Array.from({ length: 16 }, (_, i) => i + 1),
+          approvalExpiresAtUnix: Math.floor(Date.parse(expIso) / 1000),
+          operationHash: opHash,
+        },
+        agent: { publicKey: { public_key: avaultPub, fingerprint: fp }, fingerprint: fp },
+        expiresAt: expIso,
+      }
+      const placeholder = { ...unsigned, signature: { alg: "ed25519" as const, keyId: "dk_73", value: "" } }
+      return {
+        ...unsigned,
+        signature: {
+          alg: "ed25519" as const,
+          keyId: "dk_73",
+          value: b64(ed25519.sign(utf8.encode(signedOperationContextMessage(placeholder)), daemonPriv)),
+        },
+      }
+    }
+    const diag0 = { auth_flags: { up: true, uv: true, be: true, bs: true }, factor_match: "matched" as const, copy_index: 0 }
+    const diag1 = { auth_flags: { up: true, uv: true, be: true, bs: true }, factor_match: "matched" as const, copy_index: 1 }
+
+    // === 1. Designer 23468 #1: BOTH keys fail (0 & 1) -> cancel, direct close, AND timeout all report driftedCopyIndices=[0, 1] + driftedDiagnostics=[diag0, diag1] + diagnostics=diag1 ===
+    // 1a. Top-level popup: both fail -> Cancel
+    rt.setPopupHandler((popup) => {
+      rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, copyIndex: 0, diagnostics: diag0 })
+      rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, copyIndex: 1, diagnostics: diag1 })
+      rt.dispatch(popup, {
+        build: BUILD,
+        type: "authorization-error",
+        id: popup.id,
+        code: "passkey_prf_mismatch",
+        diagnostics: diag1,
+        driftedCopyIndices: [0, 1],
+        driftedDiagnostics: [diag0, diag1],
+      })
+    })
+    const winBothC = "preopen_both_c_1234567"
+    const bothCP = rt.rpc("approveRelease", { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeRelCtx("req_73_bc") }] }, winBothC)
+    rt.preopenWindow(winBothC)
+    const bothCRes = await bothCP
+    expect(bothCRes.ok).toBe(false)
+    expect(bothCRes.error).toMatchObject({
+      code: "passkey_prf_mismatch",
+      diagnostics: diag1,
+      driftedCopyIndices: [0, 1],
+      driftedDiagnostics: [diag0, diag1],
+    })
+
+    // 1b & 1c. Top-level popup: both fail -> direct window close AND timeout (iframe-side accumulation!)
+    vi.useFakeTimers()
+    try {
+      rt.setPopupHandler((popup) => {
+        rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, copyIndex: 0, diagnostics: diag0 })
+        rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, copyIndex: 1, diagnostics: diag1 })
+        popup.closed = true
+      })
+      const winBothX = "preopen_both_x_1234567"
+      const bothXP = rt.rpc("approveRelease", { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeRelCtx("req_73_bx") }] }, winBothX)
+      rt.preopenWindow(winBothX)
+      await vi.advanceTimersByTimeAsync(4_000)
+      const bothXRes = await bothXP
+      expect(bothXRes.ok).toBe(false)
+      expect(bothXRes.error).toMatchObject({
+        code: "passkey_prf_mismatch",
+        diagnostics: diag1,
+        driftedCopyIndices: [0, 1],
+        driftedDiagnostics: [diag0, diag1],
+      })
+
+      rt.setPopupHandler((popup) => {
+        rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, copyIndex: 0, diagnostics: diag0 })
+        rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, copyIndex: 1, diagnostics: diag1 })
+      })
+      const winBothT = "preopen_both_t_1234567"
+      const bothTP = rt.rpc("approveRelease", { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeRelCtx("req_73_bt") }] }, winBothT)
+      rt.preopenWindow(winBothT)
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 2_000)
+      const bothTRes = await bothTP
+      expect(bothTRes.ok).toBe(false)
+      expect(bothTRes.error).toMatchObject({
+        code: "passkey_prf_mismatch",
+        diagnostics: diag1,
+        driftedCopyIndices: [0, 1],
+        driftedDiagnostics: [diag0, diag1],
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 1d. Inline unlock with uiContext: both keys fail -> Cancel -> driftedCopyIndices=[0, 1] + driftedDiagnostics=[diag0, diag1]
+    let inlineFailTry = 0
+    rt.setGetHandler(async () => {
+      inlineFailTry += 1
+      const raw = inlineFailTry === 1 ? cred0Raw : cred1Raw
+      return {
+        rawId: raw.slice().buffer,
+        response: { authenticatorData: authDataWithFlags(0x1d) },
+        getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prfDrifted).buffer } } }),
+      }
+    })
+    const inlineBothP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+    await rt.clickContinue()
+    await vi.waitFor(() => expect(rt.dom.card.querySelector("h1")?.textContent).toContain("can no longer open"))
+    await rt.clickContinue()
+    await vi.waitFor(() => expect(rt.dom.card.querySelector("h1")?.textContent).toContain("Neither"))
+    rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))!.click()
+    const inlineBothRes = await inlineBothP
+    expect(inlineBothRes.ok).toBe(false)
+    expect(inlineBothRes.error).toMatchObject({
+      code: "passkey_prf_mismatch",
+      diagnostics: diag1,
+      driftedCopyIndices: [0, 1],
+      driftedDiagnostics: [diag0, diag1],
+    })
+
+    // === 2. Steward 23489 #2: Opening copyIndex (+ rootSha256 + rootUnlockProof) on approveRelease, reveal, and sign ===
+    // 2a. approveRelease unlocking with Key 2 (copyIndex: 1) + failover drift on Key 1
+    rt.setPopupHandler((popup) => {
+      rt.dispatch(popup, {
+        build: BUILD,
+        type: "authorization-approved",
+        id: popup.id,
+        result: {
+          kind: "unlock",
+          prfOutput: b64(prf1),
+          prfSalt: b64(sharedSalt),
+          credentialId: cred1Id,
+          uv: true,
+          driftedCopyIndices: [0],
+          driftedDiagnostics: [diag0],
+        },
+      })
+    })
+    const winRelOk = "preopen_73_rel_ok_1234"
+    const relOkP = rt.rpc("approveRelease", { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeRelCtx("req_73_ok") }] }, winRelOk)
+    rt.preopenWindow(winRelOk)
+    const relOkRes = await relOkP
+    expect(relOkRes).toMatchObject({
+      ok: true,
+      result: {
+        copyIndex: 1,
+        rootSha256: expectedProof.rootSha256,
+        rootUnlockProof: expectedProof.rootUnlockProof,
+        driftedCopyIndices: [0],
+        driftedDiagnostics: [diag0],
+      },
+    })
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+
+    // 2b. reveal unlocking with Key 2 (copyIndex: 1) -> returns copyIndex, rootSha256, rootUnlockProof!
+    const makeRevealCtx = (reqId: string) => {
+      const unsigned = {
+        v: 2 as const,
+        purpose: "reveal" as const,
+        requestId: reqId,
+        display: { secrets: [{ name: "STRIPE_LIVE_KEY", kind: "static" as const }] },
+        release: { name: "STRIPE_LIVE_KEY", envelopeHash: { alg: "sha256" as const, digest: revealEnvelopeHash(packed) } },
+        expiresAt: new Date(Date.now() + 180_000).toISOString(),
+        signature: { alg: "ed25519" as const, keyId: "dk_73", value: "" },
+      }
+      unsigned.signature.value = b64(ed25519.sign(utf8.encode(signedOperationContextMessage(unsigned)), daemonPriv))
+      return unsigned
+    }
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "protected-display") {
+        rt.dispatch(popup, { build: BUILD, type: "authorization-approved", id: popup.id, result: { kind: "displayed" } })
+        return
+      }
+      rt.dispatch(popup, {
+        build: BUILD,
+        type: "authorization-approved",
+        id: popup.id,
+        result:
+          req.passkey === "unlock"
+            ? { kind: "unlock", prfOutput: b64(prf1), prfSalt: b64(sharedSalt), credentialId: cred1Id, uv: true }
+            : { kind: "confirmed" },
+      })
+    })
+    const winRev1 = "preopen_73_rev1_123456"
+    const rev1P = rt.rpc("reveal", { items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeRevealCtx("req_73_rev1") }] }, winRev1)
+    rt.preopenWindow(winRev1)
+    const rev1Res = await rev1P
+    expect(rev1Res).toMatchObject({
+      ok: true,
+      result: {
+        completed: true,
+        copyIndex: 1,
+        rootSha256: expectedProof.rootSha256,
+        rootUnlockProof: expectedProof.rootUnlockProof,
+      },
+    })
+    // Subsequent reveal while ALREADY unlocked omits copyIndex / rootUnlockProof!
+    const winRev2 = "preopen_73_rev2_123456"
+    const rev2P = rt.rpc("reveal", { items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeRevealCtx("req_73_rev2") }] }, winRev2)
+    rt.preopenWindow(winRev2)
+    const rev2Res = await rev2P
+    expect(rev2Res).toMatchObject({ ok: true, result: { completed: true } })
+    expect(rev2Res.result?.copyIndex).toBeUndefined()
+    expect(rev2Res.result?.rootUnlockProof).toBeUndefined()
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+
+    // 2c. sign (locked -> unlocks with Key 2) -> returns copyIndex: 1, rootSha256, rootUnlockProof!
+    const secpPriv = bytes(0x41, 32)
+    const secpPubHex = bytesToHex(secp256k1.getPublicKey(secpPriv))
+    const keyCtx: vault.ProtectedRecordContext = { name: "SIGN_KEY_73", kind: "keypair", publicKey: secpPubHex }
+    const sealedKey = await vault.sealProtected(secpPriv, vmk, keyCtx)
+    const packedKey = vault.packProtectedRecord(sealedKey, wrap2, keyCtx)
+    const canonicalPreimage = "avault-agent-operation:v1\nsign-73-msg"
+    const digestHex = bytesToHex(createHash("sha256").update(canonicalPreimage).digest())
+    const signingContext = {
+      kind: "avault-agent-operation" as const,
+      canonicalPreimage,
+      digestAlgorithm: "avault-operation-hash-v1" as const,
+      digest: digestHex,
+    }
+    const signCtx = {
+      v: 2 as const,
+      purpose: "sign" as const,
+      requestId: "req_73_sign1",
+      display: { secrets: [{ name: "SIGN_KEY_73", kind: "keypair" as const }], sessionLabel: "对账" },
+      release: {
+        name: "SIGN_KEY_73",
+        scheme: "schnorr-secp256k1-bip340" as const,
+        digest: digestHex,
+        publicKey: secpPubHex,
+        signingContext: structuredClone(signingContext),
+      },
+      expiresAt: new Date(Date.now() + 180_000).toISOString(),
+      signature: { alg: "ed25519" as const, keyId: "dk_73", value: "" },
+    }
+    signCtx.signature.value = b64(ed25519.sign(utf8.encode(signedOperationContextMessage(signCtx)), daemonPriv))
+    const winSign = "preopen_73_sign_123456"
+    const signP = rt.rpc(
+      "sign",
+      {
+        material: { name: "SIGN_KEY_73", envelope: packedKey },
+        scheme: "schnorr-secp256k1-bip340",
+        signingContext,
+        context: signCtx,
+      },
+      winSign,
+    )
+    const signPop = rt.preopenWindow(winSign)
+    const signRes = await signP
+    signPop.close()
+    expect(signRes.error).toBeUndefined()
+    expect(signRes).toMatchObject({
+      ok: true,
+      result: {
+        scheme: "schnorr-secp256k1-bip340",
+        copyIndex: 1,
+        rootSha256: expectedProof.rootSha256,
+        rootUnlockProof: expectedProof.rootUnlockProof,
+      },
+    })
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+
+    // === 3. Real top-level popup(): multi-failed error reporting (0 & 1 fail -> Cancel) + Gate Deputy 23446 Scene H ===
+    async function bootRealPopup73(
+      wrapMeta: string,
+      get: (o: CredentialRequestOptions) => Promise<unknown>,
+    ) {
+      vi.resetModules()
+      const events = new EventTarget()
+      const posted: Array<Record<string, unknown>> = []
+      const id = "popup-pr73-real-123456"
+      const opener = { frames: [], postMessage: (m: Record<string, unknown>) => { posted.push(structuredClone(m)) } }
+      const nav = { credentials: { get: vi.fn(get), create: vi.fn() }, userAgent: "Macintosh", platform: "MacIntel", maxTouchPoints: 0 }
+      const h = `#mode=authorize&id=${id}&locale=en&theme=dark`
+      const win: Record<string, unknown> = {
+        location: { origin: SANDBOX_ORIGIN, hostname: "sandbox.avibe.bot", href: `${SANDBOX_ORIGIN}/index.html${h}`, hash: h, search: "" },
+        navigator: nav,
+        opener,
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        open: vi.fn(),
+        close: vi.fn(),
+      }
+      win.self = win.top = win.parent = win
+      vi.stubGlobal("window", win)
+      vi.stubGlobal("navigator", nav)
+      vi.stubGlobal("BroadcastChannel", undefined)
+      const dom = installCardDocument(vi.stubGlobal)
+      const mod = await import("./main")
+      await vi.waitFor(() => expect(posted.some((m) => m.type === "authorization-ready")).toBe(true))
+      const ev = new Event("message")
+      Object.assign(ev, {
+        origin: SANDBOX_ORIGIN,
+        source: opener,
+        data: {
+          type: "authorization-request",
+          build: BUILD,
+          id,
+          request: mod.serializeAuthorizationRequest({
+            prompt: { title: { text: "Unlock" }, subtitle: { text: "Confirm" }, label: { text: "Continue" } },
+            wrapMeta,
+            passkey: "unlock",
+          } as never),
+        },
+      })
+      events.dispatchEvent(ev)
+      const press = async (secondary = false) => {
+        await vi.waitFor(
+          () => expect(dom.card.querySelectorAll("button").find((b) => (secondary ? b.classList.contains("secondary") : !b.classList.contains("secondary")) && !b.disabled)).toBeTruthy(),
+          { timeout: 2000, interval: 10 },
+        )
+        dom.card.querySelectorAll("button").find((b) => (secondary ? b.classList.contains("secondary") : !b.classList.contains("secondary")) && !b.disabled)!.click()
+      }
+      return { posted, dom, press }
+    }
+
+    // 3a. Real popup(): BOTH keys fail -> Cancel on NothingOpens -> authorization-error carries driftedCopyIndices=[0, 1] + driftedDiagnostics=[diag0, diag1] + diagnostics=diag1
+    {
+      const ks = [0, 1].map((i) => ({ raw: bytes(0xa1 + i, 16), prf: bytes(0x61 + i, 32) }))
+      const w = await vault.buildWrapMeta(
+        vmk,
+        ks.map((k) => ({ kind: "passkey" as const, prfOutput: k.prf, prfSalt: sharedSalt, credentialId: b64(k.raw) })),
+      )
+      let n = 0
+      const pop = await bootRealPopup73(w, async () => {
+        n += 1
+        const k = n === 1 ? ks[0] : ks[1]
+        return {
+          rawId: k.raw.slice().buffer,
+          response: { authenticatorData: authDataWithFlags(0x1d) },
+          getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prfDrifted).buffer } } }),
+        }
+      })
+      await pop.press()
+      await vi.waitFor(() => expect(pop.posted.filter((m) => m.type === "authorization-unlock-mismatch")).toHaveLength(1))
+      await pop.press()
+      await vi.waitFor(() => expect(pop.posted.filter((m) => m.type === "authorization-unlock-mismatch")).toHaveLength(2))
+      await pop.press(true) // Cancel on NothingOpens
+      await vi.waitFor(() => expect(pop.posted.some((m) => m.type === "authorization-error")).toBe(true))
+      expect(pop.posted.find((m) => m.type === "authorization-error")).toMatchObject({
+        code: "passkey_prf_mismatch",
+        diagnostics: diag1,
+        driftedCopyIndices: [0, 1],
+        driftedDiagnostics: [diag0, diag1],
+      })
+    }
+
+    // 3b. Gate Deputy 23446 Scene H (REAL popup): two keys, Key 1 fails, user cancels Face ID TWICE on Key 2, tries again -> asked === ["a1+a2", "a2", "a2", "a2"] (NEVER bounces back to Key 1!)
+    {
+      const salt = bytes(0x66, 32)
+      const ks = [0, 1].map((i) => ({ raw: bytes(0xa1 + i, 16), prf: bytes(0x61 + i, 32) }))
+      const w = await vault.buildWrapMeta(
+        vmk,
+        ks.map((k) => ({ kind: "passkey" as const, prfOutput: k.prf, prfSalt: salt, credentialId: b64(k.raw) })),
+      )
+      let n = 0
+      const asked: string[] = []
+      const pop = await bootRealPopup73(w, async (o) => {
+        const allow = (o.publicKey?.allowCredentials ?? []) as unknown as Array<{ id: Uint8Array }>
+        asked.push(allow.map((c) => Buffer.from(c.id).toString("hex").slice(0, 2)).join("+"))
+        n += 1
+        if (n === 2 || n === 3) throw new DOMException("x", "NotAllowedError")
+        const k = n === 1 ? { raw: ks[0].raw, prf: bytes(0xff, 32) } : ks[1]
+        return {
+          rawId: k.raw.slice().buffer,
+          response: { authenticatorData: authDataWithFlags(0x1d) },
+          getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(k.prf).buffer } } }),
+        }
+      })
+      for (let i = 0; i < 4; i++) {
+        await pop.press()
+        await new Promise((r) => setTimeout(r, 60))
+      }
+      await vi.waitFor(() => expect(pop.posted.some((m) => m.type === "authorization-approved")).toBe(true), { timeout: 2000 })
+      const approved = pop.posted.find((m) => m.type === "authorization-approved")!.result as Record<string, unknown>
+      expect(asked).toEqual(["a1+a2", "a2", "a2", "a2"])
+      expect(approved.driftedCopyIndices).toEqual([0])
+      expect(approved.driftedDiagnostics).toEqual([diag0])
     }
   }, 20_000)
 })
