@@ -2,7 +2,7 @@ import { equalBytes } from "@noble/curves/utils.js"
 import "./style.css"
 import { ceremonyParameters, ceremonyUrl, requireReleaseReady, sameBuild } from "./releaseNavigation"
 import {
-  RpcServer, RpcError, BUILD, CHANNEL, VERSION, sanitizeAuthFlags,
+  RpcServer, RpcError, BUILD, CHANNEL, VERSION, sanitizeAuthFlags, sanitizeDiagnostics,
   type Appearance, type PasskeyAuthFlags, type PasskeyErrorDiagnostics, type RpcRequestContext,
 } from "./rpc"
 import {
@@ -418,6 +418,7 @@ type TopLevelAuthorizationResult =
       uv?: boolean
       authFlags?: PasskeyAuthFlags
       driftedCopyIndices?: number[]
+      driftedDiagnostics?: PasskeyErrorDiagnostics[]
     }
   | { kind: "assertion"; assertion: SerializedCredential; prfProbe?: StandardUvPrfProbeResult }
   | { kind: "standard-upgrade-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
@@ -494,6 +495,7 @@ type AuthorizationChannelMessage = { build: typeof BUILD } & (
   | { type: "authorization-ready"; id: string }
   | { type: "authorization-request"; id: string; request: SerializedTopLevelAuthorizationRequest }
   | { type: "authorization-approved"; id: string; result: TopLevelAuthorizationResult }
+  | { type: "authorization-unlock-mismatch"; id: string; diagnostics?: PasskeyErrorDiagnostics }
   | { type: "authorization-error"; id: string; code: string; message?: string; retryable?: boolean; diagnostics?: PasskeyErrorDiagnostics; madePasskey?: boolean }
   | { type: "authorization-dismiss"; id: string }
   | PasskeyRotateStep2InboundMessage
@@ -832,8 +834,9 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
   abortSignal?: AbortSignal
   parentSurface?: () => RpcRequestContext["surface"] | undefined
   authorizationWindow?: RpcRequestContext["takeAuthorizationWindow"]
-}): Promise<{ driftedCopyIndices?: number[] }> {
+}): Promise<{ driftedCopyIndices?: number[]; driftedDiagnostics?: PasskeyErrorDiagnostics[] }> {
   let driftedCopyIndices: number[] | undefined
+  let driftedDiagnostics: PasskeyErrorDiagnostics[] | undefined
   await runExclusiveOperation(async (signal) => {
     const activate = async (preopenedWindow?: string, knownTarget?: Window): Promise<void> => {
       const merged = mergedAbortSignal([signal, ...(input.abortSignal ? [input.abortSignal] : [])])
@@ -869,6 +872,9 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
           if (result.driftedCopyIndices && result.driftedCopyIndices.length > 0) {
             driftedCopyIndices = result.driftedCopyIndices
           }
+          if (result.driftedDiagnostics && result.driftedDiagnostics.length > 0) {
+            driftedDiagnostics = result.driftedDiagnostics
+          }
         } else if (result.kind !== "confirmed") {
           throw new Error("authorization result is invalid")
         }
@@ -896,7 +902,10 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
     }
     await confirmOperationInActiveSlot(authorizationCard(authorizationPromptOf(input), "common.continue"), signal, undefined, activate)
   })
-  return driftedCopyIndices && driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}
+  return {
+    ...(driftedCopyIndices && driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
+    ...(driftedDiagnostics && driftedDiagnostics.length > 0 ? { driftedDiagnostics } : {}),
+  }
 }
 
 /** The prompt fields of a wider input, named one by one so nothing else rides along. */
@@ -1245,10 +1254,62 @@ function authorizationWindowUrl(id: string): string {
   return ceremonyUrl("authorize", id, currentAppearance())
 }
 
+function orderedDriftedDiagnostics(
+  byCopy: Map<number, PasskeyErrorDiagnostics>,
+): PasskeyErrorDiagnostics[] {
+  return Array.from(byCopy.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([, diag]) => diag)
+}
+
+function isUnlockAbortOrCancelError(error: unknown): boolean {
+  if (isWebAuthnCancellationError(error)) return true
+  if (error instanceof RpcError) {
+    return [
+      "authorization_cancelled",
+      "authorization_window_closed",
+      "authorization_window_timeout",
+      "operation_cancelled",
+    ].includes(error.code)
+  }
+  return (
+    error instanceof Error &&
+    [
+      "operation-cancelled",
+      "operation-superseded",
+      "passkey-cancelled",
+      "vault-operation-aborted",
+      "AbortError",
+    ].includes(error.message)
+  )
+}
+
+function validateDriftedDiagnostics(value: unknown): PasskeyErrorDiagnostics[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > 16) {
+    throw new RpcError("authorization_result_invalid", "authorization result driftedDiagnostics is invalid")
+  }
+  const byCopy = new Map<number, PasskeyErrorDiagnostics>()
+  const unindexed: PasskeyErrorDiagnostics[] = []
+  for (const item of value) {
+    const clean = sanitizeDiagnostics(item)
+    if (!clean) {
+      throw new RpcError("authorization_result_invalid", "authorization result driftedDiagnostics is invalid")
+    }
+    if (clean.copy_index !== undefined) {
+      byCopy.set(clean.copy_index, clean)
+    } else {
+      unindexed.push(clean)
+    }
+  }
+  const combined = [...orderedDriftedDiagnostics(byCopy), ...unindexed]
+  return combined.length > 0 ? combined : undefined
+}
+
 function validateUnlockResult(record: Record<string, unknown>): TopLevelAuthorizationResult {
   if (
     record.kind !== "unlock" || !Object.hasOwn(record, "prfOutput") || !Object.hasOwn(record, "prfSalt") ||
-    Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv", "authFlags", "driftedCopyIndices"].includes(key))
+    Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv", "authFlags", "driftedCopyIndices", "driftedDiagnostics"].includes(key))
   ) {
     throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
   }
@@ -1269,6 +1330,7 @@ function validateUnlockResult(record: Record<string, unknown>): TopLevelAuthoriz
     }
     driftedCopyIndices = Array.from(seen).sort((a, b) => a - b)
   }
+  const driftedDiagnostics = validateDriftedDiagnostics(record.driftedDiagnostics)
   const authFlags = sanitizeAuthFlags(record.authFlags)
   return {
     kind: "unlock",
@@ -1278,6 +1340,7 @@ function validateUnlockResult(record: Record<string, unknown>): TopLevelAuthoriz
     ...(record.uv !== undefined ? { uv: record.uv } : {}),
     ...(authFlags ? { authFlags } : {}),
     ...(driftedCopyIndices && driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
+    ...(driftedDiagnostics && driftedDiagnostics.length > 0 ? { driftedDiagnostics } : {}),
   }
 }
 
@@ -1451,6 +1514,14 @@ function requestTopLevelAuthorization(
     let closedId: ReturnType<typeof setInterval> | null = null
     let closeGraceTimer: ReturnType<typeof setTimeout> | null = null
     let pairingTimer: ReturnType<typeof setTimeout> | null = null
+    let recordedUnlockMismatch: { diagnostics?: PasskeyErrorDiagnostics } | undefined
+    const rejectOrRecordedUnlockMismatch = (fallback: unknown): void => {
+      if (recordedUnlockMismatch && isUnlockAbortOrCancelError(fallback)) {
+        reject(new RpcError("passkey_prf_mismatch", undefined, false, recordedUnlockMismatch.diagnostics))
+        return
+      }
+      reject(fallback)
+    }
     const expireInteractiveStep2Popup = (madePasskey?: boolean): boolean => {
       const isInteractiveStep2 = Boolean(prc && prc.interactiveStep2)
       const isTwoKeyVerify = Boolean(prv && prv.context.mode !== undefined)
@@ -1510,9 +1581,10 @@ function requestTopLevelAuthorization(
       if (reason instanceof RpcError && (reason.code === "passkey_rotate_expired" || reason.code === "context_expired")) {
         if (expireInteractiveStep2Popup(reason.madePasskey)) return
       }
-      finish(() => reject(reason))
+      finish(() => rejectOrRecordedUnlockMismatch(reason))
     }
-    const unload = (): void => finish(() => reject(new RpcError("authorization_cancelled", "requesting sandbox was unloaded", true)))
+    const unload = (): void =>
+      finish(() => rejectOrRecordedUnlockMismatch(new RpcError("authorization_cancelled", "requesting sandbox was unloaded", true)))
     const windowClosed = (): RpcError => new RpcError("authorization_window_closed", "authorization window was closed", true)
     const watchPopup = (target: Window): void => {
       popup = target
@@ -1521,7 +1593,7 @@ function requestTopLevelAuthorization(
         // Mobile Safari may freeze the opener while the popup is foregrounded. The popup can
         // post and close before the queued message is delivered when the opener resumes, so
         // keep a short grace period and let the id-gated message win if it arrives.
-        closeGraceTimer = setTimeout(() => finish(() => reject(windowClosed())), 2500)
+        closeGraceTimer = setTimeout(() => finish(() => rejectOrRecordedUnlockMismatch(windowClosed())), 2500)
       }, 500)
     }
     const onMessage = (event: MessageEvent): void => {
@@ -1577,6 +1649,10 @@ function requestTopLevelAuthorization(
         } catch (error) {
           finish(() => reject(error))
         }
+      } else if (message.type === "authorization-unlock-mismatch") {
+        if (!("kind" in request) && request.passkey === "unlock") {
+          recordedUnlockMismatch = { diagnostics: sanitizeDiagnostics(message.diagnostics) }
+        }
       } else if (message.type === "authorization-error") {
         const isKeepExpired =
           message.code === "passkey_rotate_expired" &&
@@ -1616,7 +1692,7 @@ function requestTopLevelAuthorization(
         }
         finish(
           () =>
-            reject(
+            rejectOrRecordedUnlockMismatch(
               new RpcError(
                 message.code,
                 message.message,
@@ -1627,13 +1703,19 @@ function requestTopLevelAuthorization(
             ),
         )
       } else if (
-        onStep2Message &&
-        (message.type === "passkey-rotate-step2-created-notice" ||
-          message.type === "passkey-rotate-step2-attempt" ||
-          message.type === "passkey-rotate-step2-error" ||
-          message.type === "passkey-rotate-step2-confirm-legacy-apple" ||
-          message.type === "passkey-rotate-step2-revoke")
+        message.type === "passkey-rotate-step2-created-notice" ||
+        message.type === "passkey-rotate-step2-attempt" ||
+        message.type === "passkey-rotate-step2-error" ||
+        message.type === "passkey-rotate-step2-confirm-legacy-apple" ||
+        message.type === "passkey-rotate-step2-revoke"
       ) {
+        if (!onStep2Message) {
+          if (message.type === "passkey-rotate-step2-attempt") {
+            if (message.prfOutput instanceof Uint8Array) message.prfOutput.fill(0)
+            if (message.prfSalt instanceof Uint8Array) message.prfSalt.fill(0)
+          }
+          return
+        }
         const makeHandle = (): AuthorizationWindowHandle | undefined => {
           if (!popup) return undefined
           const target = popup
@@ -1724,7 +1806,9 @@ function requestTopLevelAuthorization(
     timeoutId = setTimeout(
       () => {
         if (expireInteractiveStep2Popup()) return
-        finish(() => reject(new RpcError("authorization_window_timeout", "authorization window timed out", true)))
+        finish(() =>
+          rejectOrRecordedUnlockMismatch(new RpcError("authorization_window_timeout", "authorization window timed out", true)),
+        )
       },
       hd
         ? hdRemainingMs(hd)
@@ -1895,7 +1979,7 @@ async function confirmAndUnlockForAuthorization(input: AuthorizationPrompt & {
   onUnlocked?: (snapshot: VaultOperationSnapshot) => void
   parentSurface?: () => RpcRequestContext["surface"] | undefined
   authorizationWindow?: RpcRequestContext["takeAuthorizationWindow"]
-}): Promise<{ driftedCopyIndices?: number[] }> {
+}): Promise<{ driftedCopyIndices?: number[]; driftedDiagnostics?: PasskeyErrorDiagnostics[] }> {
   let committed: VaultOperationSnapshot | undefined
   try {
     return await confirmAuthorizationCard({ ...input, passkey: "unlock",
@@ -1936,7 +2020,7 @@ async function withTierAuthorizedVmk<T extends Record<string, unknown>>(input: {
   beforeSuccess?: () => Promise<void> | void
   /** Keep the approving window open for one follow-up of this operation. */
   keepOpen?: (handle: AuthorizationWindowHandle) => void
-}): Promise<T & { driftedCopyIndices?: number[] }> {
+}): Promise<T & { driftedCopyIndices?: number[]; driftedDiagnostics?: PasskeyErrorDiagnostics[] }> {
   // Bound operations compare the remembered root before observing a supplied
   // one; legacy callers retain their historical status/root observation path.
   const initialState: VaultState = vaultStatus(input.bindRoot ? undefined : input.wrapMeta).state
@@ -1945,6 +2029,7 @@ async function withTierAuthorizedVmk<T extends Record<string, unknown>>(input: {
   let unlockedForThisOperation = false
   let unlockSnapshot: VaultOperationSnapshot | undefined
   let driftedCopyIndices: number[] | undefined
+  let driftedDiagnostics: PasskeyErrorDiagnostics[] | undefined
 
   const confirmAndUnlock = async (): Promise<void> => {
     const snapshot = input.bindRoot ? beginVaultOperationSnapshot(input.wrapMeta) : undefined
@@ -1963,12 +2048,18 @@ async function withTierAuthorizedVmk<T extends Record<string, unknown>>(input: {
       if (unlockInfo.driftedCopyIndices && unlockInfo.driftedCopyIndices.length > 0) {
         driftedCopyIndices = unlockInfo.driftedCopyIndices
       }
+      if (unlockInfo.driftedDiagnostics && unlockInfo.driftedDiagnostics.length > 0) {
+        driftedDiagnostics = unlockInfo.driftedDiagnostics
+      }
       unlockedForThisOperation = true
     } finally { snapshot?.release() }
   }
 
-  const withDrifted = (value: T): T & { driftedCopyIndices?: number[] } =>
-    driftedCopyIndices && driftedCopyIndices.length > 0 ? { ...value, driftedCopyIndices } : value
+  const withDrifted = (value: T): T & { driftedCopyIndices?: number[]; driftedDiagnostics?: PasskeyErrorDiagnostics[] } => ({
+    ...value,
+    ...(driftedCopyIndices && driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
+    ...(driftedDiagnostics && driftedDiagnostics.length > 0 ? { driftedDiagnostics } : {}),
+  })
 
   const runWithCurrentVmk = async (passkey: Exclude<PasskeyRequirement, "unlock">, alreadyConfirmed = false): Promise<T> => {
     let completed = false
@@ -2534,76 +2625,115 @@ async function handleUnlock(payload: unknown) {
       const totalCopies = parseWrapMeta(request.wrapMeta).copies.length
       const indexedEntries = indexedPasskeyPrfSaltEntries(request.wrapMeta)
       const driftedSet = new Set<number>()
+      const driftedDiagnosticsByCopy = new Map<number, PasskeyErrorDiagnostics>()
+      let sawPrfMismatch = false
+      let lastMismatchDiagnostics: PasskeyErrorDiagnostics | undefined
       let preferredCred = request.preferredCredentialId
       let view: UnlockFailoverView = { kind: "initial" }
       const subject = request.uiContext.subject ?? t("passkeyRotate.vault")
+      const timeoutController = new AbortController()
+      const timeoutId = setTimeout(
+        () => timeoutController.abort(new RpcError("authorization_window_timeout", "authorization window timed out", true)),
+        AUTHORIZATION_WINDOW_TIMEOUT_MS,
+      )
+      const merged = mergedAbortSignal([signal, timeoutController.signal])
 
-      while (!signal.aborted) {
-        let result: Awaited<ReturnType<typeof unlockVmkFromPasskeyPrf>> | undefined
-        let nextView: UnlockFailoverView | undefined
-        const card =
-          view.kind === "initial"
-            ? {
-                title: "unlock.sessionTitle" as const,
-                subtitle: i18nText("unlock.sessionSubtitle", { minutes: policy.windowSeconds / 60 }),
-                body: "unlock.sessionBody" as const,
-                confirmLabel: "common.continue" as const,
-              }
-            : view.kind === "open-with-other"
-              ? passkeyRotateOpenWithOtherCard({
-                  subject,
-                  failedKey: resolveUnlockDisplayKey(request.uiContext, indexedEntries, view.failedIndex),
-                  otherKey: resolveUnlockDisplayKey(request.uiContext, indexedEntries, view.otherIndex),
-                })
-              : passkeyRotateNothingOpensCard({ subject, only: view.only })
+      try {
+        while (!merged.signal.aborted) {
+          let result: Awaited<ReturnType<typeof unlockVmkFromPasskeyPrf>> | undefined
+          let nextView: UnlockFailoverView | undefined
+          const card =
+            view.kind === "initial"
+              ? {
+                  title: "unlock.sessionTitle" as const,
+                  subtitle: i18nText("unlock.sessionSubtitle", { minutes: policy.windowSeconds / 60 }),
+                  body: "unlock.sessionBody" as const,
+                  confirmLabel: "common.continue" as const,
+                }
+              : view.kind === "open-with-other"
+                ? passkeyRotateOpenWithOtherCard({
+                    subject,
+                    failedKey: resolveUnlockDisplayKey(request.uiContext, indexedEntries, view.failedIndex),
+                    otherKey: resolveUnlockDisplayKey(request.uiContext, indexedEntries, view.otherIndex),
+                  })
+                : passkeyRotateNothingOpensCard({ subject, only: view.only })
 
-        await confirmOperationInActiveSlot(card, signal, undefined, async () => {
           try {
-            result = await unlockVmkFromPasskeyPrf({
-              wrapMeta: request.wrapMeta,
-              currentRpId,
-              abortSignal: signal,
-              policy,
-              ...(preferredCred ? { preferredCredentialId: preferredCred } : {}),
+            await confirmOperationInActiveSlot(card, merged.signal, undefined, async () => {
+              try {
+                result = await unlockVmkFromPasskeyPrf({
+                  wrapMeta: request.wrapMeta,
+                  currentRpId,
+                  abortSignal: merged.signal,
+                  policy,
+                  ...(preferredCred ? { preferredCredentialId: preferredCred } : {}),
+                })
+              } catch (error) {
+                if (isWebAuthnCancellationError(error) || (error instanceof Error && error.message === "passkey-cancelled")) {
+                  // Cancel is NEVER a failed key: stay on the current failover card (pointing to B).
+                  if (view.kind !== "initial") {
+                    nextView = view
+                    return
+                  }
+                  throw error
+                }
+                if (error instanceof RpcError && error.code === "passkey_prf_mismatch") {
+                  const failedIndex = error.diagnostics?.copy_index ?? (totalCopies === 1 ? 0 : undefined)
+                  // Nobody said which of two it was: blame neither, answer as today.
+                  if (failedIndex === undefined) throw error
+                  const cleanDiag = sanitizeDiagnostics(error.diagnostics)
+                  sawPrfMismatch = true
+                  lastMismatchDiagnostics = cleanDiag
+                  if (cleanDiag) driftedDiagnosticsByCopy.set(failedIndex, cleanDiag)
+                  driftedSet.add(failedIndex)
+                  const otherItem = indexedEntries.find(
+                    (item) => item.copyIndex !== failedIndex && !driftedSet.has(item.copyIndex),
+                  )
+                  if (otherItem) {
+                    preferredCred = otherItem.entry.credentialId
+                    nextView = { kind: "open-with-other", failedIndex, otherIndex: otherItem.copyIndex }
+                  } else {
+                    preferredCred = undefined
+                    nextView = { kind: "nothing-opens", only: totalCopies <= 1 }
+                  }
+                  return
+                }
+                throw error
+              }
             })
           } catch (error) {
-            if (isWebAuthnCancellationError(error) || (error instanceof Error && error.message === "passkey-cancelled")) {
-              // Cancel is NEVER a failed key: stay on the current failover card (pointing to B).
-              if (view.kind !== "initial") {
-                nextView = view
-                return
-              }
-              throw error
-            }
-            if (error instanceof RpcError && error.code === "passkey_prf_mismatch") {
-              const failedIndex = error.diagnostics?.copy_index ?? indexedEntries[0]?.copyIndex ?? 0
-              driftedSet.add(failedIndex)
-              const otherItem = indexedEntries.find(
-                (item) => item.copyIndex !== failedIndex && !driftedSet.has(item.copyIndex),
-              )
-              if (otherItem) {
-                preferredCred = otherItem.entry.credentialId
-                nextView = { kind: "open-with-other", failedIndex, otherIndex: otherItem.copyIndex }
-              } else {
-                preferredCred = undefined
-                nextView = { kind: "nothing-opens", only: totalCopies <= 1 }
-              }
-              return
+            if (sawPrfMismatch && isUnlockAbortOrCancelError(error)) {
+              throw new RpcError("passkey_prf_mismatch", undefined, false, lastMismatchDiagnostics)
             }
             throw error
           }
-        })
-        if (result) {
-          const driftedCopyIndices = Array.from(driftedSet).sort((a, b) => a - b)
-          return driftedCopyIndices.length > 0 ? { ...result, driftedCopyIndices } : result
+          if (result) {
+            driftedSet.delete(result.copyIndex) // it has just opened: not a changed key
+            const driftedCopyIndices = Array.from(driftedSet).sort((a, b) => a - b)
+            const driftedDiagnostics = orderedDriftedDiagnostics(driftedDiagnosticsByCopy)
+            return {
+              ...result,
+              ...(driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
+              ...(driftedDiagnostics.length > 0 ? { driftedDiagnostics } : {}),
+            }
+          }
+          if (nextView) {
+            view = nextView
+            continue
+          }
+          throw new Error("vault unlock did not complete")
         }
-        if (nextView) {
-          view = nextView
-          continue
+        if (sawPrfMismatch) {
+          throw new RpcError("passkey_prf_mismatch", undefined, false, lastMismatchDiagnostics)
         }
-        throw new Error("vault unlock did not complete")
+        if (timeoutController.signal.aborted) {
+          throw new RpcError("authorization_window_timeout", "authorization window timed out", true)
+        }
+        throw new Error("vault-operation-aborted")
+      } finally {
+        clearTimeout(timeoutId)
+        merged.cleanup()
       }
-      throw new Error("vault-operation-aborted")
     })
     // The requested policy drives this unlock's window, then becomes the
     // current policy only after the PRF unlock has succeeded.
@@ -2796,6 +2926,7 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
       let unlockSnapshot: VaultOperationSnapshot | undefined
       let keptWindow: AuthorizationWindowHandle | undefined
       let driftedCopyIndices: number[] | undefined
+      let driftedDiagnostics: PasskeyErrorDiagnostics[] | undefined
       try {
         if (vaultStatus().state !== "unlocked") {
           const snapshot = beginVaultOperationSnapshot(vmkWrapMeta)
@@ -2813,6 +2944,9 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
             })
             if (unlockInfo.driftedCopyIndices && unlockInfo.driftedCopyIndices.length > 0) {
               driftedCopyIndices = unlockInfo.driftedCopyIndices
+            }
+            if (unlockInfo.driftedDiagnostics && unlockInfo.driftedDiagnostics.length > 0) {
+              driftedDiagnostics = unlockInfo.driftedDiagnostics
             }
           } finally { snapshot.release() }
         }
@@ -2835,7 +2969,11 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
           session.assertCurrent()
           return signPreparedRequest(prepared, vmk, wrapMeta, session.assertCurrent)
         }, { renewOnSuccess: false, expectedWrapMeta: vmkWrapMeta, beforeSuccess: () => consumeSignedOperationContexts([request.context]) })
-        return driftedCopyIndices && driftedCopyIndices.length > 0 ? { ...signed, driftedCopyIndices } : signed
+        return {
+          ...signed,
+          ...(driftedCopyIndices && driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
+          ...(driftedDiagnostics && driftedDiagnostics.length > 0 ? { driftedDiagnostics } : {}),
+        }
       } catch (error) {
         unlockSnapshot?.lockIfCurrent({ broadcast: true, reason: "manual-lock" })
         throw error
@@ -2883,6 +3021,7 @@ async function handleApproveRelease(payload: unknown, rpcContext: RpcRequestCont
     const plan = resolveAuthorizationPlan({ tier: "R2", vaultState: initialState, policy })
     let unlockedForThisOperation = false
     let driftedCopyIndices: number[] | undefined
+    let driftedDiagnostics: PasskeyErrorDiagnostics[] | undefined
 
     const confirmAndUnlock = async (): Promise<void> => {
       const unlockInfo = await confirmAndUnlockForAuthorization({
@@ -2900,11 +3039,19 @@ async function handleApproveRelease(payload: unknown, rpcContext: RpcRequestCont
       if (unlockInfo.driftedCopyIndices && unlockInfo.driftedCopyIndices.length > 0) {
         driftedCopyIndices = unlockInfo.driftedCopyIndices
       }
+      if (unlockInfo.driftedDiagnostics && unlockInfo.driftedDiagnostics.length > 0) {
+        driftedDiagnostics = unlockInfo.driftedDiagnostics
+      }
       unlockedForThisOperation = true
     }
 
-    const withDrifted = <T extends Record<string, unknown>>(value: T): T & { driftedCopyIndices?: number[] } =>
-      driftedCopyIndices && driftedCopyIndices.length > 0 ? { ...value, driftedCopyIndices } : value
+    const withDrifted = <T extends Record<string, unknown>>(
+      value: T,
+    ): T & { driftedCopyIndices?: number[]; driftedDiagnostics?: PasskeyErrorDiagnostics[] } => ({
+      ...value,
+      ...(driftedCopyIndices && driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
+      ...(driftedDiagnostics && driftedDiagnostics.length > 0 ? { driftedDiagnostics } : {}),
+    })
 
     const runWithCurrentVmk = async (passkey: Exclude<PasskeyRequirement, "unlock">, alreadyConfirmed = false) => {
       let completed = false
@@ -4066,7 +4213,11 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
               return
             }
             if (msg.type === "passkey-rotate-step2-attempt") {
-              if (typeof msg.attemptId !== "number" || msg.attemptId <= lastHandledStep2AttemptId) return
+              if (typeof msg.attemptId !== "number" || msg.attemptId <= lastHandledStep2AttemptId) {
+                if (msg.prfOutput instanceof Uint8Array) msg.prfOutput.fill(0)
+                if (msg.prfSalt instanceof Uint8Array) msg.prfSalt.fill(0)
+                return
+              }
               lastHandledStep2AttemptId = msg.attemptId
               const prfOutput = msg.prfOutput instanceof Uint8Array ? msg.prfOutput : base64ToBytes(msg.prfOutput)
               const prfSalt = msg.prfSalt instanceof Uint8Array ? msg.prfSalt : base64ToBytes(msg.prfSalt)
@@ -5995,6 +6146,9 @@ function authorizationTopLevelView(): void {
     const indexedEntries = indexedPasskeyPrfSaltEntries(request.wrapMeta)
     const entries = indexedEntries.map((item) => item.entry)
     const driftedSet = new Set<number>()
+    const driftedDiagnosticsByCopy = new Map<number, PasskeyErrorDiagnostics>()
+    let sawPrfMismatch = false
+    let lastMismatchDiagnostics: PasskeyErrorDiagnostics | undefined
     let targetPreferredCred: string | undefined = request.preferredCredentialId
     let failoverView: UnlockFailoverView = { kind: "initial" }
     const subjectText =
@@ -6017,63 +6171,88 @@ function authorizationTopLevelView(): void {
                 })
               : passkeyRotateNothingOpensCard({ subject: subjectText, only: failoverView.only })
 
-        await confirmOperationInActiveSlot(card, controller.signal, undefined, async () => {
-          let assertion: Awaited<ReturnType<typeof assertPasskeyPrf>> | undefined
-          let testVmk: Uint8Array | undefined
-          try {
-            assertion = await assertPasskeyPrf(entries, rpId(), controller.signal, targetPreferredCred)
-            const match = await unwrapVmkWithMatch(request.wrapMeta, {
-              kind: "passkey",
-              prfOutput: assertion.prfOutput,
-              prfSalt: assertion.prfSalt,
-              ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
-              ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
-              ...(assertion.authFlags ? { authFlags: assertion.authFlags } : {}),
-            })
-            testVmk = match.vmk
-            testVmk.fill(0)
-            testVmk = undefined
-            const driftedCopyIndices = Array.from(driftedSet).sort((a, b) => a - b)
-            unlockResult = {
-              kind: "unlock",
-              prfOutput: bytesToBase64(assertion.prfOutput),
-              prfSalt: bytesToBase64(assertion.prfSalt),
-              ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
-              ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
-              ...(assertion.authFlags ? { authFlags: assertion.authFlags } : {}),
-              ...(driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
-            }
-          } catch (error) {
-            if (isWebAuthnCancellationError(error) || (error instanceof Error && error.message === "passkey-cancelled")) {
-              // Cancel is NEVER a failed key: on failover views, stay pointing to the
-              // same target key (never bounce back to the drifted key!).
-              if (failoverView.kind !== "initial") {
-                nextView = failoverView
+        try {
+          await confirmOperationInActiveSlot(card, controller.signal, undefined, async () => {
+            let assertion: Awaited<ReturnType<typeof assertPasskeyPrf>> | undefined
+            let testVmk: Uint8Array | undefined
+            try {
+              assertion = await assertPasskeyPrf(entries, rpId(), controller.signal, targetPreferredCred)
+              const match = await unwrapVmkWithMatch(request.wrapMeta, {
+                kind: "passkey",
+                prfOutput: assertion.prfOutput,
+                prfSalt: assertion.prfSalt,
+                ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
+                ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
+                ...(assertion.authFlags ? { authFlags: assertion.authFlags } : {}),
+              })
+              testVmk = match.vmk
+              testVmk.fill(0)
+              testVmk = undefined
+              driftedSet.delete(match.copyIndex) // it has just opened: not a changed key
+              const driftedCopyIndices = Array.from(driftedSet).sort((a, b) => a - b)
+              const driftedDiagnostics = orderedDriftedDiagnostics(driftedDiagnosticsByCopy)
+              unlockResult = {
+                kind: "unlock",
+                prfOutput: bytesToBase64(assertion.prfOutput),
+                prfSalt: bytesToBase64(assertion.prfSalt),
+                ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
+                ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
+                ...(assertion.authFlags ? { authFlags: assertion.authFlags } : {}),
+                ...(driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
+                ...(driftedDiagnostics.length > 0 ? { driftedDiagnostics } : {}),
+              }
+            } catch (error) {
+              if (isWebAuthnCancellationError(error) || (error instanceof Error && error.message === "passkey-cancelled")) {
+                // Cancel is NEVER a failed key: on failover views, stay pointing to the
+                // same target key (never bounce back to the drifted key!).
+                if (failoverView.kind !== "initial") {
+                  nextView = failoverView
+                  return
+                }
+                throw error
+              }
+              if (error instanceof RpcError && error.code === "passkey_prf_mismatch") {
+                const failedIndex = error.diagnostics?.copy_index ?? (totalCopies === 1 ? 0 : undefined)
+                // Nobody said which of two it was: blame neither, answer as today.
+                if (failedIndex === undefined) throw error
+                const cleanDiag = sanitizeDiagnostics(error.diagnostics)
+                sawPrfMismatch = true
+                lastMismatchDiagnostics = cleanDiag
+                if (cleanDiag) driftedDiagnosticsByCopy.set(failedIndex, cleanDiag)
+                driftedSet.add(failedIndex)
+                // Notify the requesting iframe immediately BEFORE rendering the failover
+                // card so even a direct popup window close preserves passkey_prf_mismatch
+                // + closed diagnostics for vault_audit.
+                reply({
+                  type: "authorization-unlock-mismatch",
+                  build: BUILD,
+                  id,
+                  ...(cleanDiag ? { diagnostics: cleanDiag } : {}),
+                })
+                const otherItem = indexedEntries.find(
+                  (item) => item.copyIndex !== failedIndex && !driftedSet.has(item.copyIndex),
+                )
+                if (otherItem) {
+                  targetPreferredCred = otherItem.entry.credentialId
+                  nextView = { kind: "open-with-other", failedIndex, otherIndex: otherItem.copyIndex }
+                } else {
+                  targetPreferredCred = undefined
+                  nextView = { kind: "nothing-opens", only: totalCopies <= 1 }
+                }
                 return
               }
               throw error
+            } finally {
+              testVmk?.fill(0)
+              assertion?.prfOutput.fill(0)
             }
-            if (error instanceof RpcError && error.code === "passkey_prf_mismatch") {
-              const failedIndex = error.diagnostics?.copy_index ?? indexedEntries[0]?.copyIndex ?? 0
-              driftedSet.add(failedIndex)
-              const otherItem = indexedEntries.find(
-                (item) => item.copyIndex !== failedIndex && !driftedSet.has(item.copyIndex),
-              )
-              if (otherItem) {
-                targetPreferredCred = otherItem.entry.credentialId
-                nextView = { kind: "open-with-other", failedIndex, otherIndex: otherItem.copyIndex }
-              } else {
-                targetPreferredCred = undefined
-                nextView = { kind: "nothing-opens", only: totalCopies <= 1 }
-              }
-              return
-            }
-            throw error
-          } finally {
-            testVmk?.fill(0)
-            assertion?.prfOutput.fill(0)
+          })
+        } catch (error) {
+          if (sawPrfMismatch && isUnlockAbortOrCancelError(error)) {
+            throw new RpcError("passkey_prf_mismatch", undefined, false, lastMismatchDiagnostics)
           }
-        })
+          throw error
+        }
 
         if (unlockResult) return
         if (nextView) {
@@ -6081,6 +6260,9 @@ function authorizationTopLevelView(): void {
           continue
         }
         throw new RpcError("authorization_failed", "vault unlock did not complete")
+      }
+      if (sawPrfMismatch) {
+        throw new RpcError("passkey_prf_mismatch", undefined, false, lastMismatchDiagnostics)
       }
       throw new RpcError("authorization_cancelled", "authorization cancelled", true)
     }

@@ -87,7 +87,7 @@ export function sanitizeAuthFlags(value: unknown): PasskeyAuthFlags | undefined 
   return { up, uv, be, bs }
 }
 
-function sanitizeDiagnostics(value: unknown): PasskeyErrorDiagnostics | undefined {
+export function sanitizeDiagnostics(value: unknown): PasskeyErrorDiagnostics | undefined {
   if (!isRecord(value)) return undefined
   const flags = sanitizeAuthFlags(value.auth_flags)
   const { factor_match, copy_index } = value

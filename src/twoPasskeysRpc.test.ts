@@ -2144,4 +2144,798 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
       expect.objectContaining({ type: "passkey-rotate-step2-expired", outcome: "unchanged-made", flow: "add" }),
     )
   })
+
+  it("Steward 23336: preserves passkey_prf_mismatch + diagnostics across cancel/close/timeout on top-level & inline unlock, emits driftedDiagnostics on failover, guards concurrent create, and wipes late step2 buffers", async () => {
+    const rt = await bootSandboxContext()
+    const vmk = vault.newVmk()
+    const sharedSalt = bytes(0x7d, 32)
+    const cred0Raw = bytes(0x51, 16)
+    const cred1Raw = bytes(0x52, 16)
+    const cred0Id = b64(cred0Raw)
+    const cred1Id = b64(cred1Raw)
+    const prf0 = bytes(0x61, 32)
+    const prf1 = bytes(0x62, 32)
+    const prfDrifted = bytes(0x69, 32)
+    const handle1 = b64(bytes(0x71, 32))
+    const daemonPriv = bytes(0x72, 32)
+    const daemonMeta: vault.VaultRootMetadata = {
+      daemon: { verificationKeys: [{ keyId: "dk_st", alg: "ed25519", publicKey: b64(ed25519.getPublicKey(daemonPriv)) }] },
+    }
+    const wrap2Base = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0Id },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1Id },
+      ]),
+      { rpId: "sandbox.avibe.bot", vaultUserHandle: handle1 },
+    )
+    const wrap2 = vault.withRootMetadata(wrap2Base, await vault.protectRootMetadata(vmk, daemonMeta, wrap2Base))
+    const uiContext = {
+      subject: "STRIPE_LIVE_KEY",
+      keys: [
+        { credentialId: cred0Id, providerId: "apple_passwords" as const, createdAt: "2026-12-01T00:00:00Z" },
+        { credentialId: cred1Id, providerId: "1password" as const, createdAt: "2026-12-10T00:00:00Z" },
+      ],
+    }
+    const sealed = await vault.sealProtected(
+      utf8.encode("sk_live_steward"),
+      vmk,
+      { name: "STRIPE_LIVE_KEY", kind: "static" },
+    )
+    const packed = vault.packProtectedRecord(sealed, wrap2, { kind: "static", name: "STRIPE_LIVE_KEY" })
+    const avaultPub = (await vault.generateStandardUpgradeKeypair()).publicKeyB64
+    const fp = await vault.avaultPublicKeyFingerprint(avaultPub)
+    const opHash = vault.bytesToHexString(await vault.blindBoxAgentDeliverOperationHash("STRIPE_LIVE_KEY", 300))
+    const makeSignedReleaseCtx = (reqId: string) => {
+      const expIso = new Date(Date.now() + 180_000).toISOString()
+      const unsigned = {
+        v: 2 as const,
+        purpose: "agent-deliver" as const,
+        requestId: reqId,
+        grantId: `grt_${reqId}`,
+        display: {
+          secrets: [{ name: "STRIPE_LIVE_KEY", kind: "static" as const }],
+          sessionLabel: "月底对账",
+          command: "python settle.py",
+          egress: "api.stripe.com",
+          source: { env: ["STRIPE_LIVE_KEY"] },
+          grantTtlSeconds: 300,
+        },
+        release: {
+          name: "STRIPE_LIVE_KEY",
+          ttlSecs: 300,
+          approvalNonce: Array.from({ length: 16 }, (_, i) => i + 1),
+          approvalExpiresAtUnix: Math.floor(Date.parse(expIso) / 1000),
+          operationHash: opHash,
+        },
+        agent: { publicKey: { public_key: avaultPub, fingerprint: fp }, fingerprint: fp },
+        expiresAt: expIso,
+      }
+      const placeholder = { ...unsigned, signature: { alg: "ed25519" as const, keyId: "dk_st", value: "" } }
+      return {
+        ...unsigned,
+        signature: {
+          alg: "ed25519" as const,
+          keyId: "dk_st",
+          value: b64(ed25519.sign(utf8.encode(signedOperationContextMessage(placeholder)), daemonPriv)),
+        },
+      }
+    }
+    const diag0 = {
+      auth_flags: { up: true, uv: true, be: true, bs: true },
+      factor_match: "matched" as const,
+      copy_index: 0,
+    }
+    const authDataWithFlags = (flags: number): ArrayBuffer => {
+      const buf = new Uint8Array(37)
+      buf[32] = flags
+      return buf.buffer
+    }
+
+    // === 1. TOP-LEVEL POPUP (approveRelease): all 5 paths ===
+    // 1a. passkey_prf_mismatch -> click Cancel -> returns passkey_prf_mismatch + diagnostics!
+    rt.setPopupHandler((popup) => {
+      rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, diagnostics: diag0 })
+      rt.dispatch(popup, {
+        build: BUILD,
+        type: "authorization-error",
+        id: popup.id,
+        code: "authorization_cancelled",
+        message: "operation-cancelled",
+        retryable: true,
+      })
+    })
+    const tlCancelWin = "preopen_tl_cancel_12345"
+    const tlCancelP = rt.rpc(
+      "approveRelease",
+      { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeSignedReleaseCtx("req_tl_c") }] },
+      tlCancelWin,
+    )
+    rt.preopenWindow(tlCancelWin)
+    const tlCancelRes = await tlCancelP
+    expect(tlCancelRes.ok).toBe(false)
+    expect(tlCancelRes.error).toMatchObject({ code: "passkey_prf_mismatch", diagnostics: diag0 })
+
+    // 1b. passkey_prf_mismatch -> direct popup window close (NO authorization-error!) -> returns passkey_prf_mismatch + diagnostics!
+    vi.useFakeTimers()
+    try {
+      rt.setPopupHandler((popup) => {
+        rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, diagnostics: diag0 })
+        popup.closed = true
+      })
+      const tlCloseWin = "preopen_tl_close_123456"
+      const tlCloseP = rt.rpc(
+        "approveRelease",
+        { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeSignedReleaseCtx("req_tl_x") }] },
+        tlCloseWin,
+      )
+      rt.preopenWindow(tlCloseWin)
+      await vi.advanceTimersByTimeAsync(4_000)
+      const tlCloseRes = await tlCloseP
+      expect(tlCloseRes.ok).toBe(false)
+      expect(tlCloseRes.error).toMatchObject({ code: "passkey_prf_mismatch", diagnostics: diag0 })
+
+      // 1c. passkey_prf_mismatch -> timeout -> returns passkey_prf_mismatch + diagnostics!
+      rt.setPopupHandler((popup) => {
+        rt.dispatch(popup, { build: BUILD, type: "authorization-unlock-mismatch", id: popup.id, diagnostics: diag0 })
+      })
+      const tlToWin = "preopen_tl_timeout_1234"
+      const tlToP = rt.rpc(
+        "approveRelease",
+        { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeSignedReleaseCtx("req_tl_t") }] },
+        tlToWin,
+      )
+      rt.preopenWindow(tlToWin)
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 2_000)
+      const tlToRes = await tlToP
+      expect(tlToRes.ok).toBe(false)
+      expect(tlToRes.error).toMatchObject({ code: "passkey_prf_mismatch", diagnostics: diag0 })
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 1d. Pure cancel (NO prior passkey_prf_mismatch) -> still returns authorization_cancelled (NOT passkey_prf_mismatch)!
+    rt.setPopupHandler((popup) => {
+      rt.dispatch(popup, {
+        build: BUILD,
+        type: "authorization-error",
+        id: popup.id,
+        code: "authorization_cancelled",
+        message: "cancelled",
+        retryable: true,
+      })
+    })
+    const tlPureWin = "preopen_tl_pure_1234567"
+    const tlPureP = rt.rpc(
+      "approveRelease",
+      { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeSignedReleaseCtx("req_tl_p") }] },
+      tlPureWin,
+    )
+    rt.preopenWindow(tlPureWin)
+    const tlPureRes = await tlPureP
+    expect(tlPureRes.ok).toBe(false)
+    expect(tlPureRes.error?.code).toBe("authorization_cancelled")
+
+    // 1e. 2-key failover success -> returns BOTH driftedCopyIndices AND driftedDiagnostics!
+    rt.setPopupHandler((popup) => {
+      rt.dispatch(popup, {
+        build: BUILD,
+        type: "authorization-approved",
+        id: popup.id,
+        result: {
+          kind: "unlock",
+          prfOutput: b64(prf1),
+          prfSalt: b64(sharedSalt),
+          credentialId: cred1Id,
+          uv: true,
+          driftedCopyIndices: [0],
+          driftedDiagnostics: [diag0],
+        },
+      })
+    })
+    const tlOkWin = "preopen_tl_ok_123456789"
+    const tlOkP = rt.rpc(
+      "approveRelease",
+      { uiContext, items: [{ material: { name: "STRIPE_LIVE_KEY", envelope: packed }, context: makeSignedReleaseCtx("req_tl_ok") }] },
+      tlOkWin,
+    )
+    rt.preopenWindow(tlOkWin)
+    const tlOkRes = await tlOkP
+    expect(tlOkRes).toMatchObject({ ok: true, result: { driftedCopyIndices: [0], driftedDiagnostics: [diag0] } })
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+
+    // === 2. INLINE unlock with uiContext: all 5 paths ===
+    // 2a. passkey_prf_mismatch -> click 「取消」 on OpenWithOther -> returns passkey_prf_mismatch + diagnostics!
+    rt.setGetHandler(async () => ({
+      rawId: cred0Raw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x1d) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prfDrifted).buffer } } }),
+    }))
+    const inCancelP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+    await rt.clickContinue()
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelector("h1")?.textContent).toContain("can no longer open")
+    })
+    rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))!.click()
+    const inCancelRes = await inCancelP
+    expect(inCancelRes.ok).toBe(false)
+    expect(inCancelRes.error).toMatchObject({ code: "passkey_prf_mismatch", diagnostics: diag0 })
+
+    // 2b. passkey_prf_mismatch -> external abort (superseding operation) while OpenWithOther is open -> returns passkey_prf_mismatch + diagnostics!
+    const inAbortP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+    await rt.clickContinue()
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelector("h1")?.textContent).toContain("can no longer open")
+    })
+    const supersedeP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+    const inAbortRes = await inAbortP
+    expect(inAbortRes.ok).toBe(false)
+    expect(inAbortRes.error).toMatchObject({ code: "passkey_prf_mismatch", diagnostics: diag0 })
+    // Cancel the superseding unlock cleanly (pure cancel -> NOT passkey_prf_mismatch)
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))).toBeDefined()
+    })
+    rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))!.click()
+    const supersedeRes = await supersedeP
+    expect(supersedeRes.ok).toBe(false)
+    expect(supersedeRes.error?.code).not.toBe("passkey_prf_mismatch")
+
+    // 2c. passkey_prf_mismatch -> timeout while OpenWithOther is open -> returns passkey_prf_mismatch + diagnostics!
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const inToP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+      await rt.clickContinue()
+      await vi.waitFor(() => {
+        expect(rt.dom.card.querySelector("h1")?.textContent).toContain("can no longer open")
+      })
+      await vi.advanceTimersByTimeAsync(5 * 60 * 1000 + 2_000)
+      const inToRes = await inToP
+      expect(inToRes.ok).toBe(false)
+      expect(inToRes.error).toMatchObject({ code: "passkey_prf_mismatch", diagnostics: diag0 })
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // 2d. Pure cancel (NO prior passkey_prf_mismatch) -> still returns unlock_failed (NOT passkey_prf_mismatch)!
+    const inPureP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))).toBeDefined()
+    })
+    rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))!.click()
+    const inPureRes = await inPureP
+    expect(inPureRes.ok).toBe(false)
+    expect(inPureRes.error?.code).not.toBe("passkey_prf_mismatch")
+
+    // 2e. 2-key inline failover success -> returns BOTH driftedCopyIndices AND driftedDiagnostics!
+    let inlineTry = 0
+    rt.setGetHandler(async () => {
+      inlineTry += 1
+      if (inlineTry === 1) {
+        return {
+          rawId: cred0Raw.buffer,
+          response: { authenticatorData: authDataWithFlags(0x1d) },
+          getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prfDrifted).buffer } } }),
+        }
+      }
+      return {
+        rawId: cred1Raw.buffer,
+        response: { authenticatorData: authDataWithFlags(0x1d) },
+        getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prf1).buffer } } }),
+      }
+    })
+    const inOkP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+    await rt.clickContinue()
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelector("h1")?.textContent).toContain("can no longer open")
+    })
+    await rt.clickContinue()
+    const inOkRes = await inOkP
+    expect(inOkRes).toMatchObject({ ok: true, result: { driftedCopyIndices: [0], driftedDiagnostics: [diag0] } })
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+
+    // === 3. Steward bonus #5 & #6: concurrent createReplacementPasskey + late step2 attempt buffer wipe ===
+    const rtStep2 = await bootSandboxContext()
+    const w1 = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0Id }]),
+      { rpId: "sandbox.avibe.bot", vaultUserHandle: handle1 },
+    )
+    const rotId = "rpc_conc_wipe_rot_12345"
+    const srvNonce = "rpc_conc_wipe_srv_12345"
+    const handle2 = b64(bytes(0x74, 32))
+    const cred2Raw = bytes(0x53, 16)
+    const cred2Id = b64(cred2Raw)
+    const prf2 = bytes(0x63, 32)
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId: rotId,
+      challengeId: "chg_cw",
+      nonce: b64(bytes(0x81, 32)),
+      expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      rpId: "sandbox.avibe.bot",
+      origin: SANDBOX_ORIGIN,
+      vaultHost: "app.avibe.bot",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [{ factorId: "f0", credentialId: cred0Id }],
+    }
+    const b64u = (b: Uint8Array): string => Buffer.from(b).toString("base64url")
+    const authAssert: SerializedCredential = {
+      id: b64u(cred0Raw),
+      rawId: cred0Id,
+      type: "public-key",
+      response: {
+        clientDataJSON: b64(utf8.encode(JSON.stringify({
+          type: "webauthn.get",
+          origin: SANDBOX_ORIGIN,
+          challenge: b64u(passkeyRotateAuthorizeChallengeBytes(authCtx)),
+        }))),
+        authenticatorData: b64(new Uint8Array([...createHash("sha256").update("sandbox.avibe.bot").digest(), 0x05, 0, 0, 0, 0])),
+        signature: b64(bytes(0x33, 64)),
+        userHandle: handle1,
+      },
+    }
+    let step2Popup: unknown
+    const latePrfBuf = new Uint8Array(prf2)
+    const lateSaltBuf = new Uint8Array(sharedSalt)
+    const createPayload = {
+      rotationId: rotId,
+      serverNonce: srvNonce,
+      vaultUserHandle: handle2,
+      authzRegistrationOptions: {
+        challenge_id: "reg_cw",
+        webauthn: {
+          rp: { id: "sandbox.avibe.bot", name: "Avibe Vault" },
+          user: { id: handle2, name: "avibe-vault", displayName: "Avibe Vault" },
+          challenge: b64(bytes(0x82, 32)),
+          excludeCredentials: [{ type: "public-key", id: cred0Id }],
+        },
+      },
+    }
+    const attOnePass = b64(buildCborAttestationObject("bada5566-a7aa-401f-bd96-45619a55120d", cred2Raw))
+    rtStep2.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        rtStep2.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: { kind: "passkey-rotate-unlock", assertion: authAssert, prfOutput: b64(prf0), prfSalt: b64(sharedSalt) },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        step2Popup = popup
+        // Send attempt 1 (pauses inside deriveBits in phase === "creating")
+        rtStep2.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred2Id,
+          registration: {
+            challenge_id: "reg_cw",
+            credential: {
+              id: b64u(cred2Raw),
+              rawId: cred2Id,
+              type: "public-key",
+              response: {
+                clientDataJSON: b64(utf8.encode(JSON.stringify({ type: "webauthn.create", origin: SANDBOX_ORIGIN, challenge: "AQID" }))),
+                attestationObject: attOnePass,
+              },
+            },
+          },
+          prfOutput: new Uint8Array(prf2),
+          prfSalt: new Uint8Array(sharedSalt),
+        })
+        // Send late/duplicate attempt 1 -> MUST wipe Uint8Array prfOutput & prfSalt to 0x00 immediately!
+        rtStep2.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred2Id,
+          registration: {
+            challenge_id: "reg_cw",
+            credential: {
+              id: b64u(cred2Raw),
+              rawId: cred2Id,
+              type: "public-key",
+              response: {
+                clientDataJSON: b64(utf8.encode(JSON.stringify({ type: "webauthn.create", origin: SANDBOX_ORIGIN, challenge: "AQID" }))),
+                attestationObject: attOnePass,
+              },
+            },
+          },
+          prfOutput: latePrfBuf,
+          prfSalt: lateSaltBuf,
+        })
+      }
+    })
+    const winA = "preopen_cw_auth_123456"
+    const aP = rtStep2.rpc("authorizePasskeyRotate", { context: authCtx, wrapMeta: w1, existingProviderId: "apple_passwords" }, winA)
+    rtStep2.preopenWindow(winA)
+    expect((await aP).ok).toBe(true)
+
+    let releaseFirstCreate!: () => void
+    const firstCreateGate = new Promise<void>((r) => { releaseFirstCreate = r })
+    let pausedCreate = false
+    const origDeriveBits = crypto.subtle.deriveBits.bind(crypto.subtle)
+    const deriveSpy = vi.spyOn(crypto.subtle, "deriveBits").mockImplementation(async (...args) => {
+      if (!pausedCreate) {
+        pausedCreate = true
+        await firstCreateGate
+      }
+      return origDeriveBits(...args)
+    })
+    try {
+      const firstCreateP = rtStep2.rpc("createReplacementPasskey", createPayload)
+      await vi.waitFor(() => { expect(step2Popup).toBeDefined() })
+      // Bonus #6: late/duplicate attempt buffers are zeroed immediately!
+      expect(Array.from(latePrfBuf)).toEqual(new Array(32).fill(0))
+      expect(Array.from(lateSaltBuf)).toEqual(new Array(32).fill(0))
+
+      // Bonus #5: concurrent createReplacementPasskey while phase === "creating" rejects cleanly WITHOUT destroying the first create!
+      const secondCreateRes = await rtStep2.rpc("createReplacementPasskey", createPayload)
+      expect(secondCreateRes.ok).toBe(false)
+      expect(secondCreateRes.error).toMatchObject({
+        code: "rotation_session_invalid",
+        message: "passkey creation is already in progress",
+      })
+
+      // Release first create -> MUST STILL SUCCEED!
+      releaseFirstCreate()
+      const firstCreateRes = await firstCreateP
+      expect(firstCreateRes).toMatchObject({ ok: true, result: { providerId: "1password" } })
+    } finally {
+      deriveSpy.mockRestore()
+    }
+  }, 15_000)
+
+  it("Gate Deputy 23369 + Steward 23336 real-window tests: zz_drift (A/B/C/D inline + G & cancel/close/timeout in real popup()) and Step-2 S2a exclusion/origin guard", async () => {
+    const authDataWithFlags = (flags: number): ArrayBuffer => {
+      const buf = new Uint8Array(37)
+      buf.set(createHash("sha256").update("sandbox.avibe.bot").digest(), 0)
+      buf[32] = flags
+      return buf.buffer
+    }
+    const says = (raw: Uint8Array, prf: Uint8Array) => ({
+      rawId: raw.slice().buffer,
+      response: { authenticatorData: authDataWithFlags(0x1d) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prf).buffer } } }),
+    })
+    const diag = (copy_index: number) => ({
+      auth_flags: { up: true, uv: true, be: true, bs: true },
+      factor_match: "matched" as const,
+      copy_index,
+    })
+    const wrong = bytes(0xff, 32)
+    const makeSetup = async (n: 1 | 2, ids = true) => {
+      const vmk = vault.newVmk()
+      const salt = bytes(0x66, 32)
+      const ks = [0, 1].slice(0, n).map((i) => ({ raw: bytes(0xa1 + i, 16), prf: bytes(0x61 + i, 32) }))
+      const w = vault.withWrapMetaMetadata(
+        await vault.buildWrapMeta(
+          vmk,
+          ks.map((k) => ({ kind: "passkey" as const, prfOutput: k.prf, prfSalt: salt, ...(ids ? { credentialId: b64(k.raw) } : {}) })),
+        ),
+        { rpId: "sandbox.avibe.bot", vaultUserHandle: b64(bytes(0x11, 32)) },
+      )
+      const rt = await bootSandboxContext()
+      const uiCtx = {
+        subject: "S",
+        keys: ks.map((k, i) => ({ credentialId: b64(k.raw), providerId: (i ? "1password" : "apple_passwords") as "1password" | "apple_passwords" })),
+      }
+      return { vmk, salt, w, ks, rt, uiCtx }
+    }
+
+    // Scene A (inline): 1-key wrong once then right -> opens cleanly WITHOUT driftedCopyIndices naming copy 0 (driftedDiagnostics keeps audit trail)
+    {
+      const { w, ks, rt, uiCtx } = await makeSetup(1)
+      let n = 0
+      rt.setGetHandler(async () => says(ks[0].raw, ++n === 1 ? wrong : ks[0].prf))
+      const p = rt.rpc("unlock", { wrapMeta: w, uiContext: uiCtx })
+      await rt.clickContinue()
+      await vi.waitFor(() => expect(rt.dom.card.querySelector("h1")?.textContent).not.toBe("Unlock vault"))
+      await rt.clickContinue()
+      const r = await p
+      expect(r.ok).toBe(true)
+      expect(r.result?.copyIndex).toBe(0)
+      expect(r.result?.driftedCopyIndices).toBeUndefined()
+      expect(r.result?.driftedDiagnostics).toEqual([diag(0)])
+    }
+
+    // Scene B (inline): 2-key both wrong once then copy 0 opens -> driftedCopyIndices=[1] ONLY (never accuses copy 0!)
+    {
+      const { w, ks, rt, uiCtx } = await makeSetup(2)
+      let n = 0
+      rt.setGetHandler(async () => {
+        n += 1
+        return n === 1 ? says(ks[0].raw, wrong) : n === 2 ? says(ks[1].raw, wrong) : says(ks[0].raw, ks[0].prf)
+      })
+      const p = rt.rpc("unlock", { wrapMeta: w, uiContext: uiCtx })
+      await rt.clickContinue()
+      await vi.waitFor(() => expect(rt.dom.card.querySelector("h1")?.textContent).toContain("can no longer open"))
+      await rt.clickContinue()
+      await vi.waitFor(() => expect(rt.dom.card.querySelector("h1")?.textContent).toContain("Neither"))
+      await rt.clickContinue()
+      const r = await p
+      expect(r.ok).toBe(true)
+      expect(r.result?.copyIndex).toBe(0)
+      expect(r.result?.driftedCopyIndices).toEqual([1])
+      expect(r.result?.driftedDiagnostics).toEqual([diag(0), diag(1)])
+    }
+
+    // Scene C (inline): 2 copies without credential_id (factor_match: "unknown") -> NEVER guesses copy 0, returns passkey_prf_mismatch directly!
+    {
+      const { w, ks, rt, uiCtx } = await makeSetup(2, false)
+      rt.setGetHandler(async () => says(ks[1].raw, wrong))
+      const p = rt.rpc("unlock", { wrapMeta: w, uiContext: uiCtx })
+      await rt.clickContinue()
+      const r = await p
+      expect(r.ok).toBe(false)
+      expect(r.error).toMatchObject({
+        code: "passkey_prf_mismatch",
+        diagnostics: { auth_flags: { up: true, uv: true, be: true, bs: true }, factor_match: "unknown" },
+      })
+    }
+
+    // Scene D (inline): browser returns empty rawId on 2-copy root (factor_match: "unknown") -> NEVER guesses copy 0!
+    {
+      const { w, rt, uiCtx } = await makeSetup(2, true)
+      rt.setGetHandler(async () => says(new Uint8Array(0), wrong))
+      const p = rt.rpc("unlock", { wrapMeta: w, uiContext: uiCtx })
+      await rt.clickContinue()
+      const r = await p
+      expect(r.ok).toBe(false)
+      expect(r.error).toMatchObject({
+        code: "passkey_prf_mismatch",
+        diagnostics: { auth_flags: { up: true, uv: true, be: true, bs: true }, factor_match: "unknown" },
+      })
+    }
+
+    // Real top-level popup() harness (running real #mode=authorize main.ts!)
+    async function bootRealPopup(
+      wrapMeta: string,
+      get: (o: CredentialRequestOptions) => Promise<unknown>,
+      uiCtx?: Record<string, unknown>,
+    ) {
+      vi.resetModules()
+      const events = new EventTarget()
+      const posted: Array<Record<string, unknown>> = []
+      const id = "popup-real-deputy-1234"
+      const opener = { frames: [], postMessage: (m: Record<string, unknown>) => { posted.push(structuredClone(m)) } }
+      const getCalls: CredentialRequestOptions[] = []
+      const nav = {
+        credentials: {
+          get: vi.fn((o: CredentialRequestOptions) => { getCalls.push(o); return get(o) }),
+          create: vi.fn(),
+        },
+        userAgent: "Macintosh",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      }
+      const h = `#mode=authorize&id=${id}&locale=en&theme=dark`
+      const win: Record<string, unknown> = {
+        location: { origin: SANDBOX_ORIGIN, hostname: "sandbox.avibe.bot", href: `${SANDBOX_ORIGIN}/index.html${h}`, hash: h, search: "" },
+        navigator: nav,
+        opener,
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        open: vi.fn(),
+        close: vi.fn(),
+      }
+      win.self = win.top = win.parent = win
+      vi.stubGlobal("window", win)
+      vi.stubGlobal("navigator", nav)
+      vi.stubGlobal("BroadcastChannel", undefined)
+      const dom = installCardDocument(vi.stubGlobal)
+      const mod = await import("./main")
+      await vi.waitFor(() => expect(posted.some((m) => m.type === "authorization-ready")).toBe(true))
+      const ev = new Event("message")
+      Object.assign(ev, {
+        origin: SANDBOX_ORIGIN,
+        source: opener,
+        data: {
+          type: "authorization-request",
+          build: BUILD,
+          id,
+          request: mod.serializeAuthorizationRequest({
+            prompt: { title: { text: "Unlock" }, subtitle: { text: "Confirm" }, label: { text: "Continue" } },
+            wrapMeta,
+            passkey: "unlock",
+            ...(uiCtx ? { uiContext: uiCtx } : {}),
+          } as never),
+        },
+      })
+      events.dispatchEvent(ev)
+      const press = async (secondary = false) => {
+        await vi.waitFor(
+          () => expect(dom.card.querySelectorAll("button").find((b) => (secondary ? b.classList.contains("secondary") : !b.classList.contains("secondary")) && !b.disabled)).toBeTruthy(),
+          { timeout: 2000, interval: 10 },
+        )
+        dom.card.querySelectorAll("button").find((b) => (secondary ? b.classList.contains("secondary") : !b.classList.contains("secondary")) && !b.disabled)!.click()
+      }
+      return { posted, dom, win, getCalls, press }
+    }
+
+    // Scene G (REAL popup): 1-key wrong once then right -> authorization-approved omits driftedCopyIndices while keeping driftedDiagnostics!
+    {
+      const vmk = vault.newVmk(), salt = bytes(0x66, 32), raw = bytes(0xa1, 16), good = bytes(0x61, 32)
+      const w = await vault.buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: good, prfSalt: salt, credentialId: b64(raw) }])
+      let n = 0
+      const pop = await bootRealPopup(w, async () => says(raw, ++n === 1 ? wrong : good))
+      await pop.press()
+      await vi.waitFor(() => expect(pop.posted.some((m) => m.type === "authorization-unlock-mismatch")).toBe(true))
+      await pop.press()
+      await vi.waitFor(() => expect(pop.posted.some((m) => m.type === "authorization-approved")).toBe(true), { timeout: 2000 })
+      const approved = pop.posted.find((m) => m.type === "authorization-approved")!.result as Record<string, unknown>
+      expect(approved.driftedCopyIndices).toBeUndefined()
+      expect(approved.driftedDiagnostics).toEqual([diag(0)])
+    }
+
+    // Real popup 2-key failover: Key 1 mismatch -> OpenWithOther -> cancel on Key 2 stays on Key 2 -> Key 2 succeeds with driftedCopyIndices=[0] & driftedDiagnostics=[diag(0)]!
+    {
+      const vmk = vault.newVmk(), salt = bytes(0x66, 32)
+      const k0 = { raw: bytes(0xa1, 16), prf: bytes(0x61, 32) }
+      const k1 = { raw: bytes(0xa2, 16), prf: bytes(0x62, 32) }
+      const w = await vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: k0.prf, prfSalt: salt, credentialId: b64(k0.raw) },
+        { kind: "passkey", prfOutput: k1.prf, prfSalt: salt, credentialId: b64(k1.raw) },
+      ])
+      let n = 0
+      const pop = await bootRealPopup(
+        w,
+        async () => {
+          n += 1
+          if (n === 1) return says(k0.raw, wrong)
+          if (n === 2) throw new DOMException("cancelled", "NotAllowedError")
+          return says(k1.raw, k1.prf)
+        },
+        {
+          subject: "S",
+          keys: [
+            { credentialId: b64(k0.raw), providerId: "apple_passwords" },
+            { credentialId: b64(k1.raw), providerId: "1password" },
+          ],
+        },
+      )
+      await pop.press()
+      await vi.waitFor(() => expect(pop.dom.card.querySelector("h1")?.textContent).toContain("can no longer open"))
+      await pop.press() // Try 2: cancelled Face ID on Key 2 -> stays pointing to Key 2!
+      await vi.waitFor(() => expect(pop.getCalls.length).toBe(2))
+      await pop.press() // Try 3: Key 2 succeeds!
+      await vi.waitFor(() => expect(pop.posted.some((m) => m.type === "authorization-approved")).toBe(true), { timeout: 2000 })
+      const approved = pop.posted.find((m) => m.type === "authorization-approved")!.result as Record<string, unknown>
+      expect(approved.driftedCopyIndices).toEqual([0])
+      expect(approved.driftedDiagnostics).toEqual([diag(0)])
+      // Call 2 & Call 3 MUST both target Key 2 (allowCredentials[0].id === k1.raw)
+      const allow3 = (pop.getCalls[2].publicKey?.allowCredentials ?? []) as unknown as Array<{ id: Uint8Array }>
+      expect(b64(new Uint8Array(allow3[0].id))).toBe(b64(k1.raw))
+    }
+
+    // Real popup Steward 23336: mismatch -> immediately posts authorization-unlock-mismatch (preserving diagnostics even on direct close/timeout!) AND clicking Cancel emits authorization-error(code: "passkey_prf_mismatch", diagnostics)!
+    {
+      const vmk = vault.newVmk(), salt = bytes(0x66, 32), raw = bytes(0xa1, 16), good = bytes(0x61, 32)
+      const w = await vault.buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: good, prfSalt: salt, credentialId: b64(raw) }])
+      const pop = await bootRealPopup(w, async () => says(raw, wrong))
+      await pop.press()
+      await vi.waitFor(() => expect(pop.posted.some((m) => m.type === "authorization-unlock-mismatch")).toBe(true))
+      expect(pop.posted.find((m) => m.type === "authorization-unlock-mismatch")).toMatchObject({ diagnostics: diag(0) })
+      // User clicks Cancel on NothingOpens -> MUST emit passkey_prf_mismatch + diagnostics (NOT authorization_cancelled)!
+      await pop.press(true)
+      await vi.waitFor(() => expect(pop.posted.some((m) => m.type === "authorization-error")).toBe(true))
+      expect(pop.posted.find((m) => m.type === "authorization-error")).toMatchObject({
+        code: "passkey_prf_mismatch",
+        diagnostics: diag(0),
+      })
+    }
+
+    // Real popup Steward 23336 pure cancel (no prior mismatch) -> still emits authorization_cancelled!
+    {
+      const vmk = vault.newVmk(), salt = bytes(0x66, 32), raw = bytes(0xa1, 16), good = bytes(0x61, 32)
+      const w = await vault.buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: good, prfSalt: salt, credentialId: b64(raw) }])
+      const pop = await bootRealPopup(w, async () => says(raw, good))
+      await pop.press(true)
+      await vi.waitFor(() => expect(pop.posted.some((m) => m.type === "authorization-error")).toBe(true))
+      expect(pop.posted.find((m) => m.type === "authorization-error")?.code).toBe("authorization_cancelled")
+    }
+
+    // Gate Deputy S2a (REAL Step-2 popup): refused passkey is excluded on retry; stranger sender & foreign origin feedback are ignored!
+    {
+      vi.resetModules()
+      const events = new EventTarget()
+      const posted: Array<Record<string, unknown>> = []
+      const id = "popup-step2-s2a-12345"
+      const opener = { frames: [], postMessage: (m: Record<string, unknown>) => { posted.push(structuredClone(m)) } }
+      const creates: PublicKeyCredentialCreationOptions[] = []
+      const badRaw = bytes(0xc3, 16)
+      const noPrfCred = {
+        id: "x",
+        rawId: badRaw.slice().buffer,
+        type: "public-key",
+        authenticatorAttachment: "platform",
+        response: {
+          clientDataJSON: new ArrayBuffer(4),
+          attestationObject: buildCborAttestationObject("bada5566-a7aa-401f-bd96-45619a55120d", badRaw).buffer,
+          getTransports: () => [],
+        },
+        getClientExtensionResults: () => ({ prf: { enabled: false } }),
+      }
+      const nav = {
+        credentials: {
+          get: vi.fn(),
+          create: vi.fn((o: { publicKey: PublicKeyCredentialCreationOptions }) => {
+            creates.push(o.publicKey)
+            return Promise.resolve(noPrfCred)
+          }),
+        },
+        userAgent: "Macintosh",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      }
+      const h = `#mode=authorize&id=${id}&locale=en&theme=dark`
+      const win: Record<string, unknown> = {
+        location: { origin: SANDBOX_ORIGIN, hostname: "sandbox.avibe.bot", href: `${SANDBOX_ORIGIN}/index.html${h}`, hash: h, search: "" },
+        navigator: nav,
+        opener,
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        open: vi.fn(),
+        close: vi.fn(),
+      }
+      win.self = win.top = win.parent = win
+      vi.stubGlobal("window", win)
+      vi.stubGlobal("navigator", nav)
+      vi.stubGlobal("BroadcastChannel", undefined)
+      const dom = installCardDocument(vi.stubGlobal)
+      const mod = await import("./main")
+      await vi.waitFor(() => expect(posted.some((m) => m.type === "authorization-ready")).toBe(true))
+      const send = (data: Record<string, unknown>, source: unknown = opener, origin = SANDBOX_ORIGIN) => {
+        const ev = new Event("message")
+        Object.assign(ev, { origin, source, data: { build: BUILD, id, ...data } })
+        events.dispatchEvent(ev)
+      }
+      const oldRaw = bytes(0xa1, 16)
+      send({
+        type: "authorization-request",
+        request: mod.serializeAuthorizationRequest({
+          kind: "passkey-rotate-create",
+          rotationId: "r".repeat(20),
+          mode: "add",
+          existingProviderId: null,
+          vaultHost: "app.avibe.bot",
+          vaultUserHandle: b64(bytes(0x31, 32)),
+          expiresAtMs: Date.now() + 60_000,
+          prfSalt: b64(bytes(0x66, 32)),
+          retriesRemaining: 5,
+          interactiveStep2: true,
+          authzRegistrationOptions: {
+            challenge: "Y2hhbGxlbmdlLTEyMzQ1Njc4",
+            rp: { id: "sandbox.avibe.bot", name: "A" },
+            user: { id: b64(bytes(0x32, 32)), name: "a", displayName: "a" },
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+            excludeCredentials: [{ type: "public-key", id: b64(oldRaw) }],
+          },
+        } as never),
+      })
+      const press = async () => {
+        await vi.waitFor(() => expect(dom.card.querySelectorAll("button").find((b) => !b.classList.contains("secondary") && !b.disabled)).toBeTruthy())
+        dom.card.querySelectorAll("button").find((b) => !b.classList.contains("secondary") && !b.disabled)!.click()
+      }
+      await press()
+      await vi.waitFor(() => expect(posted.some((m) => m.type === "passkey-rotate-step2-error" && m.code === "passkey_prf_unavailable")).toBe(true))
+      expect(posted.find((m) => m.type === "passkey-rotate-step2-error")?.createdCredentialId).toBe(b64(badRaw))
+      // Stranger source & foreign origin MUST be ignored while busy!
+      send({ type: "passkey-rotate-step2-feedback", nextAttemptId: 9, refusal: null, retriesRemaining: 5, rejectedCredentialIds: [] }, { stranger: 1 })
+      send({ type: "passkey-rotate-step2-feedback", nextAttemptId: 9, refusal: null, retriesRemaining: 5, rejectedCredentialIds: [] }, opener, "https://evil.test")
+      await new Promise((r) => setTimeout(r, 30))
+      expect(dom.card.querySelectorAll("button").some((b) => !b.disabled)).toBe(false)
+      // Real opener feedback re-enables with rejectedCredentialIds=[badRaw] -> retry MUST exclude BOTH oldRaw AND badRaw!
+      send({ type: "passkey-rotate-step2-feedback", nextAttemptId: 2, refusal: "unsupported", retriesRemaining: 4, rejectedCredentialIds: [b64(badRaw)] })
+      await press()
+      await vi.waitFor(() => expect(creates.length).toBe(2))
+      const excluded2 = (creates[1].excludeCredentials ?? []).map((c) => b64(new Uint8Array(c.id as ArrayBuffer)))
+      expect(excluded2).toContain(b64(oldRaw))
+      expect(excluded2).toContain(b64(badRaw))
+      expect(posted.at(-1)?.attemptId).toBe(2)
+    }
+  }, 20_000)
 })

@@ -11,8 +11,8 @@ export type ApprovalUnlockResult = {
   copyIndex: number
   credentialId?: string
   otherCopyCorrupt: boolean
-  rootSha256: string
-  rootUnlockProof: string
+  rootSha256?: string
+  rootUnlockProof?: string
 }
 
 export type ApprovalUnlockAssertion = {
@@ -109,7 +109,8 @@ export async function unlockVmkFromPasskeyPrfAssertion(input: {
     })
     vmk = match.vmk
     throwIfAborted(input.abortSignal)
-    const { rootSha256, rootUnlockProof } = await computeRootUnlockProof(vmk, remembered.wrapMeta)
+    // The proof only clears a rollback slot: if it cannot be made, the key still opens.
+    const proof = await computeRootUnlockProof(vmk, remembered.wrapMeta).catch(() => undefined)
     throwIfAborted(input.abortSignal)
     const unlocked = commitUnlockedVmk({
       vmk,
@@ -127,8 +128,7 @@ export async function unlockVmkFromPasskeyPrfAssertion(input: {
       copyIndex: match.copyIndex,
       ...(match.credentialId ? { credentialId: match.credentialId } : {}),
       otherCopyCorrupt: match.otherCopyCorrupt,
-      rootSha256,
-      rootUnlockProof,
+      ...(proof ?? {}),
     }
   } finally {
     input.assertion.prfOutput.fill(0)

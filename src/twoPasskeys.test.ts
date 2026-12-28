@@ -2321,7 +2321,7 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       .update(`avibe:vault:root-unlock-proof:v1\n${expectedNewRootSha}`)
       .digest()
     expect(unlockedNew.rootUnlockProof).toBe(expectedProofBytes.toString("hex"))
-    const proofCommitment = createHash("sha256").update(hexToBytes(unlockedNew.rootUnlockProof)).digest("hex")
+    const proofCommitment = createHash("sha256").update(hexToBytes(unlockedNew.rootUnlockProof!)).digest("hex")
     expect(proofCommitment).toBe(revokeRes.rollback_clear_commitment)
 
     // Unlocking the OLD root yields a different rootUnlockProof that does NOT clear the commitment
@@ -2335,8 +2335,9 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
         uv: true,
       },
     })
+    expect(unlockedOld.rootUnlockProof).toBeDefined()
     expect(unlockedOld.rootUnlockProof).not.toBe(unlockedNew.rootUnlockProof)
-    expect(createHash("sha256").update(hexToBytes(unlockedOld.rootUnlockProof)).digest("hex")).not.toBe(
+    expect(createHash("sha256").update(hexToBytes(unlockedOld.rootUnlockProof!)).digest("hex")).not.toBe(
       revokeRes.rollback_clear_commitment,
     )
 
@@ -2392,9 +2393,46 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
         uv: true,
       },
     })
-    expect(createHash("sha256").update(hexToBytes(unlockedNoRoot.rootUnlockProof)).digest("hex")).toBe(
+    expect(unlockedNoRoot.rootUnlockProof).toBeDefined()
+    expect(createHash("sha256").update(hexToBytes(unlockedNoRoot.rootUnlockProof!)).digest("hex")).toBe(
       revokeNoRootRes.rollback_clear_commitment,
     )
+  })
+
+  it("Gate Deputy zz_unlock: failing computeRootUnlockProof (e.g. stack overflow on deep root) NEVER keeps a vault shut and omits rootSha256/rootUnlockProof", async () => {
+    const vmk = vault.newVmk()
+    const baseWrap = JSON.parse(await make1KeyRoot(vmk, handle1)) as Record<string, unknown>
+    let deep: unknown = 1
+    for (let i = 0; i < 3000; i++) deep = [deep]
+    baseWrap.more = deep
+    const deepWrapMeta = JSON.stringify(baseWrap)
+
+    // Even when computeRootUnlockProof throws (e.g. pathological deep root / stack overflow),
+    // unlockVmkFromPasskeyPrfAssertion MUST STILL OPEN cleanly with proof fields omitted!
+    const proofSpy = vi
+      .spyOn(vault, "computeRootUnlockProof")
+      .mockRejectedValueOnce(new RangeError("Maximum call stack size exceeded"))
+    try {
+      const unlocked = await unlockVmkFromPasskeyPrfAssertion({
+        wrapMeta: deepWrapMeta,
+        currentRpId: location.hostname,
+        assertion: {
+          prfOutput: new Uint8Array(prf0),
+          prfSalt: sharedSalt,
+          credentialId: cred0.credentialId,
+          uv: true,
+        },
+      })
+      expect(proofSpy).toHaveBeenCalledTimes(1)
+      expect(unlocked.state).toBe("unlocked")
+      expect(unlocked.copyIndex).toBe(0)
+      expect(unlocked.rootSha256).toBeUndefined()
+      expect(unlocked.rootUnlockProof).toBeUndefined()
+      expect("rootSha256" in unlocked).toBe(false)
+      expect("rootUnlockProof" in unlocked).toBe(false)
+    } finally {
+      proofSpy.mockRestore()
+    }
   })
 
   it("(a) Step-2 retryable refusal allowlist: tries 1..4 across every refusal code + excludeCredentials append (incl. prf_unavailable), then try 5 succeeds with 2 exact copies and byte-identical copy 0; 5th refusal exhausts cap", async () => {

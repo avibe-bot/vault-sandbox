@@ -1154,6 +1154,9 @@ export function getActivePasskeyRotateCreateSessionInfo(rotationId: string, now 
   retriesRemaining: number
   rejectedCredentialIds: Uint8Array[]
 } {
+  if (active && active.rotationId === rotationId && active.phase === "creating") {
+    throw new PasskeyRotateConcurrentCreateError()
+  }
   const session = authorized(rotationId, now)
   const prfSalt =
     (session.mode === "add" || (session.mode === "replace" && session.oldCopyCount === 2)) && session.oldPrfSalt
@@ -1216,6 +1219,9 @@ function decodeDescriptorCredentialId(value: unknown): Uint8Array {
 
 /** Call before credentials.create: supplied WebAuthn user.id overrides the root scope. */
 export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCreatePayload, now?: number): void {
+  if (active && active.rotationId === payload.rotationId && active.phase === "creating") {
+    throw new PasskeyRotateConcurrentCreateError()
+  }
   const session = authorized(payload.rotationId, now)
   if (session.mode === undefined) {
     if (payload.records !== undefined || payload.existingProviderId !== undefined) {
