@@ -45,6 +45,7 @@ export type SandboxOperation =
   | "verifyReplacementPasskey"
   | "revokePasskeyRotate"
   | "cancelPasskeyRotate"
+  | "resolvePasskeyRotateExpired"
 
 export type AppearanceLocale = "en" | "zh"
 export type AppearanceTheme = "light" | "dark"
@@ -86,7 +87,7 @@ export function sanitizeAuthFlags(value: unknown): PasskeyAuthFlags | undefined 
   return { up, uv, be, bs }
 }
 
-function sanitizeDiagnostics(value: unknown): PasskeyErrorDiagnostics | undefined {
+export function sanitizeDiagnostics(value: unknown): PasskeyErrorDiagnostics | undefined {
   if (!isRecord(value)) return undefined
   const flags = sanitizeAuthFlags(value.auth_flags)
   const { factor_match, copy_index } = value
@@ -116,7 +117,13 @@ interface RpcFailure {
   version: typeof VERSION
   id: string
   ok: false
-  error: { code: string; message?: string; retryable?: boolean; diagnostics?: PasskeyErrorDiagnostics }
+  error: {
+    code: string
+    message?: string
+    retryable?: boolean
+    diagnostics?: PasskeyErrorDiagnostics
+    madePasskey?: boolean
+  }
 }
 
 interface RpcEvent {
@@ -131,18 +138,36 @@ export class RpcError extends Error {
   code: string
   retryable: boolean
   diagnostics?: PasskeyErrorDiagnostics
-  constructor(code: string, message?: string, retryable = false, diagnostics?: PasskeyErrorDiagnostics) {
+  madePasskey?: boolean
+  constructor(
+    code: string,
+    message?: string,
+    retryable = false,
+    diagnostics?: PasskeyErrorDiagnostics,
+    options?: { madePasskey?: boolean },
+  ) {
     const fixedMessage = passkeyFailureMessage(code)
     super(fixedMessage ?? message ?? code)
     this.code = code
     this.retryable = retryable
     if (fixedMessage) this.diagnostics = sanitizeDiagnostics(diagnostics)
+    if (code === "passkey_rotate_expired" && typeof options?.madePasskey === "boolean") {
+      this.madePasskey = options.madePasskey
+    }
   }
 
   toPayload() {
     const fixedMessage = passkeyFailureMessage(this.code)
     const diagnostics = fixedMessage ? sanitizeDiagnostics(this.diagnostics) : undefined
-    return { code: this.code, message: fixedMessage ?? this.message, retryable: this.retryable, ...(diagnostics ? { diagnostics } : {}) }
+    return {
+      code: this.code,
+      message: fixedMessage ?? this.message,
+      retryable: this.retryable,
+      ...(diagnostics ? { diagnostics } : {}),
+      ...(this.code === "passkey_rotate_expired" && typeof this.madePasskey === "boolean"
+        ? { madePasskey: this.madePasskey }
+        : {}),
+    }
   }
 }
 

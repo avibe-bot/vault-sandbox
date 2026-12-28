@@ -30,6 +30,8 @@ const KEY_BYTES = 32
 const NONCE_BYTES = 12
 const PASSKEY_PRF_SALT_BYTES = 32
 const PASSKEY_HKDF_INFO = "avault:protected-vmk:kek-passkey:v1"
+export const ROOT_UNLOCK_PROOF_KEY_INFO = "avibe:vault:root-unlock-proof-key:v1"
+export const ROOT_UNLOCK_PROOF_DOMAIN = "avibe:vault:root-unlock-proof:v1\n"
 const SECRET_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 // A record is one encrypted value. A secret's default field is the record named by the bare secret
 // name; an extra field is the record `<secret>.<field>`. Envelopes, blind boxes, and operation hashes
@@ -638,9 +640,15 @@ async function unwrapPasskeyCopy(copy: PasskeyPrfCopy, factor: PasskeyUnlockFact
   }
 }
 
-function isWellSizedPasskeyCopy(copy: unknown): copy is PasskeyPrfCopy {
+function isReadablePasskeyCopy(copy: unknown): copy is PasskeyPrfCopy {
   if (typeof copy !== "object" || copy === null) return false
-  const candidate = copy as Partial<PasskeyPrfCopy>
+  const candidate = copy as {
+    kind?: unknown
+    prf_salt?: unknown
+    nonce?: unknown
+    wrapped?: unknown
+    credential_id?: unknown
+  }
   if (
     candidate.kind !== "passkey" ||
     typeof candidate.prf_salt !== "string" ||
@@ -657,8 +665,9 @@ function isWellSizedPasskeyCopy(copy: unknown): copy is PasskeyPrfCopy {
     ) {
       return false
     }
-    if (candidate.credential_id !== undefined) {
-      if (typeof candidate.credential_id !== "string" || candidate.credential_id.length === 0) return false
+    // Empty string or null credential_id is treated as absent/legacy on read/unlock.
+    if (candidate.credential_id !== undefined && candidate.credential_id !== null && candidate.credential_id !== "") {
+      if (typeof candidate.credential_id !== "string") return false
       if (base64ToBytes(candidate.credential_id).length === 0) return false
     }
     return true
@@ -667,13 +676,23 @@ function isWellSizedPasskeyCopy(copy: unknown): copy is PasskeyPrfCopy {
   }
 }
 
+function isWellSizedPasskeyCopy(copy: unknown): copy is PasskeyPrfCopy {
+  if (!isReadablePasskeyCopy(copy)) return false
+  const candidate = copy as { credential_id?: unknown }
+  if (candidate.credential_id !== undefined) {
+    if (typeof candidate.credential_id !== "string" || candidate.credential_id.length === 0) return false
+  }
+  return true
+}
+
 function hasCorruptSiblingCopy(copies: unknown[], unlockedIndex: number): boolean {
   if (copies.length <= 1) return false
   const unlocked = copies[unlockedIndex]
-  if (!isWellSizedPasskeyCopy(unlocked)) return true
+  if (!isReadablePasskeyCopy(unlocked)) return true
   const unlockedSalt = base64ToBytes(unlocked.prf_salt)
   const seenNonces: Uint8Array[] = [base64ToBytes(unlocked.nonce)]
-  const seenCredIds: Uint8Array[] = unlocked.credential_id ? [base64ToBytes(unlocked.credential_id)] : []
+  const hasUnlockedCred = typeof unlocked.credential_id === "string" && unlocked.credential_id.length > 0
+  const seenCredIds: Uint8Array[] = hasUnlockedCred ? [base64ToBytes(unlocked.credential_id as string)] : []
   for (let i = 0; i < copies.length; i++) {
     if (i === unlockedIndex) continue
     const other = copies[i]
@@ -687,13 +706,16 @@ function hasCorruptSiblingCopy(copies: unknown[], unlockedIndex: number): boolea
       const otherCred = base64ToBytes(other.credential_id)
       if (seenCredIds.some((seen) => equalBytes(seen, otherCred))) return true
       seenCredIds.push(otherCred)
+    } else {
+      // A sibling without credential_id beside a second copy is incomplete/legacy.
+      return true
     }
   }
-  return false
+  return !hasUnlockedCred
 }
 
 function credentialMatch(copy: PasskeyPrfCopy, factor: PasskeyUnlockFactor): boolean | undefined {
-  if (!copy.credential_id || (!factor.credentialId && factor.credentialIdBytes === undefined)) return undefined
+  if (typeof copy.credential_id !== "string" || copy.credential_id.length === 0 || (!factor.credentialId && factor.credentialIdBytes === undefined)) return undefined
   try {
     const stored = base64ToBytes(copy.credential_id)
     const returned =
@@ -740,7 +762,7 @@ export async function unwrapVmkWithMatch(
         return {
           vmk,
           copyIndex: index,
-          ...(copy.credential_id ? { credentialId: copy.credential_id } : {}),
+          ...(typeof copy.credential_id === "string" && copy.credential_id.length > 0 ? { credentialId: copy.credential_id } : {}),
           otherCopyCorrupt: hasCorruptSiblingCopy(meta.copies, index),
         }
       } catch (error) {
@@ -748,7 +770,7 @@ export async function unwrapVmkWithMatch(
         throw error
       }
     } catch (error) {
-      if (error instanceof CopyDecryptAuthError && isWellSizedPasskeyCopy(copy)) {
+      if (error instanceof CopyDecryptAuthError && isReadablePasskeyCopy(copy)) {
         sawValidCopyAuthError = true
         const match = credentialMatch(copy, factor)
         if (match !== undefined) sawAnyStoredCredentialId = true
@@ -881,16 +903,105 @@ export function passkeyPrfSalts(wrapMeta: string | WrapMeta): Uint8Array[] {
   return passkeyPrfSaltEntries(wrapMeta).map((entry) => entry.prfSalt)
 }
 
-export function passkeyPrfSaltEntries(wrapMeta: string | WrapMeta): PasskeyPrfSalt[] {
-  const entries: PasskeyPrfSalt[] = []
-  for (const copy of parseWrapMeta(wrapMeta).copies) {
-    if (!isWellSizedPasskeyCopy(copy)) continue
+export function indexedPasskeyPrfSaltEntries(
+  wrapMeta: string | WrapMeta,
+): Array<{ copyIndex: number; entry: PasskeyPrfSalt }> {
+  const entries: Array<{ copyIndex: number; entry: PasskeyPrfSalt }> = []
+  const copies = parseWrapMeta(wrapMeta).copies
+  for (let copyIndex = 0; copyIndex < copies.length; copyIndex++) {
+    const copy = copies[copyIndex]
+    if (!isReadablePasskeyCopy(copy)) continue
     entries.push({
-      prfSalt: base64ToBytes(copy.prf_salt),
-      ...(copy.credential_id ? { credentialId: copy.credential_id } : {}),
+      copyIndex,
+      entry: {
+        prfSalt: base64ToBytes(copy.prf_salt),
+        ...(typeof copy.credential_id === "string" && copy.credential_id.length > 0
+          ? { credentialId: copy.credential_id }
+          : {}),
+      },
     })
   }
   return entries
+}
+
+export function passkeyPrfSaltEntries(wrapMeta: string | WrapMeta): PasskeyPrfSalt[] {
+  return indexedPasskeyPrfSaltEntries(wrapMeta).map((item) => item.entry)
+}
+
+/**
+ * Canonical SHA-256 hex digest of the base wrap_meta (excluding record fields),
+ * matching Avibe's `vault_policy.identity_hash(vault_setup.base_wrap_meta(...))`.
+ */
+export function wrapMetaRootSha256(wrapMeta: string | WrapMeta): string {
+  const root = { ...parseWrapMeta(wrapMeta) } as Record<string, unknown>
+  for (const field of ["scheme", "record_meta", "dek_nonce", "wrapped_dek"]) delete root[field]
+  return bytesToHex(sha256(utf8(stableJson(root))))
+}
+
+async function deriveRootUnlockProofBytes(vmk: BytesLike, rootSha256: string): Promise<Uint8Array> {
+  if (typeof rootSha256 !== "string" || !/^[0-9a-f]{64}$/.test(rootSha256)) {
+    throw new Error("rootSha256 must be 64 lowercase hex characters")
+  }
+  const vmkBytes = toUint8Array(vmk, "VMK")
+  let ikmBuffer: ArrayBuffer | undefined
+  try {
+    assertLength(vmkBytes, KEY_BYTES, "VMK")
+    ikmBuffer = toArrayBuffer(vmkBytes)
+    const material = await crypto.subtle.importKey("raw", ikmBuffer, "HKDF", false, ["deriveKey"])
+    const hmacKey = await crypto.subtle.deriveKey(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: new Uint8Array(0),
+        info: utf8(ROOT_UNLOCK_PROOF_KEY_INFO),
+      },
+      material,
+      { name: "HMAC", hash: "SHA-256", length: 256 },
+      false,
+      ["sign"],
+    )
+    const mac = await crypto.subtle.sign("HMAC", hmacKey, toArrayBuffer(utf8(ROOT_UNLOCK_PROOF_DOMAIN + rootSha256)))
+    return new Uint8Array(mac)
+  } finally {
+    vmkBytes.fill(0)
+    wipeArrayBuffer(ikmBuffer)
+  }
+}
+
+/**
+ * Derive a root-bound unlock proof after real AES-GCM unwrap of `vmk` from the
+ * active `wrapMeta`. Wipes intermediate proof bytes in `finally`.
+ */
+export async function computeRootUnlockProof(
+  vmk: BytesLike,
+  wrapMeta: string | WrapMeta,
+): Promise<{ rootSha256: string; rootUnlockProof: string }> {
+  const rootSha256 = wrapMetaRootSha256(wrapMeta)
+  let proofBytes: Uint8Array | undefined
+  try {
+    proofBytes = await deriveRootUnlockProofBytes(vmk, rootSha256)
+    return { rootSha256, rootUnlockProof: bytesToHex(proofBytes) }
+  } finally {
+    proofBytes?.fill(0)
+  }
+}
+
+/**
+ * Derive the SHA-256 commitment `hex(SHA-256(proofBytes))` during revoke without
+ * ever emitting `proofBytes`. Wipes `proofBytes` immediately in `finally`.
+ */
+export async function computeRollbackClearCommitment(
+  vmk: BytesLike,
+  wrapMeta: string | WrapMeta,
+): Promise<{ rootSha256: string; rollbackClearCommitment: string }> {
+  const rootSha256 = wrapMetaRootSha256(wrapMeta)
+  let proofBytes: Uint8Array | undefined
+  try {
+    proofBytes = await deriveRootUnlockProofBytes(vmk, rootSha256)
+    return { rootSha256, rollbackClearCommitment: bytesToHex(sha256(proofBytes)) }
+  } finally {
+    proofBytes?.fill(0)
+  }
 }
 
 export function withWrapMetaMetadata(
@@ -1170,8 +1281,16 @@ export async function protectRootMetadata(
   vmk: BytesLike,
   metadata: VaultRootMetadata,
   wrapMeta: string | WrapMeta,
+  options?: { forbiddenNonces?: BytesLike[] },
 ): Promise<RootMetaBox> {
-  const nonce = randomBytes(NONCE_BYTES)
+  const forbidden = (options?.forbiddenNonces ?? []).map((n) => toUint8Array(n, "forbidden root_meta nonce"))
+  let nonce = randomBytes(NONCE_BYTES)
+  for (let attempt = 0; attempt < 8 && forbidden.some((old) => equalBytes(old, nonce)); attempt++) {
+    nonce = randomBytes(NONCE_BYTES)
+  }
+  if (forbidden.some((old) => equalBytes(old, nonce))) {
+    throw new Error("fresh root_meta nonce collided with forbidden nonce")
+  }
   const plaintext = utf8(JSON.stringify(metadata))
   try {
     const ciphertext = await aesgcmEncrypt(vmk, nonce, plaintext, rootMetadataAad(wrapMeta))

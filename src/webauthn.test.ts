@@ -176,19 +176,27 @@ describe("supplied server registration identity at the real create adapter", () 
       response: { clientDataJSON: new Uint8Array([4]).buffer, attestationObject: new Uint8Array([5]).buffer },
       getClientExtensionResults: () => ({ prf: { enabled: true } }),
     })
-    get.mockResolvedValueOnce({
-      id: "public-credential",
-      rawId: new Uint8Array([1, 2, 3]).buffer,
-      type: "public-key",
-      response: { clientDataJSON: new Uint8Array([4]).buffer, authenticatorData: new Uint8Array(37).buffer, signature: new Uint8Array([5]).buffer, userHandle: null },
-      getClientExtensionResults: () => ({ prf: { results: { first: prfBytes.buffer } } }),
+    const events: string[] = []
+    get.mockImplementationOnce(async () => {
+      events.push("fallback-get")
+      return {
+        id: "public-credential",
+        rawId: new Uint8Array([1, 2, 3]).buffer,
+        type: "public-key",
+        response: { clientDataJSON: new Uint8Array([4]).buffer, authenticatorData: new Uint8Array(37).buffer, signature: new Uint8Array([5]).buffer, userHandle: null },
+        getClientExtensionResults: () => ({ prf: { results: { first: prfBytes.buffer } } }),
+      }
     })
     const fallbackRes = await createPasskeyCredentialWithPrf({
       ...input,
       authzCreationOptions: serverOptions(encodedInstanceA),
       prfSalt: salt,
+      onCredentialCreated: (cid) => {
+        events.push(`created:${cid}`)
+      },
     })
     expect(get).toHaveBeenCalledOnce()
+    expect(events).toEqual(["created:AQID", "fallback-get"])
     expect(fallbackRes.prfOutput).toEqual(prfBytes)
   })
 })
