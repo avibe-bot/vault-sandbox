@@ -11,6 +11,7 @@ import {
   isAppleTakenPlace,
   passkeyTakenPlace,
   providerDisplayPlace,
+  setIntoZh,
   type PasskeyDisplayInfo,
 } from "./passkeyKeyDisplay"
 import type { PasskeyProviderId } from "./passkeyProvider"
@@ -402,15 +403,23 @@ export function passkeyRotateExpiredCard(input: {
   }
 }
 
+export type UnlockFailoverKeyDisplay = PasskeyDisplayInfo & { label?: string }
+
 export function passkeyRotateOpenWithOtherCard(input: {
   subject: string
-  failedKey: PasskeyDisplayInfo
-  otherKey: PasskeyDisplayInfo
+  failedKey: UnlockFailoverKeyDisplay
+  otherKey: UnlockFailoverKeyDisplay
   hideCancel?: boolean
 }): PasskeyRotateCardSpec {
   const locale = getLocale()
-  const failedName = formatPasskeyName(input.failedKey, locale, input.otherKey)
-  const otherShort = formatPasskeyShort(input.otherKey, locale, input.failedKey)
+  const failedName =
+    input.failedKey.label && input.failedKey.label.length > 0
+      ? input.failedKey.label
+      : formatPasskeyName(input.failedKey, locale, input.otherKey)
+  const otherShort =
+    input.otherKey.label && input.otherKey.label.length > 0
+      ? (locale === "zh" ? setIntoZh(input.otherKey.label) : input.otherKey.label)
+      : formatPasskeyShort(input.otherKey, locale, input.failedKey)
   return {
     title: i18nText("passkeyTwoKeys.otherKeyTitle", { failedName }),
     subtitle: rawText(input.subject),

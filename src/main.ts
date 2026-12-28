@@ -18,6 +18,7 @@ import {
   protectedRecordContextFromMetadata,
   protectRootMetadata,
   unpackProtectedRecord,
+  unwrapVmkWithMatch,
   withRootMetadata,
   withWrapMetaMetadata,
   type ProtectedRecordEnvelope,
@@ -209,6 +210,8 @@ import {
   passkeyRotateAuthorizeCard,
   passkeyRotateCreateCard,
   passkeyRotateExpiredCard,
+  passkeyRotateNothingOpensCard,
+  passkeyRotateOpenWithOtherCard,
   passkeyRotateRevokeCard,
   passkeyRotateVerifyCard,
   passkeyRotateWaitingSpec,
@@ -216,8 +219,9 @@ import {
   type PasskeyRotateExpiredOutcome,
   type PasskeyRotateUiContext,
   type Step2RefusalKind,
+  type UnlockFailoverKeyDisplay,
 } from "./passkeyRotateUi"
-import type { PasskeyProviderId } from "./passkeyProvider"
+import { isPasskeyProviderId, type PasskeyProviderId } from "./passkeyProvider"
 import { assertRevealBinding, parseRevealBatch, REVEAL_MAX_FIELDS, type RevealFieldType } from "./revealRequest"
 import { presentSecretRows } from "./secretRows"
 import {
@@ -240,10 +244,25 @@ type SetupRequest = {
   policy?: VaultSessionPolicy
 }
 
+type UnlockKeyDisplayEntry = UnlockFailoverKeyDisplay & {
+  credentialId?: string
+}
+
+type UnlockFailoverView =
+  | { kind: "initial" }
+  | { kind: "open-with-other"; failedIndex: number; otherIndex: number }
+  | { kind: "nothing-opens"; only: boolean }
+
+type UnlockUiContext = {
+  subject?: string
+  keys?: UnlockKeyDisplayEntry[]
+}
+
 type UnlockRequest = {
   wrapMeta: string
   policy?: VaultSessionPolicy
   preferredCredentialId?: string
+  uiContext?: UnlockUiContext
 }
 
 type ApproveReleaseRequest = {
@@ -276,6 +295,8 @@ type LegacyTopLevelAuthorizationRequest = {
   passkey: PasskeyRequirement
   /** After approval the window stays open for exactly one follow-up from the same requester. */
   keepOpen?: true
+  preferredCredentialId?: string
+  uiContext?: UnlockUiContext
 }
 
 /** Shows a protected secret in the window that approved its reveal; only ever a follow-up. */
@@ -388,7 +409,15 @@ type TopLevelAuthorizationRequest =
 
 type TopLevelAuthorizationResult =
   | { kind: "confirmed" }
-  | { kind: "unlock"; prfOutput: string; prfSalt: string; credentialId?: string; uv?: boolean; authFlags?: PasskeyAuthFlags }
+  | {
+      kind: "unlock"
+      prfOutput: string
+      prfSalt: string
+      credentialId?: string
+      uv?: boolean
+      authFlags?: PasskeyAuthFlags
+      driftedCopyIndices?: number[]
+    }
   | { kind: "assertion"; assertion: SerializedCredential; prfProbe?: StandardUvPrfProbeResult }
   | { kind: "standard-upgrade-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
   | { kind: "passkey-rotate-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
@@ -586,14 +615,123 @@ function setupRequest(payload: unknown): SetupRequest {
   }
 }
 
+const UNLOCK_UI_CONTROL = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/
+
+function parseOptionalPreferredCredentialId(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  const cid = requiredString(value, "preferredCredentialId")
+  let decoded: Uint8Array
+  try {
+    decoded = base64ToBytes(cid)
+  } catch {
+    throw new RpcError("invalid_payload", "preferredCredentialId is invalid")
+  }
+  if (decoded.byteLength === 0 || decoded.byteLength > 1023) {
+    throw new RpcError("invalid_payload", "preferredCredentialId is invalid")
+  }
+  return cid
+}
+
+function parseOptionalUnlockUiContext(value: unknown): UnlockUiContext | undefined {
+  if (value === undefined) return undefined
+  const record = asRecord(value)
+  if (!record || Array.isArray(value)) throw new RpcError("invalid_payload", "uiContext must be an object")
+  for (const key of Object.keys(record)) {
+    if (key !== "subject" && key !== "keys") {
+      throw new RpcError("invalid_payload", "uiContext has unknown fields")
+    }
+  }
+  let subject: string | undefined
+  if (record.subject !== undefined) {
+    subject = requiredString(record.subject, "uiContext.subject")
+    if (subject.length > 256 || UNLOCK_UI_CONTROL.test(subject)) {
+      throw new RpcError("invalid_payload", "uiContext.subject is invalid")
+    }
+  }
+  let keys: UnlockKeyDisplayEntry[] | undefined
+  if (record.keys !== undefined) {
+    if (!Array.isArray(record.keys) || record.keys.length > 2) {
+      throw new RpcError("invalid_payload", "uiContext.keys must have at most 2 entries")
+    }
+    keys = record.keys.map((entry, idx) => {
+      const row = asRecord(entry)
+      if (!row || Array.isArray(entry)) throw new RpcError("invalid_payload", `uiContext.keys[${idx}] must be an object`)
+      for (const k of Object.keys(row)) {
+        if (!["credentialId", "label", "providerId", "createdAt"].includes(k)) {
+          throw new RpcError("invalid_payload", `uiContext.keys[${idx}] has unknown fields`)
+        }
+      }
+      const credentialId = row.credentialId !== undefined ? parseOptionalPreferredCredentialId(row.credentialId) : undefined
+      let label: string | undefined
+      if (row.label !== undefined) {
+        label = requiredString(row.label, `uiContext.keys[${idx}].label`)
+        if (label.length > 128 || UNLOCK_UI_CONTROL.test(label)) {
+          throw new RpcError("invalid_payload", `uiContext.keys[${idx}].label is invalid`)
+        }
+      }
+      let providerId: PasskeyProviderId | null | undefined
+      if (row.providerId !== undefined) {
+        if (row.providerId !== null && !isPasskeyProviderId(row.providerId)) {
+          throw new RpcError("invalid_payload", `uiContext.keys[${idx}].providerId is invalid`)
+        }
+        providerId = row.providerId
+      }
+      let createdAt: string | undefined
+      if (row.createdAt !== undefined) {
+        createdAt = requiredString(row.createdAt, `uiContext.keys[${idx}].createdAt`)
+        if (createdAt.length > 64 || UNLOCK_UI_CONTROL.test(createdAt) || !Number.isFinite(Date.parse(createdAt))) {
+          throw new RpcError("invalid_payload", `uiContext.keys[${idx}].createdAt is invalid`)
+        }
+      }
+      return {
+        ...(credentialId !== undefined ? { credentialId } : {}),
+        ...(label !== undefined ? { label } : {}),
+        ...(providerId !== undefined ? { providerId } : {}),
+        ...(createdAt !== undefined ? { createdAt } : {}),
+      }
+    })
+  }
+  return {
+    ...(subject !== undefined ? { subject } : {}),
+    ...(keys !== undefined ? { keys } : {}),
+  }
+}
+
+function extractOptionalUnlockOptions(payload: unknown): {
+  cleanPayload: unknown
+  preferredCredentialId?: string
+  uiContext?: UnlockUiContext
+} {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return { cleanPayload: payload }
+  }
+  const source = payload as Record<string, unknown>
+  if (!Object.hasOwn(source, "preferredCredentialId") && !Object.hasOwn(source, "uiContext")) {
+    return { cleanPayload: payload }
+  }
+  const preferredCredentialId = parseOptionalPreferredCredentialId(source.preferredCredentialId)
+  const uiContext = parseOptionalUnlockUiContext(source.uiContext)
+  const clean: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(source)) {
+    if (k === "preferredCredentialId" || k === "uiContext") continue
+    clean[k] = v
+  }
+  return {
+    cleanPayload: clean,
+    ...(preferredCredentialId !== undefined ? { preferredCredentialId } : {}),
+    ...(uiContext !== undefined ? { uiContext } : {}),
+  }
+}
+
 function unlockRequest(payload: unknown): UnlockRequest {
   const record = asRecord(payload)
+  const preferredCredentialId = parseOptionalPreferredCredentialId(record.preferredCredentialId)
+  const uiContext = parseOptionalUnlockUiContext(record.uiContext)
   return {
     wrapMeta: requiredString(record.wrapMeta, "wrapMeta"),
     ...(record.policy !== undefined ? { policy: parseVaultSessionPolicy(record.policy) } : {}),
-    ...(record.preferredCredentialId !== undefined
-      ? { preferredCredentialId: requiredString(record.preferredCredentialId, "preferredCredentialId") }
-      : {}),
+    ...(preferredCredentialId !== undefined ? { preferredCredentialId } : {}),
+    ...(uiContext !== undefined ? { uiContext } : {}),
   }
 }
 
@@ -688,10 +826,13 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
   keptWindow?: AuthorizationWindowHandle
   policy?: VaultSessionPolicy
   onUnlocked?: (snapshot: VaultOperationSnapshot) => void
+  preferredCredentialId?: string
+  uiContext?: UnlockUiContext
   abortSignal?: AbortSignal
   parentSurface?: () => RpcRequestContext["surface"] | undefined
   authorizationWindow?: RpcRequestContext["takeAuthorizationWindow"]
-}): Promise<void> {
+}): Promise<{ driftedCopyIndices?: number[] }> {
+  let driftedCopyIndices: number[] | undefined
   await runExclusiveOperation(async (signal) => {
     const activate = async (preopenedWindow?: string, knownTarget?: Window): Promise<void> => {
       const merged = mergedAbortSignal([signal, ...(input.abortSignal ? [input.abortSignal] : [])])
@@ -701,6 +842,8 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
             prompt: authorizationPromptOf(input),
             wrapMeta: input.wrapMeta,
             passkey: input.passkey,
+            ...(input.preferredCredentialId !== undefined ? { preferredCredentialId: input.preferredCredentialId } : {}),
+            ...(input.uiContext !== undefined ? { uiContext: input.uiContext } : {}),
           },
           merged.signal,
           preopenedWindow,
@@ -722,6 +865,9 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
             ...(input.policy ? { policy: input.policy } : {}),
             ...(input.onUnlocked ? { onCommitted: input.onUnlocked } : {}),
           })
+          if (result.driftedCopyIndices && result.driftedCopyIndices.length > 0) {
+            driftedCopyIndices = result.driftedCopyIndices
+          }
         } else if (result.kind !== "confirmed") {
           throw new Error("authorization result is invalid")
         }
@@ -749,6 +895,7 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
     }
     await confirmOperationInActiveSlot(authorizationCard(authorizationPromptOf(input), "common.continue"), signal, undefined, activate)
   })
+  return driftedCopyIndices && driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}
 }
 
 /** The prompt fields of a wider input, named one by one so nothing else rides along. */
@@ -1070,17 +1217,26 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
     }
   }
   if (record.kind !== undefined) throw new RpcError("invalid_payload", "authorization request kind is invalid")
+  for (const key of Object.keys(record)) {
+    if (!["prompt", "wrapMeta", "passkey", "keepOpen", "preferredCredentialId", "uiContext"].includes(key)) {
+      throw new RpcError("invalid_payload", "authorization request has unknown fields")
+    }
+  }
   const passkey = record.passkey
   if (passkey !== "none" && passkey !== "unlock" && passkey !== "uv") {
     throw new RpcError("invalid_payload", "authorization passkey requirement is invalid")
   }
   if (record.keepOpen !== undefined && record.keepOpen !== true) throw new RpcError("invalid_payload", "authorization keepOpen is invalid")
+  const preferredCredentialId = parseOptionalPreferredCredentialId(record.preferredCredentialId)
+  const uiContext = parseOptionalUnlockUiContext(record.uiContext)
   assertBitcoinPromptLimits(record.prompt)
   return {
     prompt: decodeAuthorizationPrompt(record.prompt),
     wrapMeta: requiredString(record.wrapMeta, "wrapMeta"),
     passkey,
     ...(record.keepOpen === true ? { keepOpen: true as const } : {}),
+    ...(preferredCredentialId !== undefined ? { preferredCredentialId } : {}),
+    ...(uiContext !== undefined ? { uiContext } : {}),
   }
 }
 
@@ -1091,12 +1247,26 @@ function authorizationWindowUrl(id: string): string {
 function validateUnlockResult(record: Record<string, unknown>): TopLevelAuthorizationResult {
   if (
     record.kind !== "unlock" || !Object.hasOwn(record, "prfOutput") || !Object.hasOwn(record, "prfSalt") ||
-    Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv", "authFlags"].includes(key))
+    Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv", "authFlags", "driftedCopyIndices"].includes(key))
   ) {
     throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
   }
   if (record.uv !== undefined && typeof record.uv !== "boolean") {
     throw new RpcError("authorization_result_invalid", "authorization result uv is invalid")
+  }
+  let driftedCopyIndices: number[] | undefined
+  if (record.driftedCopyIndices !== undefined) {
+    if (!Array.isArray(record.driftedCopyIndices) || record.driftedCopyIndices.length > 16) {
+      throw new RpcError("authorization_result_invalid", "authorization result driftedCopyIndices is invalid")
+    }
+    const seen = new Set<number>()
+    for (const item of record.driftedCopyIndices) {
+      if (typeof item !== "number" || !Number.isInteger(item) || item < 0 || item >= 16) {
+        throw new RpcError("authorization_result_invalid", "authorization result driftedCopyIndices is invalid")
+      }
+      seen.add(item)
+    }
+    driftedCopyIndices = Array.from(seen).sort((a, b) => a - b)
   }
   const authFlags = sanitizeAuthFlags(record.authFlags)
   return {
@@ -1106,6 +1276,7 @@ function validateUnlockResult(record: Record<string, unknown>): TopLevelAuthoriz
     ...(record.credentialId !== undefined ? { credentialId: requiredString(record.credentialId, "result.credentialId") } : {}),
     ...(record.uv !== undefined ? { uv: record.uv } : {}),
     ...(authFlags ? { authFlags } : {}),
+    ...(driftedCopyIndices && driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
   }
 }
 
@@ -1667,14 +1838,16 @@ async function confirmAndUnlockForAuthorization(input: AuthorizationPrompt & {
   wrapMeta: string
   keepOpen?: (handle: AuthorizationWindowHandle) => void
   policy: VaultSessionPolicy
+  preferredCredentialId?: string
+  uiContext?: UnlockUiContext
   abortSignal?: AbortSignal
   onUnlocked?: (snapshot: VaultOperationSnapshot) => void
   parentSurface?: () => RpcRequestContext["surface"] | undefined
   authorizationWindow?: RpcRequestContext["takeAuthorizationWindow"]
-}): Promise<void> {
+}): Promise<{ driftedCopyIndices?: number[] }> {
   let committed: VaultOperationSnapshot | undefined
   try {
-    await confirmAuthorizationCard({ ...input, passkey: "unlock",
+    return await confirmAuthorizationCard({ ...input, passkey: "unlock",
       ...(input.abortSignal ? { onUnlocked: (snapshot: VaultOperationSnapshot) => { committed = snapshot; input.onUnlocked?.(snapshot) } } : {}),
     })
   } catch (error) {
@@ -1698,9 +1871,11 @@ async function withSelfCustodyVmk<T>(wrapMeta: string | undefined, operation: Vm
   return await withUnlockedVmk(operation, { renewOnSuccess: true, ...(wrapMeta ? { expectedWrapMeta: wrapMeta } : {}) })
 }
 
-async function withTierAuthorizedVmk<T>(input: {
+async function withTierAuthorizedVmk<T extends Record<string, unknown>>(input: {
   tier: RiskTier
   wrapMeta: string
+  preferredCredentialId?: string
+  uiContext?: UnlockUiContext
   parentSurface?: () => RpcRequestContext["surface"] | undefined
   authorizationWindow?: RpcRequestContext["takeAuthorizationWindow"]
   lockedPrompt: AuthorizationPrompt
@@ -1710,7 +1885,7 @@ async function withTierAuthorizedVmk<T>(input: {
   beforeSuccess?: () => Promise<void> | void
   /** Keep the approving window open for one follow-up of this operation. */
   keepOpen?: (handle: AuthorizationWindowHandle) => void
-}): Promise<T> {
+}): Promise<T & { driftedCopyIndices?: number[] }> {
   // Bound operations compare the remembered root before observing a supplied
   // one; legacy callers retain their historical status/root observation path.
   const initialState: VaultState = vaultStatus(input.bindRoot ? undefined : input.wrapMeta).state
@@ -1718,22 +1893,31 @@ async function withTierAuthorizedVmk<T>(input: {
   const plan = resolveAuthorizationPlan({ tier: input.tier, vaultState: initialState, policy })
   let unlockedForThisOperation = false
   let unlockSnapshot: VaultOperationSnapshot | undefined
+  let driftedCopyIndices: number[] | undefined
 
   const confirmAndUnlock = async (): Promise<void> => {
     const snapshot = input.bindRoot ? beginVaultOperationSnapshot(input.wrapMeta) : undefined
     try {
-      await confirmAndUnlockForAuthorization({
+      const unlockInfo = await confirmAndUnlockForAuthorization({
         ...input.lockedPrompt,
         wrapMeta: input.wrapMeta,
         policy,
+        ...(input.preferredCredentialId !== undefined ? { preferredCredentialId: input.preferredCredentialId } : {}),
+        ...(input.uiContext !== undefined ? { uiContext: input.uiContext } : {}),
         ...(snapshot ? { abortSignal: snapshot.signal, onUnlocked: (owner: VaultOperationSnapshot) => { unlockSnapshot = owner } } : {}),
         ...(input.keepOpen ? { keepOpen: input.keepOpen } : {}),
         parentSurface: input.parentSurface,
         authorizationWindow: input.authorizationWindow,
       })
+      if (unlockInfo.driftedCopyIndices && unlockInfo.driftedCopyIndices.length > 0) {
+        driftedCopyIndices = unlockInfo.driftedCopyIndices
+      }
       unlockedForThisOperation = true
     } finally { snapshot?.release() }
   }
+
+  const withDrifted = (value: T): T & { driftedCopyIndices?: number[] } =>
+    driftedCopyIndices && driftedCopyIndices.length > 0 ? { ...value, driftedCopyIndices } : value
 
   const runWithCurrentVmk = async (passkey: Exclude<PasskeyRequirement, "unlock">, alreadyConfirmed = false): Promise<T> => {
     let completed = false
@@ -1772,13 +1956,13 @@ async function withTierAuthorizedVmk<T>(input: {
   try {
     if (plan.passkey === "unlock") {
       await confirmAndUnlock()
-      return await runWithCurrentVmk("none", true)
+      return withDrifted(await runWithCurrentVmk("none", true))
     }
-    return await runWithCurrentVmk(plan.passkey === "uv" ? "uv" : "none")
+    return withDrifted(await runWithCurrentVmk(plan.passkey === "uv" ? "uv" : "none"))
   } catch (error) {
     if (!input.bindRoot && plan.passkey !== "unlock" && shouldRetryAfterAuthorizationLockRace(error, input.wrapMeta)) {
       await confirmAndUnlock()
-      return await runWithCurrentVmk("none", true)
+      return withDrifted(await runWithCurrentVmk("none", true))
     }
     if (input.bindRoot) unlockSnapshot?.lockIfCurrent({ broadcast: true, reason: "manual-lock" })
     throw error
@@ -2238,36 +2422,134 @@ async function handleSetup(payload: unknown) {
   }
 }
 
+function resolveUnlockDisplayKey(
+  uiContext: UnlockUiContext | undefined,
+  entries: ReturnType<typeof passkeyPrfSaltEntries>,
+  copyIndex: number,
+): UnlockFailoverKeyDisplay {
+  const keys = uiContext?.keys
+  if (!keys || keys.length === 0) return {}
+  const entryCred = entries[copyIndex]?.credentialId
+  if (entryCred) {
+    let entryBytes: Uint8Array | undefined
+    try { entryBytes = base64ToBytes(entryCred) } catch { /* ignore */ }
+    if (entryBytes) {
+      const matched = keys.find((k) => {
+        if (!k.credentialId) return false
+        try { return equalBytes(base64ToBytes(k.credentialId), entryBytes!) } catch { return false }
+      })
+      if (matched) return matched
+    }
+  }
+  return keys[copyIndex] ?? {}
+}
+
 async function handleUnlock(payload: unknown) {
   const request = unlockRequest(payload)
   try {
     const currentRpId = rpId()
     const policy = request.policy ?? currentVaultSessionPolicy()
     const unlocked = await runExclusiveOperation(async (signal) => {
-      let result: Awaited<ReturnType<typeof unlockVmkFromPasskeyPrf>> | undefined
-      await confirmOperationInActiveSlot(
-        {
-          title: "unlock.sessionTitle",
-          subtitle: i18nText("unlock.sessionSubtitle", {
-            minutes: policy.windowSeconds / 60,
-          }),
-          body: "unlock.sessionBody",
-          confirmLabel: "common.continue",
-        },
-        signal,
-        undefined,
-        async () => {
-          result = await unlockVmkFromPasskeyPrf({
-            wrapMeta: request.wrapMeta,
-            currentRpId,
-            abortSignal: signal,
-            policy,
-            ...(request.preferredCredentialId ? { preferredCredentialId: request.preferredCredentialId } : {}),
-          })
-        },
-      )
-      if (!result) throw new Error("vault unlock did not complete")
-      return result
+      // When uiContext is omitted (legacy / parent-driven failover callers), keep
+      // the single-attempt unlock behavior so passkey_prf_mismatch surfaces directly.
+      if (!request.uiContext) {
+        let result: Awaited<ReturnType<typeof unlockVmkFromPasskeyPrf>> | undefined
+        await confirmOperationInActiveSlot(
+          {
+            title: "unlock.sessionTitle",
+            subtitle: i18nText("unlock.sessionSubtitle", {
+              minutes: policy.windowSeconds / 60,
+            }),
+            body: "unlock.sessionBody",
+            confirmLabel: "common.continue",
+          },
+          signal,
+          undefined,
+          async () => {
+            result = await unlockVmkFromPasskeyPrf({
+              wrapMeta: request.wrapMeta,
+              currentRpId,
+              abortSignal: signal,
+              policy,
+              ...(request.preferredCredentialId ? { preferredCredentialId: request.preferredCredentialId } : {}),
+            })
+          },
+        )
+        if (!result) throw new Error("vault unlock did not complete")
+        return result
+      }
+
+      // Interactive in-slot 「一把变了」 failover loop when uiContext is supplied.
+      const entries = passkeyPrfSaltEntries(request.wrapMeta)
+      const driftedSet = new Set<number>()
+      let preferredCred = request.preferredCredentialId
+      let view: UnlockFailoverView = { kind: "initial" }
+      const subject = request.uiContext.subject ?? t("passkeyRotate.vault")
+
+      while (!signal.aborted) {
+        let result: Awaited<ReturnType<typeof unlockVmkFromPasskeyPrf>> | undefined
+        let nextView: UnlockFailoverView | undefined
+        const card =
+          view.kind === "initial"
+            ? {
+                title: "unlock.sessionTitle" as const,
+                subtitle: i18nText("unlock.sessionSubtitle", { minutes: policy.windowSeconds / 60 }),
+                body: "unlock.sessionBody" as const,
+                confirmLabel: "common.continue" as const,
+              }
+            : view.kind === "open-with-other"
+              ? passkeyRotateOpenWithOtherCard({
+                  subject,
+                  failedKey: resolveUnlockDisplayKey(request.uiContext, entries, view.failedIndex),
+                  otherKey: resolveUnlockDisplayKey(request.uiContext, entries, view.otherIndex),
+                })
+              : passkeyRotateNothingOpensCard({ subject, only: view.only })
+
+        await confirmOperationInActiveSlot(card, signal, undefined, async () => {
+          try {
+            result = await unlockVmkFromPasskeyPrf({
+              wrapMeta: request.wrapMeta,
+              currentRpId,
+              abortSignal: signal,
+              policy,
+              ...(preferredCred ? { preferredCredentialId: preferredCred } : {}),
+            })
+          } catch (error) {
+            if (isWebAuthnCancellationError(error) || (error instanceof Error && error.message === "passkey-cancelled")) {
+              // Cancel is NEVER a failed key: stay on the current failover card (pointing to B).
+              if (view.kind !== "initial") {
+                nextView = view
+                return
+              }
+              throw error
+            }
+            if (error instanceof RpcError && error.code === "passkey_prf_mismatch") {
+              const failedIndex = error.diagnostics?.copy_index ?? 0
+              driftedSet.add(failedIndex)
+              const otherIndex = entries.findIndex((_, i) => i !== failedIndex && !driftedSet.has(i))
+              if (otherIndex >= 0) {
+                preferredCred = entries[otherIndex].credentialId
+                nextView = { kind: "open-with-other", failedIndex, otherIndex }
+              } else {
+                preferredCred = undefined
+                nextView = { kind: "nothing-opens", only: entries.length <= 1 }
+              }
+              return
+            }
+            throw error
+          }
+        })
+        if (result) {
+          const driftedCopyIndices = Array.from(driftedSet).sort((a, b) => a - b)
+          return driftedCopyIndices.length > 0 ? { ...result, driftedCopyIndices } : result
+        }
+        if (nextView) {
+          view = nextView
+          continue
+        }
+        throw new Error("vault unlock did not complete")
+      }
+      throw new Error("vault-operation-aborted")
     })
     // The requested policy drives this unlock's window, then becomes the
     // current policy only after the PRF unlock has succeeded.
@@ -2324,7 +2606,8 @@ async function handleSealHdWallet(payload: unknown, rpcContext: RpcRequestContex
 }
 
 async function handleReveal(payload: unknown, rpcContext: RpcRequestContext) {
-  const batch = parseRevealBatch(payload)
+  const unlockOpts = extractOptionalUnlockOptions(payload)
+  const batch = parseRevealBatch(unlockOpts.cleanPayload)
   // Kept open by the approval: the values are shown there, never in this frame.
   let keptWindow: AuthorizationWindowHandle | undefined
   // After the values reached the secure window, a lock or a newer operation only
@@ -2359,6 +2642,8 @@ async function handleReveal(payload: unknown, rpcContext: RpcRequestContext) {
     return await withTierAuthorizedVmk({
       tier: "R2",
       wrapMeta: vmkWrapMeta,
+      ...(unlockOpts.preferredCredentialId !== undefined ? { preferredCredentialId: unlockOpts.preferredCredentialId } : {}),
+      ...(unlockOpts.uiContext !== undefined ? { uiContext: unlockOpts.uiContext } : {}),
       bindRoot: true,
       parentSurface: rpcContext.latestSurface,
       authorizationWindow: rpcContext.takeAuthorizationWindow,
@@ -2428,7 +2713,8 @@ async function handleReveal(payload: unknown, rpcContext: RpcRequestContext) {
 
 async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
   try {
-    const prepared = prepareSignRequest(payload)
+    const unlockOpts = extractOptionalUnlockOptions(payload)
+    const prepared = prepareSignRequest(unlockOpts.cleanPayload)
     const { request, unpacked: { vmkWrapMeta } } = prepared
     // A structured review replaces the prose body; the session label is the one
     // request fact shown beside it, and the complete request rows stay in Details.
@@ -2455,23 +2741,29 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
       const oneTouch = !currentVaultSessionPolicy().strictApprovals
       let unlockSnapshot: VaultOperationSnapshot | undefined
       let keptWindow: AuthorizationWindowHandle | undefined
+      let driftedCopyIndices: number[] | undefined
       try {
         if (vaultStatus().state !== "unlocked") {
           const snapshot = beginVaultOperationSnapshot(vmkWrapMeta)
           try {
-            await confirmAndUnlockForAuthorization({
+            const unlockInfo = await confirmAndUnlockForAuthorization({
               title: prepared.hd ? "hd.unlockTitle" : "unlock.sessionTitle", subtitle: rawText(request.material.name),
               body: oneTouch ? (prepared.hd ? "hd.unlockBody" : "sign.unlockBody") : (prepared.hd ? "hd.unlockBodyStrict" : "unlock.sessionBody"),
               label: "common.continue",
               wrapMeta: vmkWrapMeta, policy: currentVaultSessionPolicy(), abortSignal: snapshot.signal,
+              ...(unlockOpts.preferredCredentialId !== undefined ? { preferredCredentialId: unlockOpts.preferredCredentialId } : {}),
+              ...(unlockOpts.uiContext !== undefined ? { uiContext: unlockOpts.uiContext } : {}),
               onUnlocked: (owner) => { unlockSnapshot = owner },
               ...(oneTouch ? { keepOpen: (handle: AuthorizationWindowHandle) => { keptWindow = handle } } : {}),
               parentSurface: rpcContext.latestSurface, authorizationWindow: rpcContext.takeAuthorizationWindow,
             })
+            if (unlockInfo.driftedCopyIndices && unlockInfo.driftedCopyIndices.length > 0) {
+              driftedCopyIndices = unlockInfo.driftedCopyIndices
+            }
           } finally { snapshot.release() }
         }
         unlockSnapshot?.assertCurrent()
-        return await withUnlockedVmk(async (vmk, wrapMeta, session) => {
+        const signed = await withUnlockedVmk(async (vmk, wrapMeta, session) => {
           const authenticatedContent = await verifyPreparedSignRequest(prepared, vmk, wrapMeta)
           session.assertCurrent()
           const sameOperationUnlock = oneTouch && unlockSnapshot !== undefined && keptWindow !== undefined
@@ -2489,6 +2781,7 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
           session.assertCurrent()
           return signPreparedRequest(prepared, vmk, wrapMeta, session.assertCurrent)
         }, { renewOnSuccess: false, expectedWrapMeta: vmkWrapMeta, beforeSuccess: () => consumeSignedOperationContexts([request.context]) })
+        return driftedCopyIndices && driftedCopyIndices.length > 0 ? { ...signed, driftedCopyIndices } : signed
       } catch (error) {
         unlockSnapshot?.lockIfCurrent({ broadcast: true, reason: "manual-lock" })
         throw error
@@ -2500,6 +2793,8 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
     return await withTierAuthorizedVmk({
       tier: "R3",
       wrapMeta: vmkWrapMeta,
+      ...(unlockOpts.preferredCredentialId !== undefined ? { preferredCredentialId: unlockOpts.preferredCredentialId } : {}),
+      ...(unlockOpts.uiContext !== undefined ? { uiContext: unlockOpts.uiContext } : {}),
       parentSurface: rpcContext.latestSurface,
       authorizationWindow: rpcContext.takeAuthorizationWindow,
       lockedPrompt: prompt(prepared.verified),
@@ -2518,7 +2813,8 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
 }
 
 async function handleApproveRelease(payload: unknown, rpcContext: RpcRequestContext) {
-  const request = approveReleaseRequest(payload)
+  const unlockOpts = extractOptionalUnlockOptions(payload)
+  const request = approveReleaseRequest(unlockOpts.cleanPayload)
   try {
     const first = unpackProtectedRecord(request.items[0].material.envelope)
     const vmkWrapMeta = first.vmkWrapMeta
@@ -2532,20 +2828,29 @@ async function handleApproveRelease(payload: unknown, rpcContext: RpcRequestCont
     const policy = currentVaultSessionPolicy()
     const plan = resolveAuthorizationPlan({ tier: "R2", vaultState: initialState, policy })
     let unlockedForThisOperation = false
+    let driftedCopyIndices: number[] | undefined
 
     const confirmAndUnlock = async (): Promise<void> => {
-      await confirmAndUnlockForAuthorization({
+      const unlockInfo = await confirmAndUnlockForAuthorization({
         title: "release.title",
         subtitle: i18nText("release.subtitle", { count: request.items.length }),
         details: signedDisplayConfirmationDetails(preview.display, preview.recipient),
         label: "release.confirm",
         wrapMeta: vmkWrapMeta,
         policy,
+        ...(unlockOpts.preferredCredentialId !== undefined ? { preferredCredentialId: unlockOpts.preferredCredentialId } : {}),
+        ...(unlockOpts.uiContext !== undefined ? { uiContext: unlockOpts.uiContext } : {}),
         parentSurface: rpcContext.latestSurface,
         authorizationWindow: rpcContext.takeAuthorizationWindow,
       })
+      if (unlockInfo.driftedCopyIndices && unlockInfo.driftedCopyIndices.length > 0) {
+        driftedCopyIndices = unlockInfo.driftedCopyIndices
+      }
       unlockedForThisOperation = true
     }
+
+    const withDrifted = <T extends Record<string, unknown>>(value: T): T & { driftedCopyIndices?: number[] } =>
+      driftedCopyIndices && driftedCopyIndices.length > 0 ? { ...value, driftedCopyIndices } : value
 
     const runWithCurrentVmk = async (passkey: Exclude<PasskeyRequirement, "unlock">, alreadyConfirmed = false) => {
       let completed = false
@@ -2574,7 +2879,7 @@ async function handleApproveRelease(payload: unknown, rpcContext: RpcRequestCont
                   abortSignal: session.signal,
                   parentSurface: rpcContext.latestSurface,
                   authorizationWindow: rpcContext.takeAuthorizationWindow,
-                })
+                }).then(() => undefined)
               },
             })
             session.assertCurrent()
@@ -2598,13 +2903,13 @@ async function handleApproveRelease(payload: unknown, rpcContext: RpcRequestCont
     try {
       if (plan.passkey === "unlock") {
         await confirmAndUnlock()
-        return await runWithCurrentVmk("none", true)
+        return withDrifted(await runWithCurrentVmk("none", true))
       }
-      return await runWithCurrentVmk(plan.passkey === "uv" ? "uv" : "none")
+      return withDrifted(await runWithCurrentVmk(plan.passkey === "uv" ? "uv" : "none"))
     } catch (error) {
       if (plan.passkey !== "unlock" && shouldRetryAfterAuthorizationLockRace(error, vmkWrapMeta)) {
         await confirmAndUnlock()
-        return await runWithCurrentVmk("none", true)
+        return withDrifted(await runWithCurrentVmk("none", true))
       }
       throw error
     }
@@ -3533,8 +3838,12 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
       async (signal) => {
         const sessionGuard = new AbortController()
         const forwardSessionAbort = (): void => {
-          if (!step2Completing) {
-            sessionGuard.abort(operationAbortReason(sessionSignal))
+          const reason = operationAbortReason(sessionSignal)
+          // Suppress ONLY the intentional post-success destroy(session) teardown;
+          // forward expiry aborts even while Step 2 is finalizing (Codex P2).
+          const isExpiry = reason instanceof RpcError && (reason.code === "passkey_rotate_expired" || reason.code === "context_expired")
+          if (!step2Completing || isExpiry) {
+            sessionGuard.abort(reason)
           }
         }
         if (sessionSignal.aborted) forwardSessionAbort()
@@ -3615,6 +3924,20 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                 } catch (error) {
                   step2Completing = false
                   if (error instanceof PasskeyRotateConcurrentCreateError) return
+                  if (error instanceof RpcError && (error.code === "context_expired" || error.code === "passkey_rotate_expired")) {
+                    madePasskeyBeforeExpiry = true
+                    controls.post({
+                      type: "passkey-rotate-step2-expired",
+                      id: msg.id,
+                      outcome: "unknown",
+                      flow: sessionInfo.mode ?? "replace",
+                    })
+                    controls.reject(
+                      new RpcError("passkey_rotate_expired", "passkey rotation expired", true, undefined, { madePasskey: true }),
+                      true,
+                    )
+                    return
+                  }
                   controls.reject(error)
                 }
               })()
@@ -3793,6 +4116,21 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                       new RpcError("passkey_rotate_expired", "passkey creation retry limit reached", true, undefined, {
                         madePasskey: true,
                       }),
+                      true,
+                    )
+                    return
+                  }
+                  // Deadline hit while Step 2 was wrapping/rewrapping -> route to fail-safe time-over-unknown!
+                  if (error instanceof RpcError && (error.code === "context_expired" || error.code === "passkey_rotate_expired")) {
+                    madePasskeyBeforeExpiry = true
+                    controls.post({
+                      type: "passkey-rotate-step2-expired",
+                      id: msg.id,
+                      outcome: "unknown",
+                      flow: sessionInfo.mode ?? "replace",
+                    })
+                    controls.reject(
+                      new RpcError("passkey_rotate_expired", "passkey rotation expired", true, undefined, { madePasskey: true }),
                       true,
                     )
                     return
@@ -5333,31 +5671,122 @@ function authorizationTopLevelView(): void {
       return
     }
 
-    let result: TopLevelAuthorizationResult = { kind: "confirmed" }
-    const activate = async (): Promise<void> => {
-      if (request.passkey === "none") return
-      if (request.passkey === "uv") {
+    if (request.passkey !== "unlock") {
+      let result: TopLevelAuthorizationResult = { kind: "confirmed" }
+      const activate = async (): Promise<void> => {
+        if (request.passkey === "none") return
         if (!request.prompt.challenge) throw new RpcError("invalid_payload", "authorization challenge is missing")
         await confirmPasskeyUvWithAbort({
           wrapMeta: request.wrapMeta,
           challenge: request.prompt.challenge,
           abortSignals: [controller.signal],
         })
-        return
       }
-      const assertion = await assertPasskeyPrf(passkeyPrfSaltEntries(request.wrapMeta), rpId(), controller.signal)
-      result = {
-        kind: "unlock",
-        prfOutput: bytesToBase64(assertion.prfOutput),
-        prfSalt: bytesToBase64(assertion.prfSalt),
-        ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
-        ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
-        ...(assertion.authFlags ? { authFlags: assertion.authFlags } : {}),
-      }
-      assertion.prfOutput.fill(0)
+      complete(confirmOperationInActiveSlot(authorizationCard(request.prompt), controller.signal, undefined, activate), () => result)
+      return
     }
 
-    complete(confirmOperationInActiveSlot(authorizationCard(request.prompt), controller.signal, undefined, activate), () => result)
+    // Top-level Protected unlock (approveRelease / reveal / sign) with in-window
+    // 「一把变了」 failover: passkey_prf_mismatch stays in the SAME window,
+    // offers 「改用 <另一把> 继续」 when an undrifted sibling exists (or
+    // 「两把通行密钥都打不开保护档」 / 「这把通行密钥打不开保护档了」 when all
+    // copies have mismatched), never counts user cancel as a failed key, and
+    // returns driftedCopyIndices on failover success.
+    let unlockResult: TopLevelAuthorizationResult | undefined
+    const entries = passkeyPrfSaltEntries(request.wrapMeta)
+    const driftedSet = new Set<number>()
+    let targetPreferredCred: string | undefined = request.preferredCredentialId
+    let failoverView: UnlockFailoverView = { kind: "initial" }
+    const subjectText =
+      request.uiContext?.subject ??
+      (typeof request.prompt.subtitle === "object" && "text" in request.prompt.subtitle
+        ? request.prompt.subtitle.text
+        : t("passkeyRotate.vault"))
+
+    const runUnlockWithInWindowFailover = async (): Promise<void> => {
+      while (!controller.signal.aborted) {
+        let nextView: UnlockFailoverView | undefined
+        const card =
+          failoverView.kind === "initial"
+            ? authorizationCard(request.prompt)
+            : failoverView.kind === "open-with-other"
+              ? passkeyRotateOpenWithOtherCard({
+                  subject: subjectText,
+                  failedKey: resolveUnlockDisplayKey(request.uiContext, entries, failoverView.failedIndex),
+                  otherKey: resolveUnlockDisplayKey(request.uiContext, entries, failoverView.otherIndex),
+                })
+              : passkeyRotateNothingOpensCard({ subject: subjectText, only: failoverView.only })
+
+        await confirmOperationInActiveSlot(card, controller.signal, undefined, async () => {
+          let assertion: Awaited<ReturnType<typeof assertPasskeyPrf>> | undefined
+          let testVmk: Uint8Array | undefined
+          try {
+            assertion = await assertPasskeyPrf(entries, rpId(), controller.signal, targetPreferredCred)
+            const match = await unwrapVmkWithMatch(request.wrapMeta, {
+              kind: "passkey",
+              prfOutput: assertion.prfOutput,
+              prfSalt: assertion.prfSalt,
+              ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
+              ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
+              ...(assertion.authFlags ? { authFlags: assertion.authFlags } : {}),
+            })
+            testVmk = match.vmk
+            testVmk.fill(0)
+            testVmk = undefined
+            const driftedCopyIndices = Array.from(driftedSet).sort((a, b) => a - b)
+            unlockResult = {
+              kind: "unlock",
+              prfOutput: bytesToBase64(assertion.prfOutput),
+              prfSalt: bytesToBase64(assertion.prfSalt),
+              ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
+              ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
+              ...(assertion.authFlags ? { authFlags: assertion.authFlags } : {}),
+              ...(driftedCopyIndices.length > 0 ? { driftedCopyIndices } : {}),
+            }
+          } catch (error) {
+            if (isWebAuthnCancellationError(error) || (error instanceof Error && error.message === "passkey-cancelled")) {
+              // Cancel is NEVER a failed key: on failover views, stay pointing to the
+              // same target key (never bounce back to the drifted key!).
+              if (failoverView.kind !== "initial") {
+                nextView = failoverView
+                return
+              }
+              throw error
+            }
+            if (error instanceof RpcError && error.code === "passkey_prf_mismatch") {
+              const failedIndex = error.diagnostics?.copy_index ?? 0
+              driftedSet.add(failedIndex)
+              const otherIndex = entries.findIndex((_, i) => i !== failedIndex && !driftedSet.has(i))
+              if (otherIndex >= 0) {
+                targetPreferredCred = entries[otherIndex].credentialId
+                nextView = { kind: "open-with-other", failedIndex, otherIndex }
+              } else {
+                targetPreferredCred = undefined
+                nextView = { kind: "nothing-opens", only: entries.length <= 1 }
+              }
+              return
+            }
+            throw error
+          } finally {
+            testVmk?.fill(0)
+            assertion?.prfOutput.fill(0)
+          }
+        })
+
+        if (unlockResult) return
+        if (nextView) {
+          failoverView = nextView
+          continue
+        }
+        throw new RpcError("authorization_failed", "vault unlock did not complete")
+      }
+      throw new RpcError("authorization_cancelled", "authorization cancelled", true)
+    }
+
+    complete(runUnlockWithInWindowFailover(), () => {
+      if (!unlockResult) throw new RpcError("authorization_result_invalid", "authorization unlock result is missing")
+      return unlockResult
+    })
   }
   const onMessage = (event: MessageEvent): void => {
     if (event.origin !== window.location.origin) return

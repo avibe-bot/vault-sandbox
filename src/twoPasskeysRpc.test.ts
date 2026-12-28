@@ -2,7 +2,10 @@ import { createHash } from "node:crypto"
 import { ed25519 } from "@noble/curves/ed25519.js"
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { stableJson } from "./operationContext"
+import {
+  signedOperationContextMessage,
+  stableJson,
+} from "./operationContext"
 import { base58Encode } from "./solana/base58"
 import {
   PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
@@ -156,6 +159,13 @@ async function bootSandboxContext() {
   })
   vi.stubGlobal("navigator", nav)
   vi.stubGlobal("BroadcastChannel", undefined)
+  const store = new Map<string, string>()
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, String(v)) },
+    removeItem: (k: string) => { store.delete(k) },
+    clear: () => { store.clear() },
+  })
   const dom = installCardDocument(vi.stubGlobal)
 
   const rpc = (op: string, payload: unknown, authorizationWindow?: string): Promise<RpcReply> => {
@@ -199,6 +209,7 @@ async function bootSandboxContext() {
     rpc,
     dispatch,
     clickContinue,
+    dom,
     getCalls,
     openedPopups,
     setGetHandler: (fn: (opts: CredentialRequestOptions) => Promise<unknown>) => { getImpl = fn },
@@ -1851,5 +1862,202 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     const fallbackExpired = await rt.rpc("createReplacementPasskey", baseCreatePayload)
     expect(fallbackExpired.ok).toBe(false)
     expect(fallbackExpired.error).toMatchObject({ code: "passkey_rotate_expired", madePasskey: true })
+  })
+
+  it("Designer 「一把变了」 in-window failover: Key 1 passkey_prf_mismatch -> OpenWithOther -> cancel on Key 2 stays on Key 2 -> Key 2 succeeds with driftedCopyIndices=[0]; both mismatch -> NothingOpens", async () => {
+    const vmk = vault.newVmk()
+    const sharedSalt = bytes(0x66, 32)
+    const prf0 = bytes(0x61, 32)
+    const prf1 = bytes(0x72, 32)
+    const prfDrifted = bytes(0xff, 32)
+    const cred0Raw = bytes(0xa1, 16)
+    const cred1Raw = bytes(0xb2, 16)
+    const cred0Id = b64(cred0Raw)
+    const cred1Id = b64(cred1Raw)
+    const handle1 = b64(bytes(0x11, 32))
+
+    const wrap2 = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(vmk, [
+        { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0Id },
+        { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1Id },
+      ]),
+      { rpId: "sandbox.avibe.bot", vaultUserHandle: handle1 },
+    )
+
+    const rt = await bootSandboxContext()
+    expect((await rt.rpc("set-appearance", { locale: "zh", theme: "dark" })).ok).toBe(true)
+
+    const uiContext = {
+      subject: "STRIPE_LIVE_KEY",
+      keys: [
+        { credentialId: cred0Id, providerId: "apple_passwords" as const },
+        { credentialId: cred1Id, providerId: "1password" as const },
+      ],
+    }
+
+    // Sequence 1: Key 1 returns drifted PRF -> OpenWithOther ("改用 1Password 继续")
+    //   -> user cancels on Key 2 (NotAllowedError) -> MUST STAY on OpenWithOther for Key 2 (NOT bounce to Key 1!)
+    //   -> user retries Key 2 -> succeeds with preferredCredentialId=cred1Id AND returns driftedCopyIndices: [0]!
+    let step = 0
+    rt.setGetHandler(async (opts) => {
+      step += 1
+      const allowIds = (opts.publicKey!.allowCredentials ?? []).map((c) => b64(new Uint8Array(c.id as ArrayBuffer)))
+      if (step === 1) {
+        expect(allowIds).toEqual([cred0Id, cred1Id])
+        return {
+          rawId: cred0Raw.buffer,
+          response: { authenticatorData: authDataWithFlags(0x1d) },
+          getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prfDrifted).buffer } } }),
+        }
+      }
+      if (step === 2) {
+        expect(allowIds).toEqual([cred1Id])
+        throw new DOMException("user cancelled", "NotAllowedError")
+      }
+      // Step 3 after cancel MUST still target cred1Id (NEVER bounce back to cred0Id!)
+      expect(allowIds).toEqual([cred1Id])
+      return {
+        rawId: cred1Raw.buffer,
+        response: { authenticatorData: authDataWithFlags(0x1d) },
+        getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prf1).buffer } } }),
+      }
+    })
+
+    const unlockP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+    await rt.clickContinue() // Step 1: Key 1 drifts -> OpenWithOther
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelector("h1")?.textContent).toBe("苹果「密码」打不开保护档了")
+    })
+    await rt.clickContinue() // Step 2: user cancels Face ID on Key 2 -> stays on OpenWithOther pointing to 1Password!
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelector("h1")?.textContent).toBe("苹果「密码」打不开保护档了")
+      const btn = rt.dom.card.querySelectorAll("button").find((b) => !b.classList.contains("secondary") && !b.disabled)
+      expect(btn?.textContent).toBe("改用 1Password 继续")
+    })
+    await rt.clickContinue() // Step 3: Key 2 succeeds!
+    const res1 = await unlockP
+    expect(res1.ok).toBe(true)
+    expect(res1.result).toMatchObject({
+      state: "unlocked",
+      copyIndex: 1,
+      credentialId: cred1Id,
+      driftedCopyIndices: [0],
+    })
+
+    // Sequence 2: Both keys return passkey_prf_mismatch -> renders NothingOpens ("两把通行密钥都打不开保护档")
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+    let bothStep = 0
+    rt.setGetHandler(async () => {
+      bothStep += 1
+      if (bothStep === 1) {
+        return {
+          rawId: cred0Raw.buffer,
+          response: { authenticatorData: authDataWithFlags(0x1d) },
+          getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prfDrifted).buffer } } }),
+        }
+      }
+      return {
+        rawId: cred1Raw.buffer,
+        response: { authenticatorData: authDataWithFlags(0x1d) },
+        getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prfDrifted).buffer } } }),
+      }
+    })
+    const bothP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
+    await rt.clickContinue() // Key 1 drifts -> OpenWithOther
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelector("h1")?.textContent).toBe("苹果「密码」打不开保护档了")
+    })
+    await rt.clickContinue() // Key 2 drifts -> NothingOpens!
+    await vi.waitFor(() => {
+      expect(rt.dom.card.querySelector("h1")?.textContent).toBe("两把通行密钥都打不开保护档")
+      const btn = rt.dom.card.querySelectorAll("button").find((b) => !b.classList.contains("secondary") && !b.disabled)
+      expect(btn?.textContent).toBe("再试一次")
+    })
+    // Cancel out cleanly
+    rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))!.click()
+    const bothRes = await bothP
+    expect(bothRes.ok).toBe(false)
+
+    // Sequence 3: Top-level approveRelease popup reply returning driftedCopyIndices propagates onto approveRelease RPC result!
+    expect((await rt.rpc("lock", {})).ok).toBe(true)
+    const daemonPrivRel = bytes(0x51, 32)
+    const daemonMetaRel: vault.VaultRootMetadata = {
+      daemon: { verificationKeys: [{ keyId: "dk_rel", alg: "ed25519", publicKey: b64(ed25519.getPublicKey(daemonPrivRel)) }] },
+    }
+    const wrap2Pinned = vault.withRootMetadata(wrap2, await vault.protectRootMetadata(vmk, daemonMetaRel, wrap2))
+    const sealed = await vault.sealProtected(utf8.encode("secret-for-release"), vmk, { name: "STRIPE_LIVE_KEY", kind: "static" })
+    const packed = vault.packProtectedRecord(sealed, wrap2Pinned, { name: "STRIPE_LIVE_KEY", kind: "static" })
+    const avaultPub = (await vault.generateStandardUpgradeKeypair()).publicKeyB64
+    const fp = await vault.avaultPublicKeyFingerprint(avaultPub)
+    const expIso = new Date(Date.now() + 90_000).toISOString()
+    const opHash = vault.bytesToHexString(await vault.blindBoxAgentDeliverOperationHash("STRIPE_LIVE_KEY", 300))
+    const unsignedCtx = {
+      v: 2 as const,
+      purpose: "agent-deliver" as const,
+      requestId: "req_drift_rel_1",
+      grantId: "grt_drift_rel_1",
+      display: {
+        secrets: [{ name: "STRIPE_LIVE_KEY", kind: "static" as const }],
+        sessionLabel: "月底对账",
+        command: "python settle.py",
+        egress: "api.stripe.com",
+        source: { env: ["STRIPE_LIVE_KEY"] },
+        grantTtlSeconds: 300,
+      },
+      release: {
+        name: "STRIPE_LIVE_KEY",
+        ttlSecs: 300,
+        approvalNonce: Array.from({ length: 16 }, (_, i) => i + 1),
+        approvalExpiresAtUnix: Math.floor(Date.parse(expIso) / 1000),
+        operationHash: opHash,
+      },
+      agent: { publicKey: { public_key: avaultPub, fingerprint: fp }, fingerprint: fp },
+      expiresAt: expIso,
+    }
+    const withSigPlaceholder = {
+      ...unsignedCtx,
+      signature: { alg: "ed25519" as const, keyId: "dk_rel", value: "" },
+    }
+    const signedCtx = {
+      ...unsignedCtx,
+      signature: {
+        alg: "ed25519" as const,
+        keyId: "dk_rel",
+        value: b64(ed25519.sign(utf8.encode(signedOperationContextMessage(withSigPlaceholder)), daemonPrivRel)),
+      },
+    }
+    const winRel = "preopen_rel_drift_123456"
+    rt.setPopupHandler((popup, req) => {
+      expect(req.passkey).toBe("unlock")
+      expect(req.uiContext).toEqual(uiContext)
+      rt.dispatch(popup, {
+        build: BUILD,
+        type: "authorization-approved",
+        id: popup.id,
+        result: {
+          kind: "unlock",
+          prfOutput: b64(prf1),
+          prfSalt: b64(sharedSalt),
+          credentialId: cred1Id,
+          uv: true,
+          driftedCopyIndices: [0],
+        },
+      })
+    })
+    const relPromise = rt.rpc(
+      "approveRelease",
+      {
+        uiContext,
+        items: [{
+          material: { name: "STRIPE_LIVE_KEY", envelope: packed },
+          context: signedCtx,
+        }],
+      },
+      winRel,
+    )
+    rt.preopenWindow(winRel)
+    const relRes = await relPromise
+    expect(relRes.error).toBeUndefined()
+    expect(relRes).toMatchObject({ ok: true, result: { driftedCopyIndices: [0] } })
   })
 })
