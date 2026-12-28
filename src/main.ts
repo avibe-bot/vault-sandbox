@@ -1,6 +1,9 @@
 import "./style.css"
 import { ceremonyParameters, ceremonyUrl, requireReleaseReady, sameBuild } from "./releaseNavigation"
-import { RpcServer, RpcError, BUILD, CHANNEL, VERSION, type Appearance, type RpcRequestContext } from "./rpc"
+import {
+  RpcServer, RpcError, BUILD, CHANNEL, VERSION, sanitizeAuthFlags,
+  type Appearance, type PasskeyAuthFlags, type PasskeyErrorDiagnostics, type RpcRequestContext,
+} from "./rpc"
 import {
   base64ToBytes,
   buildWrapMeta,
@@ -41,6 +44,7 @@ import {
 import {
   assertPasskeyPrf,
   assertPasskeyPrfWithAssertion,
+  serializedAssertionFactor,
   confirmWithPasskeyUv,
   createPasskeyCredential,
   createPasskeyCredentialWithPrf,
@@ -336,7 +340,7 @@ type TopLevelAuthorizationRequest =
 
 type TopLevelAuthorizationResult =
   | { kind: "confirmed" }
-  | { kind: "unlock"; prfOutput: string; prfSalt: string; credentialId?: string; uv?: boolean }
+  | { kind: "unlock"; prfOutput: string; prfSalt: string; credentialId?: string; uv?: boolean; authFlags?: PasskeyAuthFlags }
   | { kind: "assertion"; assertion: SerializedCredential }
   | { kind: "standard-upgrade-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
   | { kind: "passkey-rotate-unlock"; assertion: SerializedCredential; prfOutput: string; prfSalt: string }
@@ -354,7 +358,7 @@ type AuthorizationChannelMessage = { build: typeof BUILD } & (
   | { type: "authorization-ready"; id: string }
   | { type: "authorization-request"; id: string; request: SerializedTopLevelAuthorizationRequest }
   | { type: "authorization-approved"; id: string; result: TopLevelAuthorizationResult }
-  | { type: "authorization-error"; id: string; code: string; message?: string; retryable?: boolean }
+  | { type: "authorization-error"; id: string; code: string; message?: string; retryable?: boolean; diagnostics?: PasskeyErrorDiagnostics }
   | { type: "authorization-dismiss"; id: string }
 )
 
@@ -501,17 +505,6 @@ function deleteAuthzAssertionRequest(payload: unknown): DeleteAuthzAssertionRequ
   }
 }
 
-function extractSerializedAssertionUv(assertion: SerializedCredential): boolean | undefined {
-  const authDataB64 = assertion.response?.authenticatorData
-  if (typeof authDataB64 !== "string" || authDataB64.length === 0) return undefined
-  try {
-    const authData = base64ToBytes(authDataB64)
-    return authData.byteLength >= 33 ? (authData[32] & 0x04) !== 0 : false
-  } catch {
-    return false
-  }
-}
-
 function randomId(): string {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID()
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -612,6 +605,7 @@ async function confirmAuthorizationCard(input: AuthorizationPrompt & {
               prfSalt: base64ToBytes(result.prfSalt),
               ...(result.credentialId ? { credentialId: result.credentialId } : {}),
               ...(result.uv !== undefined ? { uv: result.uv } : {}),
+              ...(result.authFlags ? { authFlags: result.authFlags } : {}),
             },
             abortSignal: merged.signal,
             ...(input.policy ? { policy: input.policy } : {}),
@@ -886,6 +880,27 @@ function authorizationWindowUrl(id: string): string {
   return ceremonyUrl("authorize", id, currentAppearance())
 }
 
+function validateUnlockResult(record: Record<string, unknown>): TopLevelAuthorizationResult {
+  if (
+    record.kind !== "unlock" || !Object.hasOwn(record, "prfOutput") || !Object.hasOwn(record, "prfSalt") ||
+    Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv", "authFlags"].includes(key))
+  ) {
+    throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+  }
+  if (record.uv !== undefined && typeof record.uv !== "boolean") {
+    throw new RpcError("authorization_result_invalid", "authorization result uv is invalid")
+  }
+  const authFlags = sanitizeAuthFlags(record.authFlags)
+  return {
+    kind: "unlock",
+    prfOutput: requiredString(record.prfOutput, "result.prfOutput"),
+    prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
+    ...(record.credentialId !== undefined ? { credentialId: requiredString(record.credentialId, "result.credentialId") } : {}),
+    ...(record.uv !== undefined ? { uv: record.uv } : {}),
+    ...(authFlags ? { authFlags } : {}),
+  }
+}
+
 function validateTopLevelAuthorizationResult(
   value: unknown,
   request: TopLevelAuthorizationRequest,
@@ -927,26 +942,7 @@ function validateTopLevelAuthorizationResult(
       }
       return { kind: "assertion", assertion: record.assertion as SerializedCredential }
     }
-    if (request.kind === "standard-upgrade-key-verify") {
-      if (
-        record.kind !== "unlock" ||
-        !Object.hasOwn(record, "prfOutput") ||
-        !Object.hasOwn(record, "prfSalt") ||
-        Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv"].includes(key))
-      ) {
-        throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
-      }
-      if (record.uv !== undefined && typeof record.uv !== "boolean") {
-        throw new RpcError("authorization_result_invalid", "authorization result uv is invalid")
-      }
-      return {
-        kind: "unlock",
-        prfOutput: requiredString(record.prfOutput, "result.prfOutput"),
-        prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
-        ...(record.credentialId !== undefined ? { credentialId: requiredString(record.credentialId, "result.credentialId") } : {}),
-        ...(record.uv !== undefined ? { uv: record.uv } : {}),
-      }
-    }
+    if (request.kind === "standard-upgrade-key-verify") return validateUnlockResult(record)
     if (request.kind === "passkey-rotate-authorize" || request.kind === "passkey-rotate-verify") {
       if (
         record.kind !== "passkey-rotate-unlock" ||
@@ -988,22 +984,7 @@ function validateTopLevelAuthorizationResult(
     throw new RpcError("authorization_result_invalid", "authorization request kind is invalid")
   }
   if (record.kind === "confirmed") return { kind: "confirmed" }
-  if (record.kind === "unlock") {
-    if (Object.keys(record).some((key) => !["kind", "prfOutput", "prfSalt", "credentialId", "uv"].includes(key))) {
-      throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
-    }
-    if (record.uv !== undefined && typeof record.uv !== "boolean") {
-      throw new RpcError("authorization_result_invalid", "authorization result uv is invalid")
-    }
-    return {
-      kind: "unlock",
-      prfOutput: requiredString(record.prfOutput, "result.prfOutput"),
-      prfSalt: requiredString(record.prfSalt, "result.prfSalt"),
-      ...(record.credentialId !== undefined ? { credentialId: requiredString(record.credentialId, "result.credentialId") } : {}),
-      ...(record.uv !== undefined ? { uv: record.uv } : {}),
-    }
-  }
-  throw new RpcError("authorization_result_invalid", "authorization result kind is invalid")
+  return validateUnlockResult(record)
 }
 
 /**
@@ -1124,7 +1105,7 @@ function requestTopLevelAuthorization(
           finish(() => reject(error))
         }
       } else if (message.type === "authorization-error") {
-        finish(() => reject(new RpcError(message.code, message.message, Boolean(message.retryable))))
+        finish(() => reject(new RpcError(message.code, message.message, Boolean(message.retryable), message.diagnostics)))
       }
     }
     const finish = (callback: () => void, keepWindow = false): void => {
@@ -2428,7 +2409,6 @@ async function requestStandardUpgradeAuthorization(
               throw new RpcError("authorization_result_invalid", "standard upgrade unlock assertion is missing")
             }
             const validated = validateStandardUpgradeAssertion(result.assertion, context)
-            const validatedUv = extractSerializedAssertionUv(validated)
             await withStandardUpgradeSessionUnlocking(upgradeSessionId, wrapMeta, async () => {
               await unlockVmkFromPasskeyPrfAssertion({
                 wrapMeta,
@@ -2436,8 +2416,7 @@ async function requestStandardUpgradeAuthorization(
                 assertion: {
                   prfOutput: base64ToBytes(result.prfOutput),
                   prfSalt: base64ToBytes(result.prfSalt),
-                  credentialId: validated.rawId,
-                  ...(validatedUv !== undefined ? { uv: validatedUv } : {}),
+                  ...serializedAssertionFactor(validated),
                 },
                 abortSignal: merged.signal,
                 onCommitted: (owner) => {
@@ -2602,7 +2581,6 @@ async function requestStandardUpgradeKeyAuthorization(
               throw new RpcError("authorization_result_invalid", "standard upgrade key unlock assertion is missing")
             }
             const validated = validateStandardUpgradeKeyAssertion(result.assertion, context)
-            const validatedUv = extractSerializedAssertionUv(validated)
             await withStandardUpgradeKeySessionUnlocking(upgradeSessionId, wrapMeta, async () => {
               await unlockVmkFromPasskeyPrfAssertion({
                 wrapMeta,
@@ -2610,8 +2588,7 @@ async function requestStandardUpgradeKeyAuthorization(
                 assertion: {
                   prfOutput: base64ToBytes(result.prfOutput),
                   prfSalt: base64ToBytes(result.prfSalt),
-                  credentialId: validated.rawId,
-                  ...(validatedUv !== undefined ? { uv: validatedUv } : {}),
+                  ...serializedAssertionFactor(validated),
                 },
                 abortSignal: merged.signal,
                 onCommitted: (owner) => {
@@ -2759,6 +2736,7 @@ async function handleVerifyStandardUpgradeKey(payload: unknown, rpcContext: RpcR
             prfSalt: base64ToBytes(result.prfSalt),
             ...(result.credentialId ? { credentialId: result.credentialId } : {}),
             ...(result.uv !== undefined ? { uv: result.uv } : {}),
+            ...(result.authFlags ? { authFlags: result.authFlags } : {}),
           },
           abortSignal: signal,
           onCommitted: (owner) => {
@@ -3502,9 +3480,7 @@ function authorizationTopLevelView(): void {
       const failure = rpcFailure(error, error instanceof Error && error.message === "operation-cancelled" ? "authorization_cancelled" : "authorization_failed")
       reply({
         type: "authorization-error", build: BUILD, id,
-        code: failure.code,
-        message: failure.message,
-        retryable: failure.retryable,
+        ...failure.toPayload(),
       })
       setTimeout(() => window.close(), 250)
     }
@@ -3789,6 +3765,7 @@ function authorizationTopLevelView(): void {
                   prfSalt: bytesToBase64(prf.prfSalt),
                   ...(prf.credentialId ? { credentialId: prf.credentialId } : {}),
                   ...(prf.uv !== undefined ? { uv: prf.uv } : {}),
+                  ...(prf.authFlags ? { authFlags: prf.authFlags } : {}),
                 }
               } finally {
                 prf.prfOutput.fill(0)
@@ -4032,6 +4009,7 @@ function authorizationTopLevelView(): void {
         prfSalt: bytesToBase64(assertion.prfSalt),
         ...(assertion.credentialId ? { credentialId: assertion.credentialId } : {}),
         ...(assertion.uv !== undefined ? { uv: assertion.uv } : {}),
+        ...(assertion.authFlags ? { authFlags: assertion.authFlags } : {}),
       }
       assertion.prfOutput.fill(0)
     }
@@ -4063,9 +4041,7 @@ function authorizationTopLevelView(): void {
       reply({
         type: "authorization-error", build: BUILD,
         id,
-        code: failure.code,
-        message: failure.message,
-        retryable: failure.retryable,
+        ...failure.toPayload(),
       })
     }
   }

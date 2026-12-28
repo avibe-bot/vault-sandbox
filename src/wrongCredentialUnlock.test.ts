@@ -24,6 +24,7 @@ import {
   withRootMetadata,
   withWrapMetaMetadata,
 } from "./vaultCrypto"
+import { assertPasskeyPrf, assertPasskeyPrfWithAssertion, confirmWithPasskeyUv } from "./webauthn"
 import { resetVaultSessionForTests } from "./vaultLifecycle"
 
 const SANDBOX_ORIGIN = "https://sandbox.avibe.bot"
@@ -34,7 +35,16 @@ type RpcReply = {
   id: string
   ok: boolean
   result?: Record<string, unknown>
-  error?: { code: string; message?: string; retryable?: boolean }
+  error?: { code: string; message?: string; retryable?: boolean; diagnostics?: unknown }
+}
+
+const verified = { up: true, uv: true, be: false, bs: false }
+const unverified = { ...verified, uv: false }
+const matched = { factor_match: "matched", copy_index: 0 } as const
+
+function expectFailure(reply: RpcReply, code: string, diagnostics: unknown) {
+  expect(reply.ok).toBe(false)
+  expect(reply.error).toStrictEqual({ code, message: new RpcError(code).message, retryable: false, diagnostics })
 }
 
 function authDataWithFlags(flags: number): ArrayBuffer {
@@ -307,6 +317,63 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
     expect((truncErr as Error).message).toBe("no protected VMK copy could be unwrapped")
   })
 
+  it("matches either copy by bytes regardless of order, and omits the index without comparable IDs", async () => {
+    const f = makeFixture()
+    const copy = { kind: "passkey" as const, prfOutput: f.prfGood, prfSalt: f.prfSalt }
+    const wrapMeta = await buildWrapMeta(f.vmk, [
+      { ...copy, credentialId: f.wrongCredId }, { ...copy, credentialId: f.storedCredId },
+    ])
+    const factor = { ...copy, prfOutput: f.prfWrong, authFlags: verified }
+    for (const [copy_index, credentialIdBytes] of [f.wrongCredRaw, f.storedCredRaw].entries()) {
+      await expect(unwrapVmk(wrapMeta, { ...factor, credentialIdBytes })).rejects.toMatchObject({
+        code: "passkey_prf_mismatch", diagnostics: { auth_flags: verified, factor_match: "matched", copy_index },
+      })
+    }
+    const legacy = await buildWrapMeta(f.vmk, [copy])
+    for (const [root, credentialId] of [[legacy, f.storedCredId], [wrapMeta, undefined], [wrapMeta, "!"]] as const) {
+      const error = await unwrapVmk(root, { ...factor, credentialId, authFlags: unverified }).catch((e) => e)
+      expect(error.code).toBe("passkey_uv_missing")
+      expect(error.diagnostics).toStrictEqual({ auth_flags: unverified, factor_match: "unknown" })
+    }
+  })
+
+  it("reads only assertion flags, omits short data, and keeps UV-only browser errors private", async () => {
+    const f = makeFixture()
+    const entries = [{ credentialId: f.storedCredId, prfSalt: f.prfSalt }]
+    const get = vi.fn()
+    vi.stubGlobal("navigator", { credentials: { get } })
+    const credential = {
+      id: "public", type: "public-key", rawId: f.storedCredRaw.buffer,
+      response: { clientDataJSON: new ArrayBuffer(1), signature: new ArrayBuffer(1), authenticatorData: authDataWithFlags(0xec) },
+      getClientExtensionResults: () => ({ prf: { results: { first: f.prfWrong } } }),
+    }
+    get.mockResolvedValueOnce(credential).mockResolvedValueOnce({ ...credential, response: { authenticatorData: new ArrayBuffer(32) } })
+    const rp = "sandbox.avibe.bot"
+    const challenge = new Uint8Array(32)
+    const bound = await assertPasskeyPrfWithAssertion(entries, rp, challenge)
+    expect(bound.authFlags).toStrictEqual({ up: false, uv: true, be: true, bs: false })
+    expect(bound.uv).toBe(true)
+    const short = await assertPasskeyPrf(entries, rp)
+    expect(short.authFlags).toBeUndefined()
+    expect(short.uv).toBeUndefined()
+    get.mockResolvedValueOnce(credential).mockRejectedValueOnce(new DOMException("private detail", "NotAllowedError"))
+      .mockRejectedValueOnce(new DOMException("private detail", "SecurityError"))
+    await expect(confirmWithPasskeyUv(entries, rp, challenge)).resolves.toBeUndefined()
+    await expect(confirmWithPasskeyUv(entries, rp, challenge)).rejects.toThrow(/^passkey-cancelled$/)
+    await expect(confirmWithPasskeyUv(entries, rp, challenge)).rejects.toThrow(/^passkey-verification-failed$/)
+    expect(get).toHaveBeenCalledTimes(5)
+  })
+
+  it("reprojects diagnostics even if a typed error was mutated before serialization", () => {
+    const error = new RpcError("passkey_prf_mismatch", "private detail", false, matched)
+    for (const copy_index of [-1, 1.5, Infinity, 0xffffffff, "private detail"]) {
+      Object.assign(error, { diagnostics: { factor_match: "matched", copy_index, auth_flags: { ...verified, up: 1 }, secret: "private" } })
+      expect(error.toPayload().diagnostics).toStrictEqual({ factor_match: "matched" })
+    }
+    Object.assign(error, { diagnostics: { factor_match: "arbitrary text", copy_index: 0 } })
+    expect(error.toPayload()).not.toHaveProperty("diagnostics")
+  })
+
   it("propagates all 3 failure codes & unlocked parity through embedded unlock/seal and top-level popup reveal RPCs", async () => {
     const f = makeFixture()
     let wrapMeta = await buildWrapMeta(f.vmk, [
@@ -342,12 +409,14 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
     // 3. Embedded unlock: different credentialId + wrong PRF -> passkey_wrong_credential
     rt.setGetHandler(async () => ({
       rawId: f.wrongCredRaw.buffer,
-      response: { authenticatorData: authDataWithFlags(0x05) },
+      response: { authenticatorData: authDataWithFlags(0x1d) },
       getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(f.prfWrong).buffer } } }),
     }))
     const wrongCredPromise = rt.rpc("unlock", { wrapMeta })
     await rt.clickContinue()
-    expect(await wrongCredPromise).toMatchObject({ ok: false, error: { code: "passkey_wrong_credential" } })
+    expectFailure(await wrongCredPromise, "passkey_wrong_credential", {
+      auth_flags: { ...verified, be: true, bs: true }, factor_match: "unmatched",
+    })
 
     // 4. Embedded unlock: matching credentialId + uv === false + wrong PRF -> passkey_uv_missing
     rt.setGetHandler(async () => ({
@@ -357,7 +426,7 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
     }))
     const uvMissingPromise = rt.rpc("unlock", { wrapMeta })
     await rt.clickContinue()
-    expect(await uvMissingPromise).toMatchObject({ ok: false, error: { code: "passkey_uv_missing" } })
+    expectFailure(await uvMissingPromise, "passkey_uv_missing", { auth_flags: unverified, ...matched })
 
     // 5. Embedded unlock: matching credentialId + uv === true + wrong PRF -> passkey_prf_mismatch
     rt.setGetHandler(async () => ({
@@ -367,7 +436,7 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
     }))
     const prfMismatchPromise = rt.rpc("unlock", { wrapMeta })
     await rt.clickContinue()
-    expect(await prfMismatchPromise).toMatchObject({ ok: false, error: { code: "passkey_prf_mismatch" } })
+    expectFailure(await prfMismatchPromise, "passkey_prf_mismatch", { auth_flags: verified, ...matched })
 
     // 6. Cancel & missing PRF stay passkey_cancelled / passkey_prf_unavailable
     rt.setGetHandler(async () => {
@@ -405,9 +474,10 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
     // 8. Top-level popup unlock via locked reveal RPC: verify all 3 failure codes through popup channel!
     const secretCtx = { name: "POPUP_SECRET", kind: "static" as const }
     const envelope = packProtectedRecord(await sealProtected(utf8.encode("secret-val"), f.vmk, secretCtx), wrapMeta, secretCtx)
-    const runPopupReveal = async (
+    const runPopup = async (
       reqId: string,
-      unlockResult: { credentialId: string; uv: boolean },
+      unlockResult: { credentialId: string; uv: boolean } | null,
+      op: "reveal" | "approveRelease" = "reveal",
     ): Promise<RpcReply> => {
       const revealContext = {
         v: 2 as const,
@@ -418,8 +488,15 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
         expiresAt: new Date(Date.now() + 120_000).toISOString(),
         signature: { alg: "ed25519" as const, keyId: "k1", value: "" },
       }
-      revealContext.signature.value = bytesToBase64(
-        ed25519.sign(utf8.encode(signedOperationContextMessage(revealContext)), f.daemonPriv),
+      const context = op === "reveal" ? revealContext : {
+        ...revealContext, purpose: "agent-deliver" as const, grantId: "public-grant",
+        agent: { publicKey: { public_key: bytesToBase64(new Uint8Array(32).fill(1)) }, fingerprint: "test-agent" },
+        display: { ...revealContext.display, grantTtlSeconds: 60 },
+        release: { name: secretCtx.name, ttlSecs: 60, approvalNonce: new Array<number>(16).fill(1),
+          approvalExpiresAtUnix: Math.floor(Date.now() / 1000) + 60, operationHash: "11".repeat(32) },
+      }
+      context.signature.value = bytesToBase64(
+        ed25519.sign(utf8.encode(signedOperationContextMessage(context)), f.daemonPriv),
       )
       const winId = `auth-win-${reqId}-123456`
       const popup = {
@@ -430,6 +507,16 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
         }),
         postMessage: vi.fn((msg: Record<string, unknown>) => {
           if (msg.type !== "authorization-request") return
+          if (!unlockResult) {
+            queueMicrotask(() => rt.dispatch(popup, {
+              type: "authorization-error", build: BUILD, id: winId, code: "passkey_wrong_credential",
+              message: "private exception", diagnostics: {
+                auth_flags: { ...verified, rawId: f.wrongCredId }, factor_match: "unmatched", copy_index: 0,
+                prfOutput: f.prfWrong, salt: f.prfSalt, text: "private detail", wrapped: wrapMeta,
+              },
+            }))
+            return
+          }
           queueMicrotask(() =>
             rt.dispatch(popup, {
               type: "authorization-approved",
@@ -441,32 +528,27 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
                 prfSalt: bytesToBase64(f.prfSalt),
                 credentialId: unlockResult.credentialId,
                 uv: unlockResult.uv,
+                authFlags: { ...verified, uv: unlockResult.uv, private: "not public" },
               },
             }),
           )
         }),
       }
       const p = rt.rpc(
-        "reveal",
-        { items: [{ material: { name: "POPUP_SECRET", envelope }, context: revealContext }] },
+        op,
+        { items: [{ material: { name: "POPUP_SECRET", envelope }, context }] },
         winId,
       )
       queueMicrotask(() => rt.dispatch(popup, { type: "authorization-ready", build: BUILD, id: winId }))
       return p
     }
 
-    expect(await runPopupReveal("req_popup_cred", { credentialId: f.wrongCredId, uv: true })).toMatchObject({
-      ok: false,
-      error: { code: "passkey_wrong_credential" },
-    })
-    expect(await runPopupReveal("req_popup_uv", { credentialId: f.storedCredId, uv: false })).toMatchObject({
-      ok: false,
-      error: { code: "passkey_uv_missing" },
-    })
-    expect(await runPopupReveal("req_popup_prf", { credentialId: f.storedCredId, uv: true })).toMatchObject({
-      ok: false,
-      error: { code: "passkey_prf_mismatch" },
-    })
+    const wrong = { auth_flags: verified, factor_match: "unmatched" }
+    expectFailure(await runPopup("req_popup_cred", { credentialId: f.wrongCredId, uv: true }), "passkey_wrong_credential", wrong)
+    expectFailure(await runPopup("req_popup_uv", { credentialId: f.storedCredId, uv: false }), "passkey_uv_missing", { auth_flags: unverified, ...matched })
+    expectFailure(await runPopup("req_popup_prf", { credentialId: f.storedCredId, uv: true }), "passkey_prf_mismatch", { auth_flags: verified, ...matched })
+    expectFailure(await runPopup("req_release", { credentialId: f.wrongCredId, uv: true }, "approveRelease"), "passkey_wrong_credential", wrong)
+    expectFailure(await runPopup("req_error", null), "passkey_wrong_credential", wrong)
   }, 15_000)
 
   it("direct unlockVmkFromPasskeyPrf propagates both credentialId and uv from assertPasskeyPrf", async () => {
@@ -646,6 +728,7 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
     expect(result.kind).toBe("unlock")
     expect(Object.prototype.hasOwnProperty.call(result, "credentialId")).toBe(false)
     expect(result.uv).toBe(true)
+    expect(result.authFlags).toStrictEqual(verified)
     await vi.waitFor(() => expect(popupWin.close).toHaveBeenCalled(), { timeout: 1_000 })
   })
 
@@ -729,7 +812,9 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
       }
       const authPromise = rt.rpc("authorizeStandardUpgrade", { upgradeSessionId, context: ctx, wrapMeta }, winId)
       queueMicrotask(() => rt.dispatch(popup, { type: "authorization-ready", build: BUILD, id: winId }))
-      expect(await authPromise).toMatchObject({ ok: false, error: { code: expectedCode } })
+      expectFailure(await authPromise, expectedCode, {
+        auth_flags: verified, ...(credId === f.storedCredId ? matched : { factor_match: "unmatched" }),
+      })
     }
 
     // 2. verifyStandardUpgradeKey (Step 2 unlock): surfaces all 3 codes cleanly (incl. passkey_uv_missing!)
@@ -767,6 +852,7 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
                 prfSalt: bytesToBase64(f.prfSalt),
                 credentialId: credId,
                 uv,
+                authFlags: { ...verified, uv },
               },
             }),
           )
@@ -796,7 +882,9 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
         winId,
       )
       queueMicrotask(() => rt.dispatch(popup, { type: "authorization-ready", build: BUILD, id: winId }))
-      expect(await vfyPromise).toMatchObject({ ok: false, error: { code: expectedCode } })
+      expectFailure(await vfyPromise, expectedCode, {
+        auth_flags: { ...verified, uv }, ...(credId === f.storedCredId ? matched : { factor_match: "unmatched" }),
+      })
     }
   }, 15_000)
 
@@ -839,7 +927,10 @@ describe("post-OperationError unlock failure classification (wrong_credential > 
       })
       await expect(
         runHdPopupCeremony(hdReq, new AbortController().signal, async (_req, _sig, finalize) => finalize(makeConfirmed())),
-      ).rejects.toSatisfy((err: unknown) => err instanceof RpcError && err.code === expectedCode)
+      ).rejects.toMatchObject({ code: expectedCode, diagnostics: {
+        auth_flags: flags === 0x05 ? verified : unverified,
+        ...(rawId === f.storedCredRaw ? matched : { factor_match: "unmatched" }),
+      } })
     }
   })
 })

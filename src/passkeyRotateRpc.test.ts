@@ -488,6 +488,20 @@ afterAll(() => {
 })
 
 describe("Passkey Change (1-for-1 Rotation) RPC end-to-end", () => {
+  it("keeps only the validated assertion flags and copy match on a failed rotation unlock", async () => {
+    const base = await buildWrapMeta(testVmk, [
+      { kind: "passkey", prfOutput: newPrfOutput, prfSalt: oldPrfSalt, credentialId: oldCredId },
+    ])
+    const wrapMeta = withWrapMetaMetadata(base, { rpId: "sandbox.avibe.bot", vaultUserHandle: oldHandle })
+    const context = makeAuthorizeContext(wrapMeta, { signed: false, vaultHost: parentHost })
+    const reply = await rpc("authorizePasskeyRotate", { context, wrapMeta })
+    expect(reply).toMatchObject({ ok: false, error: { code: "passkey_prf_mismatch" } })
+    expect(reply.error).toHaveProperty("diagnostics", {
+      auth_flags: { up: true, uv: true, be: false, bs: false }, factor_match: "matched", copy_index: 0,
+    })
+    expect(hasActivePasskeyRotateSession()).toBe(false)
+  })
+
   it("runs full 3-tap flow reusing Tap 1->2 popup, verifies static/keypair/HD samples, matches tag1 === tag2, and leaks zero secrets", async () => {
     // Seed an already-unlocked VMK beforehand to verify Tap 1 locks it FIRST without aborting custody.
     commitUnlockedVmk({

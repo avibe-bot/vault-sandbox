@@ -25,7 +25,7 @@ import {
   type WrapMeta,
 } from "./vaultCrypto"
 import { onVaultLifecycleReset } from "./vaultLifecycle"
-import type { SerializedCredential } from "./webauthn"
+import { serializedAssertionFactor, type SerializedCredential } from "./webauthn"
 
 export const PASSKEY_ROTATE_AUTHORIZE_PURPOSE = "vault-passkey-rotate-authorize"
 export const PASSKEY_ROTATE_AUTHORIZE_DOMAIN = "avibe:vault:passkey-rotate:v1\n"
@@ -543,7 +543,7 @@ export async function beginAuthorizedRotationSession(
   try {
     assertCurrent(session, input.now)
     session.timer = setTimeout(() => destroy(session, "passkey rotation expired"), session.expiresAtMs - (input.now ?? Date.now()))
-    const vmk = await unwrapVmk(wrapMeta, { kind: "passkey", prfOutput, prfSalt: input.prfSalt })
+    const vmk = await unwrapVmk(wrapMeta, { kind: "passkey", prfOutput, prfSalt: input.prfSalt, ...serializedAssertionFactor(assertion) })
     session.oldVmk = vmk
     assertCurrent(session, input.now)
     session.existingRootMeta = await authenticatedMetadata(context, wrapMeta, vmk)
@@ -625,7 +625,7 @@ export async function verifyReplacementPasskeyProof(input: PasskeyRotateVerifyPa
   const prfOutput = new Uint8Array(input.prfOutput)
   let vmk2: Uint8Array | undefined
   try {
-    vmk2 = await unwrapVmk(stagedNewWrapMeta, { kind: "passkey", prfOutput, prfSalt: input.prfSalt })
+    vmk2 = await unwrapVmk(stagedNewWrapMeta, { kind: "passkey", prfOutput, prfSalt: input.prfSalt, ...serializedAssertionFactor(assertion) })
     check()
     await authenticatedMetadata(context, stagedNewWrapMeta, vmk2)
     check()
