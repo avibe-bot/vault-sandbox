@@ -1389,8 +1389,10 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     expect(revokeRes.result!.rollback_root_meta).toMatchObject({ v: 1 })
     expect(step2PopupRef?.closed).toBe(true)
 
-    // (d2) Top-level legacy-Apple confirm click with exact attemptId succeeds with confirmLegacyNotApple: true & wipes prfBuf2!
+    // (d2) Top-level legacy-Apple confirm click with exact attemptId succeeds with confirmLegacyNotApple: true,
+    //      wipes prfBuf2, destroys Sandbox #1 session, AND keeps popup OPEN on Step-3 preparing handoff (23066)!
     const prfBuf2 = new Uint8Array(prf2)
+    let confirmPopupRef: { closed: boolean; messages: Array<Record<string, unknown>> } | undefined
     rt.setPopupHandler((popup, req) => {
       if (req.kind === "passkey-rotate-authorize") {
         const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
@@ -1406,6 +1408,7 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
           },
         })
       } else if (req.kind === "passkey-rotate-create") {
+        confirmPopupRef = popup
         rt.dispatch(popup, {
           build: BUILD,
           type: "passkey-rotate-step2-attempt",
@@ -1452,6 +1455,14 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
       confirmLegacyNotApple: true,
     })
     expect(Array.from(prfBuf2)).toEqual(new Array(32).fill(0))
+    // Step 2 -> Step 3 single-window handoff (23066): Sandbox #1 session is destroyed,
+    // popup received passkey-rotate-step2-done and stays OPEN for parent location.replace!
+    expect(confirmPopupRef?.closed).toBe(false)
+    expect(confirmPopupRef?.messages.some((m) => m.type === "passkey-rotate-step2-done")).toBe(true)
+    // Verify Sandbox #1 session really is destroyed (a second create/revoke fails with rotation_session_invalid)
+    const afterConfirmRevoke = await rt.rpc("revokePasskeyRotate", { rotationId, records: [], sampleRecord: null })
+    expect(afterConfirmRevoke.ok).toBe(false)
+    expect(afterConfirmRevoke.error?.code).toBe("rotation_session_invalid")
 
     // (d3) Window close while pendingCandidate stands wipes pendingCandidate.prfBytes to all 0x00!
     const prfBuf3 = new Uint8Array(prf2)
@@ -1593,6 +1604,214 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     expect(resolved).toMatchObject({ ok: true, result: { ok: true, delivered: true } })
     expect(expiredPopupMessages).toContainEqual(
       expect.objectContaining({ type: "passkey-rotate-step2-expired", outcome: "unchanged", flow: "replace" }),
+    )
+
+    // (d6) Codex P2: preserve madePasskey=true on BOTH (i) TTL expiry after a refused passkey
+    //      AND (ii) 5th-retry cancellation/InvalidStateError after an earlier refused passkey!
+    const shortAfterMadeCtx = makeAuthCtx(Date.now() + 120)
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        // Attempt 1 creates an Apple-beside-Apple passkey (refused), then user waits for TTL expiry!
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred2Id,
+          registration: {
+            challenge_id: "reg_s2_1",
+            credential: {
+              id: url(cred2Id),
+              rawId: cred2Id,
+              type: "public-key",
+              response: {
+                clientDataJSON: "e30=",
+                attestationObject: b64(buildCborAttestationObject("fbfc3007-154e-4ecc-8c0b-6e020557d7bd", cred2Raw)),
+                transports: ["internal"],
+              },
+            },
+          },
+          prfOutput: new Uint8Array(prf2),
+          prfSalt: new Uint8Array(sharedSalt),
+        })
+      }
+    })
+    rt.setPopupMessageHandler(() => {})
+    const win6 = "preopen_s2_made_ttl_1234"
+    const auth6 = rt.rpc("authorizePasskeyRotate", { context: shortAfterMadeCtx, wrapMeta: wrap2, existingProviderId: "apple_passwords" }, win6)
+    rt.preopenWindow(win6)
+    expect((await auth6).ok).toBe(true)
+    const madeThenExpired = await rt.rpc("createReplacementPasskey", baseCreatePayload)
+    expect(madeThenExpired.ok).toBe(false)
+    expect(madeThenExpired.error).toMatchObject({ code: "passkey_rotate_expired", madePasskey: true })
+
+    // (ii) Attempt 1 creates a refused Apple passkey, tries 2..5 are passkey_same_store_blocked -> 5th try preserves madePasskey=true!
+    let retryStep = 0
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        retryStep = 1
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred2Id,
+          registration: {
+            challenge_id: "reg_s2_1",
+            credential: {
+              id: url(cred2Id),
+              rawId: cred2Id,
+              type: "public-key",
+              response: {
+                clientDataJSON: "e30=",
+                attestationObject: b64(buildCborAttestationObject("fbfc3007-154e-4ecc-8c0b-6e020557d7bd", cred2Raw)),
+                transports: ["internal"],
+              },
+            },
+          },
+          prfOutput: new Uint8Array(prf2),
+          prfSalt: new Uint8Array(sharedSalt),
+        })
+      }
+    })
+    rt.setPopupMessageHandler((popup, msg) => {
+      if (msg.type === "passkey-rotate-step2-feedback" && retryStep < 5) {
+        retryStep += 1
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-error",
+          id: popup.id,
+          attemptId: msg.nextAttemptId,
+          code: "passkey_same_store_blocked",
+          fromInvalidState: true,
+        })
+      }
+    })
+    const win7 = "preopen_s2_made_cap_1234"
+    const auth7 = rt.rpc("authorizePasskeyRotate", { context: makeAuthCtx(), wrapMeta: wrap2, existingProviderId: "apple_passwords" }, win7)
+    rt.preopenWindow(win7)
+    expect((await auth7).ok).toBe(true)
+    const madeThenExhausted = await rt.rpc("createReplacementPasskey", baseCreatePayload)
+    expect(madeThenExhausted.ok).toBe(false)
+    expect(madeThenExhausted.error).toMatchObject({ code: "passkey_rotate_expired", madePasskey: true })
+
+    // (d7) Codex P2: 5th attempt hits legacy-apple-unconfirmed -> retriesRemaining === 0;
+    //      attempting a 6th creation enters fail-safe time-over-unknown (popup stays open, madePasskey=true)
+    //      instead of closing the popup!
+    let legStep = 0
+    let sixthPopupRef: { closed: boolean; messages: Array<Record<string, unknown>> } | undefined
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        sixthPopupRef = popup
+        legStep = 1
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-error",
+          id: popup.id,
+          attemptId: 1,
+          code: "passkey_cancelled",
+        })
+      }
+    })
+    rt.setPopupMessageHandler((popup, msg) => {
+      if (msg.type === "passkey-rotate-step2-feedback") {
+        legStep += 1
+        if (legStep <= 4) {
+          rt.dispatch(popup, {
+            build: BUILD,
+            type: "passkey-rotate-step2-error",
+            id: popup.id,
+            attemptId: msg.nextAttemptId,
+            code: "passkey_cancelled",
+          })
+        } else if (legStep === 5) {
+          // 5th attempt hits legacy-apple-unconfirmed
+          rt.dispatch(popup, {
+            build: BUILD,
+            type: "passkey-rotate-step2-attempt",
+            id: popup.id,
+            attemptId: msg.nextAttemptId,
+            credentialId: cred2Id,
+            registration: {
+              challenge_id: "reg_s2_1",
+              credential: {
+                id: url(cred2Id),
+                rawId: cred2Id,
+                type: "public-key",
+                response: {
+                  clientDataJSON: "e30=",
+                  attestationObject: b64(buildCborAttestationObject("fbfc3007-154e-4ecc-8c0b-6e020557d7bd", cred2Raw)),
+                  transports: ["internal"],
+                },
+              },
+            },
+            prfOutput: new Uint8Array(prf2),
+            prfSalt: new Uint8Array(sharedSalt),
+          })
+        } else if (legStep === 6) {
+          // Feedback after 5th attempt MUST advertise retriesRemaining === 0
+          expect(msg.refusal).toBe("legacy-apple-unconfirmed")
+          expect(msg.retriesRemaining).toBe(0)
+          // Even if a stale/forced 6th attempt arrives, it enters fail-safe time-over-unknown (popup NOT closed!)
+          rt.dispatch(popup, {
+            build: BUILD,
+            type: "passkey-rotate-step2-error",
+            id: popup.id,
+            attemptId: msg.nextAttemptId,
+            code: "passkey_cancelled",
+          })
+        }
+      }
+    })
+    const win8 = "preopen_s2_5th_leg_12345"
+    const auth8 = rt.rpc("authorizePasskeyRotate", { context: makeAuthCtx(), wrapMeta: wrap2, existingProviderId: null }, win8)
+    rt.preopenWindow(win8)
+    expect((await auth8).ok).toBe(true)
+    const sixthAttemptRes = await rt.rpc("createReplacementPasskey", baseCreatePayload)
+    expect(sixthAttemptRes.ok).toBe(false)
+    expect(sixthAttemptRes.error).toMatchObject({ code: "passkey_rotate_expired", madePasskey: true })
+    expect(sixthPopupRef?.closed).toBe(false)
+    expect(sixthPopupRef?.messages).toContainEqual(
+      expect.objectContaining({ type: "passkey-rotate-step2-expired", outcome: "unknown", flow: "replace" }),
     )
   })
 })

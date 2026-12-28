@@ -36,6 +36,7 @@ import {
   parsePasskeyRotateRevokePayload,
   parsePasskeyRotateVerifyPayload,
   releasePasskeyRotateCreateAttemptForRefusal,
+  releasePasskeyRotateCreateForRevoke,
   rootWrapMetaSha256,
   verifyReplacementPasskeyProof,
   type PasskeyRotateAuthorizeContext,
@@ -2875,6 +2876,158 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       ).rejects.toMatchObject({ code: "context_expired" })
       assertAllZero(prfBuf)
       expect(hasActivePasskeyRotateSession()).toBe(false)
+    }
+  })
+
+  it("Codex P1: authenticates the real survivor in slot 1 when corrupt target in slot 0 duplicates its credential_id, and seals rollback_root_meta against slot 1", async () => {
+    const oldVmk = vault.newVmk()
+    const baseWrap2 = await make2KeyRoot(oldVmk, handle1)
+    const parsed2 = vault.parseWrapMeta(baseWrap2)
+    // Put a structurally well-sized corrupt target in slot 0 with the SAME credential_id as real survivor in slot 1!
+    const fakeCopy0 = {
+      ...parsed2.copies[0],
+      credential_id: cred1.credentialId, // duplicates real survivor in slot 1
+      wrapped: b64(bytes(0xee, 48)), // wrong wrapped VMK (cannot decrypt with prf1!)
+    }
+    const realCopy1 = { ...parsed2.copies[1] } // cred1 / prf1
+    const dupObj = {
+      v: 1 as const,
+      copies: [fakeCopy0, realCopy1],
+      rp_id: location.hostname,
+      vault_user_handle: handle1,
+    }
+    let dupWrapMeta = JSON.stringify(dupObj)
+    dupWrapMeta = vault.withRootMetadata(
+      dupWrapMeta,
+      await vault.protectRootMetadata(oldVmk, daemonRootMeta, dupWrapMeta),
+    )
+
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "replace",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_dup_slot0_p1",
+      nonce: b64(bytes(0xd5, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(dupWrapMeta),
+      factors: [cred1],
+    }
+    signRotateContext(authCtx)
+
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: dupWrapMeta,
+      assertion: makeRotateAssertion(authCtx, cred1.credentialId, handle1),
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: sharedSalt,
+    })
+
+    const rev = await completeRevokePasskeyRotation({ rotationId, records: [], sampleRecord: null })
+    expect(rev.rollback_root_meta).toBeDefined()
+
+    // Restoring survivor-only base with realCopy1 (slot 1) MUST unwrap oldVmk AND open rollback_root_meta!
+    const restoredSlot1 = vault.withRootMetadata(
+      JSON.stringify({ v: 1, copies: [realCopy1], rp_id: location.hostname, vault_user_handle: handle1 }),
+      rev.rollback_root_meta!,
+    )
+    expect(
+      await vault.unwrapVmk(restoredSlot1, {
+        kind: "passkey",
+        prfOutput: prf1,
+        prfSalt: sharedSalt,
+        credentialId: cred1.credentialId,
+      }),
+    ).toEqual(oldVmk)
+    expect(await vault.openRootMetadata(restoredSlot1, oldVmk)).toEqual(daemonRootMeta)
+
+    // And restoring fakeCopy0 (slot 0) MUST fail to open rollback_root_meta!
+    const wrongSlot0 = vault.withRootMetadata(
+      JSON.stringify({ v: 1, copies: [fakeCopy0], rp_id: location.hostname, vault_user_handle: handle1 }),
+      rev.rollback_root_meta!,
+    )
+    await expect(vault.openRootMetadata(wrongSlot0, oldVmk)).rejects.toThrow()
+  })
+
+  it("Codex P2: fences an in-flight create continuation when revoke takes over custody so the old create cannot destroy revoke's session", async () => {
+    const oldVmk = vault.newVmk()
+    const w2 = await make2KeyRoot(oldVmk, handle1)
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "replace",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_fence_revoke",
+      nonce: b64(bytes(0xd6, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w2),
+      factors: [cred0],
+    }
+    signRotateContext(authCtx)
+
+    await beginAuthorizedRotationSession({
+      context: authCtx,
+      wrapMeta: w2,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(authCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+
+    const origDeriveBits = crypto.subtle.deriveBits.bind(crypto.subtle)
+    let releaseCreate!: () => void
+    const createGate = new Promise<void>((resolve) => { releaseCreate = resolve })
+    let pausedOnce = false
+    const spy = vi.spyOn(crypto.subtle, "deriveBits").mockImplementation(async (...args) => {
+      if (!pausedOnce) {
+        pausedOnce = true
+        await createGate
+      }
+      return origDeriveBits(...args)
+    })
+
+    try {
+      const stalePrfBuf = new Uint8Array(prf2)
+      const staleCreatePromise = completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle3,
+        rpId: location.hostname,
+        createdCredential: cred2,
+        createdRegistration: makeRegistration({
+          credentialId: cred2.credentialId,
+          aaguidHex: "bada5566-a7aa-401f-bd96-45619a55120d",
+        }),
+        records: [],
+        existingProviderId: "apple_passwords",
+        prfOutput: stalePrfBuf,
+        prfSalt: sharedSalt,
+      })
+
+      // Direct revoke takes over custody while staleCreatePromise is paused mid-await!
+      releasePasskeyRotateCreateForRevoke(rotationId)
+      const revokePromise = completeRevokePasskeyRotation({ rotationId, records: [], sampleRecord: null })
+
+      // Resume stale create right while revoke is running -> stale create MUST abort WITHOUT destroying revoke!
+      releaseCreate()
+      await expect(staleCreatePromise).rejects.toMatchObject({ code: "authorization_cancelled" })
+      expect(Array.from(stalePrfBuf)).toEqual(new Array(32).fill(0))
+
+      const rev = await revokePromise
+      expect(rev.rotation_id).toBe(rotationId)
+      expect(rev.rollback_clear_commitment).toMatch(/^[0-9a-f]{64}$/)
+      expect(rev.rollback_root_meta).toBeDefined()
+      expect(hasActivePasskeyRotateSession()).toBe(false)
+    } finally {
+      spy.mockRestore()
     }
   })
 })

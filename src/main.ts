@@ -172,6 +172,7 @@ import {
 } from "./standardUpgradeKeyUi"
 import {
   PASSKEY_ROTATE_HANDOFF_TTL_MS,
+  PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS,
   PasskeyRotateConcurrentCreateError,
   PasskeyRotateLegacyAppleUnconfirmedError,
   assertReplacementPasskeyCreationAllowed,
@@ -357,6 +358,8 @@ type PasskeyRotateCreateTopLevelAuthorizationRequest = {
   prfSalt?: string
   /** Previously rejected credential IDs (base64) to append to WebAuthn excludeCredentials. */
   rejectedCredentialIds?: string[]
+  /** Remaining Step-2 create tries (bounded by PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS). */
+  retriesRemaining?: number
   /** When true, popup runs the in-window Step-2 retry / legacy-Apple / halfway-revoke loop. */
   interactiveStep2?: true
 }
@@ -933,7 +936,7 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
   }
   if (record.kind === "passkey-rotate-create") {
     const requiredKeys = ["kind", "rotationId", "vaultHost", "vaultUserHandle", "authzRegistrationOptions", "expiresAtMs"]
-    const optionalKeys = ["prfSalt", "mode", "twoKey", "existingProviderId", "uiContext", "rejectedCredentialIds", "interactiveStep2"]
+    const optionalKeys = ["prfSalt", "mode", "twoKey", "existingProviderId", "uiContext", "rejectedCredentialIds", "retriesRemaining", "interactiveStep2"]
     if (
       !requiredKeys.every((key) => Object.hasOwn(record, key)) ||
       Object.keys(record).some((key) => !requiredKeys.includes(key) && !optionalKeys.includes(key))
@@ -958,6 +961,18 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
     }
     if (record.interactiveStep2 !== undefined && record.interactiveStep2 !== true) {
       throw new RpcError("invalid_payload", "passkey rotate interactiveStep2 is invalid")
+    }
+    let retriesRemaining: number | undefined
+    if (Object.hasOwn(record, "retriesRemaining")) {
+      if (
+        typeof record.retriesRemaining !== "number" ||
+        !Number.isInteger(record.retriesRemaining) ||
+        record.retriesRemaining < 0 ||
+        record.retriesRemaining > PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS
+      ) {
+        throw new RpcError("invalid_payload", "retriesRemaining is invalid")
+      }
+      retriesRemaining = record.retriesRemaining
     }
     let prfSalt: string | undefined
     if (Object.hasOwn(record, "prfSalt")) {
@@ -1017,6 +1032,7 @@ export function decodeAuthorizationRequest(value: unknown): TopLevelAuthorizatio
       expiresAtMs: record.expiresAtMs,
       ...(prfSalt !== undefined ? { prfSalt } : {}),
       ...(rejectedCredentialIds !== undefined ? { rejectedCredentialIds } : {}),
+      ...(retriesRemaining !== undefined ? { retriesRemaining } : {}),
       ...(record.interactiveStep2 === true ? { interactiveStep2: true as const } : {}),
     }
   }
@@ -1256,7 +1272,7 @@ function requestTopLevelAuthorization(
     let closedId: ReturnType<typeof setInterval> | null = null
     let closeGraceTimer: ReturnType<typeof setTimeout> | null = null
     let pairingTimer: ReturnType<typeof setTimeout> | null = null
-    const expireInteractiveStep2Popup = (): boolean => {
+    const expireInteractiveStep2Popup = (madePasskey?: boolean): boolean => {
       if (!(prc && prc.interactiveStep2 && popup && !popup.closed)) return false
       const flow: PasskeyRotateMode = prc.mode ?? "replace"
       try {
@@ -1295,14 +1311,22 @@ function requestTopLevelAuthorization(
       // until the Avibe host confirms via resolvePasskeyRotateExpired (Product hard rule).
       finish(() => {
         onExpiredWindow?.(expiredHandle)
-        reject(new RpcError("passkey_rotate_expired", "passkey rotation expired", true))
+        reject(
+          new RpcError(
+            "passkey_rotate_expired",
+            "passkey rotation expired",
+            true,
+            undefined,
+            typeof madePasskey === "boolean" ? { madePasskey } : undefined,
+          ),
+        )
       }, true)
       return true
     }
     const abort = (): void => {
       const reason = operationAbortReason(signal!)
       if (reason instanceof RpcError && (reason.code === "passkey_rotate_expired" || reason.code === "context_expired")) {
-        if (expireInteractiveStep2Popup()) return
+        if (expireInteractiveStep2Popup(reason.madePasskey)) return
       }
       finish(() => reject(reason))
     }
@@ -3462,6 +3486,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
   let expiredHandle: AuthorizationWindowHandle | undefined
   let completed = false
   let keptAliveForRetryOrRevoke = false
+  let keptOpenForStep3Handoff = false
   let keptOpenForExpiredResolution = false
   let madePasskeyBeforeExpiry = false
 
@@ -3473,6 +3498,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
     // WebAuthn user.id BEFORE any credentials.create prompt.
     assertReplacementPasskeyCreationAllowed(parsed)
     sessionInfo = getActivePasskeyRotateCreateSessionInfo(parsed.rotationId)
+    madePasskeyBeforeExpiry = didActivePasskeyRotateMakePasskey(parsed.rotationId)
     sessionSignal = getActivePasskeyRotateSessionSignal(parsed.rotationId)
     waitingHandle = claimPendingPasskeyRotateWindow(parsed.rotationId)
   } catch (error) {
@@ -3523,7 +3549,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
             ...(sessionInfo.rejectedCredentialIds.length > 0
               ? { rejectedCredentialIds: sessionInfo.rejectedCredentialIds.map((id) => bytesToBase64(id)) }
               : {}),
-            ...(interactiveStep2 ? { interactiveStep2: true as const } : {}),
+            ...(interactiveStep2 ? { retriesRemaining: sessionInfo.retriesRemaining, interactiveStep2: true as const } : {}),
           }
           const handleStep2Inbound = (
             msg: PasskeyRotateStep2InboundMessage,
@@ -3563,11 +3589,16 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                     step2Completing = false
                     return
                   }
+                  // Keep the top-level window open on 「正在准备试开…」 so the Avibe host can
+                  // mount cold Sandbox #2 and call popup.location.replace(freshVerifyUrl) for Step 3.
                   controls.post({ type: "passkey-rotate-step2-done", id: msg.id })
-                  controls.resolve({
-                    kind: "passkey-rotate-step2-completed",
-                    result: confirmed,
-                  })
+                  controls.resolve(
+                    {
+                      kind: "passkey-rotate-step2-completed",
+                      result: confirmed,
+                    },
+                    true,
+                  )
                 } catch (error) {
                   step2Completing = false
                   if (error instanceof PasskeyRotateConcurrentCreateError) return
@@ -3588,6 +3619,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                   ...(msg.createdCredentialId ? { rejectedCredentialId: msg.createdCredentialId } : {}),
                   ...(msg.fromInvalidState ? { fromInvalidState: true } : {}),
                 })
+                madePasskeyBeforeExpiry = madePasskeyBeforeExpiry || outcome.madePasskey || Boolean(msg.createdCredentialId)
                 if (outcome.keptAlive) {
                   const refusal: Step2RefusalKind | null =
                     msg.code === "passkey_prf_unavailable"
@@ -3606,6 +3638,21 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                     rejectedCredentialIds: outcome.rejectedCredentialIds.map((id) => bytesToBase64(id)),
                   })
                 } else {
+                  controls.post({
+                    type: "passkey-rotate-step2-expired",
+                    id: msg.id,
+                    outcome: "unknown",
+                    flow: sessionInfo.mode ?? "replace",
+                  })
+                  controls.reject(
+                    new RpcError("passkey_rotate_expired", "passkey creation retry limit reached", true, undefined, {
+                      madePasskey: madePasskeyBeforeExpiry,
+                    }),
+                    true,
+                  )
+                }
+              } catch (error) {
+                if (error instanceof RpcError && error.code === "passkey_rotate_retries_exhausted") {
                   madePasskeyBeforeExpiry =
                     madePasskeyBeforeExpiry ||
                     didActivePasskeyRotateMakePasskey(parsed.rotationId) ||
@@ -3622,8 +3669,8 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                     }),
                     true,
                   )
+                  return
                 }
-              } catch (error) {
                 controls.reject(error)
               }
               return
@@ -3640,6 +3687,22 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
               } catch (error) {
                 prfOutput.fill(0)
                 prfSalt.fill(0)
+                if (error instanceof RpcError && error.code === "passkey_rotate_retries_exhausted") {
+                  madePasskeyBeforeExpiry = true
+                  controls.post({
+                    type: "passkey-rotate-step2-expired",
+                    id: msg.id,
+                    outcome: "unknown",
+                    flow: sessionInfo.mode ?? "replace",
+                  })
+                  controls.reject(
+                    new RpcError("passkey_rotate_expired", "passkey creation retry limit reached", true, undefined, {
+                      madePasskey: true,
+                    }),
+                    true,
+                  )
+                  return
+                }
                 if (!(error instanceof PasskeyRotateConcurrentCreateError)) {
                   controls.reject(error)
                 }
@@ -3661,14 +3724,20 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                     prfSalt,
                     claimedAttemptId: claim.attemptId,
                   })
+                  // Keep the top-level window open on 「正在准备试开…」 so the Avibe host can
+                  // mount cold Sandbox #2 and call popup.location.replace(freshVerifyUrl) for Step 3.
                   controls.post({ type: "passkey-rotate-step2-done", id: msg.id })
-                  controls.resolve({
-                    kind: "passkey-rotate-step2-completed",
-                    result: { ...res, registration: msg.registration },
-                  })
+                  controls.resolve(
+                    {
+                      kind: "passkey-rotate-step2-completed",
+                      result: { ...res, registration: msg.registration },
+                    },
+                    true,
+                  )
                 } catch (error) {
                   step2Completing = false
                   if (error instanceof PasskeyRotateLegacyAppleUnconfirmedError && hasActivePasskeyRotateSession()) {
+                    madePasskeyBeforeExpiry = true
                     const info = getActivePasskeyRotateCreateSessionInfo(parsed.rotationId)
                     controls.post({
                       type: "passkey-rotate-step2-feedback",
@@ -3686,6 +3755,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                     isRetryablePasskeyRotateCreateCode(error.code) &&
                     hasActivePasskeyRotateSession()
                   ) {
+                    madePasskeyBeforeExpiry = true
                     const info = getActivePasskeyRotateCreateSessionInfo(parsed.rotationId)
                     controls.post({
                       type: "passkey-rotate-step2-feedback",
@@ -3820,6 +3890,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
     }
     if (popupResult.kind === "passkey-rotate-step2-completed") {
       completed = true
+      keptOpenForStep3Handoff = true
       return formatReplacementCreationRpcResult(
         popupResult.result,
         popupResult.result.registration,
@@ -3871,8 +3942,9 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
       isRetryablePasskeyRotateCreateCode(error.code) &&
       hasActivePasskeyRotateSession()
     if (error instanceof RpcError && error.code === "passkey_rotate_expired") {
-      const madePasskey =
-        error.madePasskey ?? (madePasskeyBeforeExpiry || didActivePasskeyRotateMakePasskey(parsed.rotationId))
+      const madePasskey = Boolean(
+        error.madePasskey || madePasskeyBeforeExpiry || didActivePasskeyRotateMakePasskey(parsed.rotationId),
+      )
       // Immediately destroy session & zero all key material before keeping the
       // post-expiry window open on fail-safe `time-over-unknown`.
       abortPasskeyRotateFlow("passkey rotation expired")
@@ -3894,11 +3966,11 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
     throw rpcFailure(error, "passkey_rotate_create_failed")
   } finally {
     finishPasskeyRotateFlight(flight)
-    if (waitingHandle && !keptAliveForRetryOrRevoke && !keptOpenForExpiredResolution) {
+    if (waitingHandle && !keptAliveForRetryOrRevoke && !keptOpenForExpiredResolution && !keptOpenForStep3Handoff) {
       waitingHandle.dismiss()
       try { if (!waitingHandle.target.closed) waitingHandle.target.close() } catch { /* ignore */ }
     }
-    if (revokeKeptHandle && !keptAliveForRetryOrRevoke) {
+    if (revokeKeptHandle && !keptAliveForRetryOrRevoke && !keptOpenForStep3Handoff) {
       revokeKeptHandle.dismiss()
       try { if (!revokeKeptHandle.target.closed) revokeKeptHandle.target.close() } catch { /* ignore */ }
     }
@@ -3908,7 +3980,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
     }
     if (completed) {
       releasePasskeyRotateScopeLockListener()
-      closePendingPasskeyRotateWindow(true)
+      closePendingPasskeyRotateWindow(!keptOpenForStep3Handoff)
     }
   }
 }
@@ -4707,6 +4779,7 @@ function authorizationTopLevelView(): void {
           let done = false
           let view: "step2" | "revoke" | "reencrypting" = "step2"
           let currentAttemptId = 1
+          let retriesRemaining = request.retriesRemaining ?? PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS
           let refusal: Step2RefusalKind | undefined
           let confirmAttemptId: number | undefined
           let rejectedCredentialIds: Uint8Array[] = (request.rejectedCredentialIds ?? []).map((cid) => base64ToBytes(cid))
@@ -4831,9 +4904,14 @@ function authorizationTopLevelView(): void {
             })
 
             const primaryBtn = operationButton(cardSpec.confirmLabel)
-            primaryBtn.disabled = busy
+            // After the 5th creation attempt parks a legacy-Apple candidate,
+            // retriesRemaining is 0: disable further WebAuthn creation while
+            // keeping the explicit legacy-Apple confirmation link / cancel / revoke usable.
+            const creationExhausted = view === "step2" && retriesRemaining <= 0
+            primaryBtn.disabled = busy || creationExhausted
             primaryBtn.addEventListener("click", () => {
               if (expired || done || busy) return
+              if (view === "step2" && retriesRemaining <= 0) return
               if (Date.now() >= request.expiresAtMs) {
                 enterExpired()
                 return
@@ -5012,6 +5090,7 @@ function authorizationTopLevelView(): void {
               if (expired || done) return
               busy = false
               currentAttemptId = Math.max(currentAttemptId + 1, msg.nextAttemptId)
+              retriesRemaining = msg.retriesRemaining
               refusal = msg.refusal ?? undefined
               confirmAttemptId = msg.confirmAttemptId
               for (const item of rejectedCredentialIds) item.fill(0)
@@ -5024,7 +5103,10 @@ function authorizationTopLevelView(): void {
               document.body.classList.add("confirming", "compact-confirm")
               r.card.classList.add("confirm-card", "compact-card")
               renderPasskeyRotateTarget(r.body, { stage: "two-keys-preparing", vaultHost: request.vaultHost })
-              setTimeout(() => window.close(), 250)
+              // Stay open on 「正在准备试开…」 so the Avibe host can call
+              // popup.location.replace(freshVerifyUrl) for cold Sandbox #2 Step 3;
+              // close only if no navigation arrives within the handoff TTL.
+              setTimeout(() => window.close(), PASSKEY_ROTATE_HANDOFF_TTL_MS)
             } else if (msg.type === "passkey-rotate-step2-expired") {
               renderExpired(msg.outcome, msg.flow)
             } else if (msg.type === "authorization-dismiss") {

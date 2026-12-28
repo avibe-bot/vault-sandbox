@@ -31,6 +31,7 @@ import {
   unpackProtectedRecord,
   unwrapProtectedDek,
   unwrapVmk,
+  unwrapVmkWithMatch,
   verifyDaemonBindingSignature,
   withRootMetadata,
   withWrapMetaMetadata,
@@ -1015,6 +1016,7 @@ type RotationSession = {
   phase: "authorizing" | "authorized" | "creating" | "revoking"
   createAttemptCount: number
   lastAttemptId: number
+  activeCreateAttemptId: number | null
   rejectedCredentialIds: Uint8Array[]
   pendingCandidate: PendingLegacyAppleCandidate | null
   madePasskey: boolean
@@ -1051,8 +1053,10 @@ function recordRejectedCredentialId(session: RotationSession, credentialId: stri
 }
 
 function destroy(session: RotationSession, reason: string, abortCode = "authorization_cancelled"): void {
+  const madePasskey = session.madePasskey || session.rejectedCredentialIds.length > 0 || session.pendingCandidate !== null
   if (active === session) active = null
   clearTimeout(session.timer)
+  session.activeCreateAttemptId = null
   wipePendingCandidate(session)
   session.oldVmk?.fill(0)
   session.oldVmk = null
@@ -1062,7 +1066,11 @@ function destroy(session: RotationSession, reason: string, abortCode = "authoriz
   session.oldPrfSalt = null
   for (const id of session.rejectedCredentialIds) id.fill(0)
   session.rejectedCredentialIds = []
-  session.controller.abort(new RpcError(abortCode, reason, true))
+  session.controller.abort(
+    abortCode === "passkey_rotate_expired"
+      ? new RpcError("passkey_rotate_expired", reason, true, undefined, { madePasskey })
+      : new RpcError(abortCode, reason, true),
+  )
 }
 
 export function cancelPasskeyRotateSession(reason = "passkey rotation cancelled"): void {
@@ -1083,6 +1091,13 @@ function assertCurrent(session: RotationSession, now = Date.now()): void {
   if (!Number.isFinite(now) || now >= session.expiresAtMs) {
     destroy(session, "passkey rotation expired")
     throw new RpcError("context_expired", "passkey rotation expired", true)
+  }
+}
+
+function assertCreateAttemptOwned(session: RotationSession, attemptId: number, now = Date.now()): void {
+  assertCurrent(session, now)
+  if (session.phase !== "creating" || session.activeCreateAttemptId !== attemptId) {
+    throw new RpcError("authorization_cancelled", "passkey creation attempt was superseded", true)
   }
 }
 
@@ -1265,12 +1280,13 @@ export function beginPasskeyRotateCreateAttempt(
   }
   assertReplacementPasskeyCreationAllowed(payload, now)
   if (session.createAttemptCount >= PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS) {
-    destroy(session, "passkey rotation max retries reached")
+    destroy(session, "passkey rotation max retries reached", "passkey_rotate_expired")
     throw new RpcError("passkey_rotate_retries_exhausted", "maximum passkey creation attempts reached")
   }
   session.phase = "creating"
   session.createAttemptCount += 1
   session.lastAttemptId += 1
+  session.activeCreateAttemptId = session.lastAttemptId
   return {
     attemptId: session.lastAttemptId,
     retriesRemaining: PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS - session.createAttemptCount,
@@ -1296,10 +1312,16 @@ export function releasePasskeyRotateCreateAttemptForRefusal(input: {
   retriesRemaining: number
   rejectedCredentialIds: Uint8Array[]
   restartRequired: boolean
+  madePasskey: boolean
 } {
   const now = input.now ?? Date.now()
   const session = active
-  if (!session || session.rotationId !== input.rotationId || session.phase !== "creating" || session.lastAttemptId !== input.attemptId) {
+  if (
+    !session ||
+    session.rotationId !== input.rotationId ||
+    session.phase !== "creating" ||
+    session.activeCreateAttemptId !== input.attemptId
+  ) {
     throw new RpcError("rotation_session_invalid", "no matching in-progress rotation create attempt", true)
   }
   assertCurrent(session, now)
@@ -1308,36 +1330,47 @@ export function releasePasskeyRotateCreateAttemptForRefusal(input: {
   if (input.code !== "passkey_same_store_blocked" && input.rejectedCredentialId) {
     recordRejectedCredentialId(session, input.rejectedCredentialId)
   }
+  const madePasskey = session.madePasskey || session.rejectedCredentialIds.length > 0 || session.pendingCandidate !== null
   const retriesRemaining = Math.max(0, PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS - session.createAttemptCount)
   if (isRetryablePasskeyRotateCreateCode(input.code) && retriesRemaining > 0) {
     session.phase = "authorized"
+    session.activeCreateAttemptId = null
     return {
       keptAlive: true,
       attemptId: input.attemptId,
       retriesRemaining,
       rejectedCredentialIds: session.rejectedCredentialIds.map((id) => new Uint8Array(id)),
       restartRequired: false,
+      madePasskey,
     }
   }
-  destroy(session, "passkey rotation create failed")
+  destroy(
+    session,
+    isRetryablePasskeyRotateCreateCode(input.code) ? "passkey creation retry limit reached" : "passkey rotation create failed",
+    isRetryablePasskeyRotateCreateCode(input.code) ? "passkey_rotate_expired" : "authorization_cancelled",
+  )
   return {
     keptAlive: false,
     attemptId: input.attemptId,
     retriesRemaining: 0,
     rejectedCredentialIds: [],
     restartRequired: false,
+    madePasskey,
   }
 }
 
 /**
  * Release an in-flight Step-2 create so halfway `revoke` can proceed cleanly
- * on the same rotation session without destroying custody. Always wipes any
- * standing `pendingCandidate` immediately.
+ * on the same rotation session without destroying custody. Fences any older
+ * create continuation via `activeCreateAttemptId = null` so its finally block
+ * cannot destroy custody while revoke runs, and wipes `pendingCandidate` immediately.
  */
 export function releasePasskeyRotateCreateForRevoke(rotationId: string, now = Date.now()): void {
   const session = active
   if (!session || session.rotationId !== rotationId) return
   wipePendingCandidate(session)
+  session.lastAttemptId += 1
+  session.activeCreateAttemptId = null
   if (session.phase === "creating") {
     assertCurrent(session, now)
     session.phase = "authorized"
@@ -1409,6 +1442,7 @@ export async function beginAuthorizedRotationSession(
     phase: "authorizing",
     createAttemptCount: 0,
     lastAttemptId: 0,
+    activeCreateAttemptId: null,
     rejectedCredentialIds: [],
     pendingCandidate: null,
     madePasskey: false,
@@ -1426,7 +1460,43 @@ export async function beginAuthorizedRotationSession(
       () => destroy(session, "passkey rotation expired", "passkey_rotate_expired"),
       session.expiresAtMs - (input.now ?? Date.now()),
     )
-    const vmk = await unwrapVmk(wrapMeta, { kind: "passkey", prfOutput, prfSalt: input.prfSalt, ...serializedAssertionFactor(assertion) })
+    let vmk: Uint8Array
+    if (oldCopyCount === 2) {
+      const match = await unwrapVmkWithMatch(wrapMeta, {
+        kind: "passkey",
+        prfOutput,
+        prfSalt: input.prfSalt,
+        ...serializedAssertionFactor(assertion),
+      })
+      // Bind session.authorizingCopy strictly to the copy that actually authenticated
+      // (critical when a corrupt target copy in slot 0 duplicates the surviving
+      // copy's credential_id in slot 1!).
+      const authenticatedCopy = tryValidateStrictPasskeyCopy(rawMeta.copies[match.copyIndex])
+      if (!authenticatedCopy || authenticatedCopy.credential_id !== oldCredentialId) {
+        match.vmk.fill(0)
+        invalid("authenticated passkey copy does not match authorizing factor")
+      }
+      session.authorizingCopyIndex = match.copyIndex
+      session.authorizingCopy = { ...authenticatedCopy }
+      session.authorizingCopyNonce = authenticatedCopy.nonce
+      if (needsSharedSaltAndPrf) {
+        session.oldPrfSalt?.fill(0)
+        session.oldPrfSalt = base64ToBytes(authenticatedCopy.prf_salt)
+      }
+      if (context.mode === "replace") {
+        const otherTargetId = tryExtractTargetCredentialId(rawMeta.copies[1 - match.copyIndex])
+        session.discardedTargetCredentialId =
+          otherTargetId && !credentialIdsEqual(otherTargetId, oldCredentialId) ? otherTargetId : undefined
+      }
+      vmk = match.vmk
+    } else {
+      vmk = await unwrapVmk(wrapMeta, {
+        kind: "passkey",
+        prfOutput,
+        prfSalt: input.prfSalt,
+        ...serializedAssertionFactor(assertion),
+      })
+    }
     session.oldVmk = vmk
     assertCurrent(session, input.now)
     session.existingRootMeta = await authenticatedMetadata(context, wrapMeta, vmk)
@@ -1447,6 +1517,7 @@ async function rewrapAllRecords(
   newVmkBytes: Uint8Array,
   session: RotationSession,
   now?: number,
+  checkOwnership?: () => void,
 ): Promise<{ rewrappedRecords: PasskeyRotateRewrappedRecord[]; rewrappedDigest: string }> {
   if (session.protectedCount === 0) {
     if (records.length !== 0) invalid("records must be empty when protectedCount is 0")
@@ -1465,7 +1536,8 @@ async function rewrapAllRecords(
       newVmkBytes,
       ctx,
     )
-    assertCurrent(session, now)
+    if (checkOwnership) checkOwnership()
+    else assertCurrent(session, now)
     rewrapped.push({
       record_key: rec.record_key,
       name: rec.name,
@@ -1515,6 +1587,7 @@ function inspectBoundRegistration(registration: AuthzRegistration, credentialId:
 
 async function wrapAndFinalizeExplicitCandidate(input: {
   session: RotationSession
+  attemptId: number
   rotationId: string
   serverNonce: string
   vaultUserHandle: string
@@ -1526,7 +1599,8 @@ async function wrapAndFinalizeExplicitCandidate(input: {
   provider: PasskeyProviderClassification
   now?: number
 }): Promise<ReplacementCreationResult> {
-  const { session, rotationId, serverNonce, vaultUserHandle, rpId, credentialId, prfOutput, prfSalt, provider, now } = input
+  const { session, attemptId, rotationId, serverNonce, vaultUserHandle, rpId, credentialId, prfOutput, prfSalt, provider, now } = input
+  const checkOwned = (): void => assertCreateAttemptOwned(session, attemptId, now)
   const oldVmk = session.oldVmk!
   let temporary: Uint8Array | undefined
   let temporary2: Uint8Array | undefined
@@ -1551,7 +1625,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         { kind: "passkey", prfOutput, prfSalt: session.oldPrfSalt, credentialId },
         { forbiddenNonces: [copy0Nonce] },
       )
-      assertCurrent(session, now)
+      checkOwned()
       const base = JSON.stringify({ v: 1, copies: [copy0, copy1] } satisfies WrapMeta)
       const retainedHandle = session.oldVaultUserHandle ?? vaultUserHandle
       if (!session.oldVaultUserHandle) distinctHandle(session, retainedHandle)
@@ -1560,10 +1634,10 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         const box = await protectRootMetadata(oldVmk, session.existingRootMeta, newWrapMeta, {
           forbiddenNonces: session.oldRootMetaNonce ? [base64ToBytes(session.oldRootMetaNonce)] : undefined,
         })
-        assertCurrent(session, now)
+        checkOwned()
         newWrapMeta = withRootMetadata(newWrapMeta, box)
         const reopened = await openRootMetadata(newWrapMeta, oldVmk)
-        assertCurrent(session, now)
+        checkOwned()
         if (stableJson(reopened) !== stableJson(session.existingRootMeta)) invalid("add metadata did not authenticate")
       }
       temporary = await unwrapVmk(newWrapMeta, {
@@ -1572,7 +1646,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         prfSalt: session.oldPrfSalt,
         credentialId: copy0.credential_id,
       })
-      assertCurrent(session, now)
+      checkOwned()
       if (!equalBytes(temporary, oldVmk)) invalid("existing copy VMK self-test failed")
       temporary.fill(0)
       temporary = undefined
@@ -1583,7 +1657,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         prfSalt: session.oldPrfSalt,
         credentialId,
       })
-      assertCurrent(session, now)
+      checkOwned()
       if (!equalBytes(temporary2, oldVmk)) invalid("new copy VMK self-test failed")
       temporary2.fill(0)
       temporary2 = undefined
@@ -1592,7 +1666,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         invalid("add rotation did not produce a new root")
       }
       const tag1 = await computePasskeyRotateProofTag(oldVmk, { rotationId, serverNonce, newWrapMeta, mode: "add" })
-      assertCurrent(session, now)
+      checkOwned()
       return {
         rotationId,
         newWrapMeta,
@@ -1635,7 +1709,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         },
         { forbiddenNonces: [oldSurvivingNonce] },
       )
-      assertCurrent(session, now)
+      checkOwned()
       const survivingNewNonce = base64ToBytes(copySurvivingNew.nonce)
       if (equalBytes(survivingNewNonce, oldSurvivingNonce)) {
         invalid("surviving copy nonce did not change during VMK renewal")
@@ -1645,7 +1719,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         { kind: "passkey", prfOutput, prfSalt: session.oldPrfSalt, credentialId },
         { forbiddenNonces: [oldSurvivingNonce, survivingNewNonce] },
       )
-      assertCurrent(session, now)
+      checkOwned()
       base = JSON.stringify({ v: 1, copies: [copySurvivingNew, copyNew] } satisfies WrapMeta)
       nextVaultUserHandle = session.oldVaultUserHandle ?? vaultUserHandle
       if (!session.oldVaultUserHandle) distinctHandle(session, nextVaultUserHandle)
@@ -1656,7 +1730,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         invalid("1-key replace requires a fresh 32-byte prf_salt")
       }
       base = await buildWrapMeta(vmkNew, [{ kind: "passkey", prfOutput, prfSalt, credentialId }])
-      assertCurrent(session, now)
+      checkOwned()
       nextVaultUserHandle = vaultUserHandle
     }
 
@@ -1665,10 +1739,10 @@ async function wrapAndFinalizeExplicitCandidate(input: {
       const box = await protectRootMetadata(vmkNew, session.existingRootMeta, newWrapMeta, {
         forbiddenNonces: session.oldRootMetaNonce ? [base64ToBytes(session.oldRootMetaNonce)] : undefined,
       })
-      assertCurrent(session, now)
+      checkOwned()
       newWrapMeta = withRootMetadata(newWrapMeta, box)
       const reopened = await openRootMetadata(newWrapMeta, vmkNew)
-      assertCurrent(session, now)
+      checkOwned()
       if (stableJson(reopened) !== stableJson(session.existingRootMeta)) invalid("replacement metadata did not authenticate")
     }
 
@@ -1680,7 +1754,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
         prfSalt: session.oldPrfSalt!,
         credentialId: session.oldCredentialId,
       })
-      assertCurrent(session, now)
+      checkOwned()
       if (!equalBytes(temporary, vmkNew)) invalid("surviving copy VMK_new self-test failed")
       temporary.fill(0)
       temporary = undefined
@@ -1691,7 +1765,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
       prfSalt: isTwoKey ? session.oldPrfSalt! : prfSalt,
       credentialId,
     })
-    assertCurrent(session, now)
+    checkOwned()
     if (!equalBytes(temporary2, vmkNew)) invalid("new copy VMK_new self-test failed")
     temporary2.fill(0)
     temporary2 = undefined
@@ -1700,7 +1774,14 @@ async function wrapAndFinalizeExplicitCandidate(input: {
       invalid("replace rotation did not produce a new root")
     }
 
-    const { rewrappedRecords, rewrappedDigest } = await rewrapAllRecords(parsedRecords, oldVmk, vmkNew, session, now)
+    const { rewrappedRecords, rewrappedDigest } = await rewrapAllRecords(
+      parsedRecords,
+      oldVmk,
+      vmkNew,
+      session,
+      now,
+      checkOwned,
+    )
     const tag1 = await computePasskeyRotateProofTag(vmkNew, {
       rotationId,
       serverNonce,
@@ -1708,7 +1789,7 @@ async function wrapAndFinalizeExplicitCandidate(input: {
       mode: "replace",
       rewrappedDigest,
     })
-    assertCurrent(session, now)
+    checkOwned()
     return {
       rotationId,
       newWrapMeta,
@@ -1751,7 +1832,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
         !current ||
         current.rotationId !== rotationId ||
         current.phase !== "creating" ||
-        current.lastAttemptId !== input.claimedAttemptId
+        current.activeCreateAttemptId !== input.claimedAttemptId
       ) {
         throw new RpcError("rotation_session_invalid", "no matching in-progress rotation create attempt", true)
       }
@@ -1774,10 +1855,12 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       current.phase = "creating"
       current.createAttemptCount += 1
       current.lastAttemptId += 1
+      current.activeCreateAttemptId = current.lastAttemptId
       session = current
       currentAttemptId = current.lastAttemptId
     }
 
+    const checkOwned = (): void => assertCreateAttemptOwned(session!, currentAttemptId, now)
     const oldVmk = session.oldVmk!
     text(serverNonce, 128, TOKEN)
     const credentialId = input.createdCredential.credentialId
@@ -1809,25 +1892,25 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       const metadata = session.existingRootMeta
       const factor = { kind: "passkey" as const, prfOutput, prfSalt, credentialId }
       const base = await buildWrapMeta(oldVmk, [factor])
-      assertCurrent(session, now)
+      checkOwned()
       let newWrapMeta = withWrapMetaMetadata(base, { rpId, vaultUserHandle })
       if (metadata) {
         const box = await protectRootMetadata(oldVmk, metadata, newWrapMeta, {
           forbiddenNonces: session.oldRootMetaNonce ? [base64ToBytes(session.oldRootMetaNonce)] : undefined,
         })
-        assertCurrent(session, now)
+        checkOwned()
         newWrapMeta = withRootMetadata(newWrapMeta, box)
         const reopened = await openRootMetadata(newWrapMeta, oldVmk)
-        assertCurrent(session, now)
+        checkOwned()
         if (stableJson(reopened) !== stableJson(metadata)) invalid("replacement metadata did not authenticate")
       }
       temporary = await unwrapVmk(newWrapMeta, factor)
-      assertCurrent(session, now)
+      checkOwned()
       if (!equalBytes(temporary, oldVmk)) invalid("replacement VMK did not authenticate")
       temporary.fill(0)
       temporary = undefined
       const tag1 = await computePasskeyRotateProofTag(oldVmk, { rotationId, serverNonce, newWrapMeta })
-      assertCurrent(session, now)
+      checkOwned()
       return { rotationId, newWrapMeta, tag1 }
     }
 
@@ -1864,6 +1947,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
         recordRejectedCredentialId(session, credentialId)
         if (session.createAttemptCount < PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS) {
           session.phase = "authorized"
+          session.activeCreateAttemptId = null
           keepSessionAlive = true
         }
         throw new RpcError("passkey_same_store", "second passkey returned identical PRF output")
@@ -1876,7 +1960,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
         })
       } catch (error) {
         if (error instanceof RpcError && error.code === "passkey_legacy_apple_unconfirmed") {
-          assertCurrent(session, now)
+          checkOwned()
           // Option A: park candidate directly inside the active session (taking ownership
           // of prfOutput Uint8Array without copying so destroy()/retry/revoke/confirm
           // zeroes the exact byte buffer in place).
@@ -1895,6 +1979,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
             provider: inspected,
           }
           session.phase = "authorized"
+          session.activeCreateAttemptId = null
           keepSessionAlive = true
           parkedPendingCandidate = true
           throw new PasskeyRotateLegacyAppleUnconfirmedError(currentAttemptId)
@@ -1903,6 +1988,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
           recordRejectedCredentialId(session, credentialId)
           if (session.createAttemptCount < PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS) {
             session.phase = "authorized"
+            session.activeCreateAttemptId = null
             keepSessionAlive = true
           }
         }
@@ -1912,6 +1998,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
 
     return await wrapAndFinalizeExplicitCandidate({
       session,
+      attemptId: currentAttemptId,
       rotationId,
       serverNonce,
       vaultUserHandle,
@@ -1924,9 +2011,13 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       now,
     })
   } finally {
-    const toDestroy = session ?? claimedAuthorized
-    if (toDestroy && !keepSessionAlive) {
-      destroy(toDestroy, "rotation creation finished")
+    // Ownership-aware cleanup: if revoke fenced/superseded this attempt while
+    // it was mid-await, wipe only local buffers and NEVER destroy revoke's session!
+    const stillOwnsSession = session !== null && session.activeCreateAttemptId === currentAttemptId
+    if (stillOwnsSession && !keepSessionAlive) {
+      destroy(session!, "rotation creation finished")
+    } else if (session === null && claimedAuthorized && !keepSessionAlive) {
+      destroy(claimedAuthorized, "rotation creation finished")
     }
     temporary?.fill(0)
     if (!parkedPendingCandidate) {
@@ -1974,8 +2065,11 @@ export async function confirmPendingLegacyApplePasskeyCreation(input: {
   // Detach & claim synchronously BEFORE any await (single-use; Conditions #1 & #3).
   session.pendingCandidate = null
   session.phase = "creating"
+  session.lastAttemptId += 1
+  const confirmAttemptOwnerId = session.lastAttemptId
+  session.activeCreateAttemptId = confirmAttemptOwnerId
   try {
-    assertCurrent(session, now)
+    assertCreateAttemptOwned(session, confirmAttemptOwnerId, now)
     if (
       credentialIdsEqual(session.oldCredentialId, pending.credentialId) ||
       (session.discardedTargetCredentialId !== undefined &&
@@ -1985,6 +2079,7 @@ export async function confirmPendingLegacyApplePasskeyCreation(input: {
     }
     const result = await wrapAndFinalizeExplicitCandidate({
       session,
+      attemptId: confirmAttemptOwnerId,
       rotationId: pending.rotationId,
       serverNonce: pending.serverNonce,
       vaultUserHandle: pending.vaultUserHandle,
@@ -2004,7 +2099,9 @@ export async function confirmPendingLegacyApplePasskeyCreation(input: {
   } finally {
     pending.prfOutput.fill(0)
     pending.prfSalt.fill(0)
-    destroy(session, "legacy apple confirmation finished")
+    if (session.activeCreateAttemptId === confirmAttemptOwnerId) {
+      destroy(session, "legacy apple confirmation finished")
+    }
   }
 }
 
@@ -2107,10 +2204,22 @@ export async function completeRevokePasskeyRotation(
         forbiddenNonces: forbiddenRollbackNonces,
       })
       assertCurrent(session, input.now)
-      const reopenedRollback = await openRootMetadata(
-        withRootMetadata(JSON.stringify(oldSurvivorBase), rollbackRootMeta),
-        oldVmk,
-      )
+      // Cryptographically self-test that the survivor-only rollback base actually
+      // unwraps oldVmk with the surviving passkey AND opens rollback_root_meta!
+      const survivorRollbackWrapMeta = withRootMetadata(JSON.stringify(oldSurvivorBase), rollbackRootMeta)
+      temporary = await unwrapVmk(survivorRollbackWrapMeta, {
+        kind: "passkey",
+        prfOutput: session.authorizingPrfOutput,
+        prfSalt: session.oldPrfSalt,
+        credentialId: session.oldCredentialId,
+      })
+      assertCurrent(session, input.now)
+      if (!equalBytes(temporary, oldVmk)) {
+        invalid("revoke rollback survivor copy did not unwrap old VMK")
+      }
+      const reopenedRollback = await openRootMetadata(survivorRollbackWrapMeta, temporary)
+      temporary.fill(0)
+      temporary = undefined
       assertCurrent(session, input.now)
       if (stableJson(reopenedRollback) !== stableJson(session.existingRootMeta)) {
         invalid("revoke rollback metadata did not authenticate")
