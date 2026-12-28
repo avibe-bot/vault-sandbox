@@ -1181,6 +1181,12 @@ export function didActivePasskeyRotateMakePasskey(rotationId: string): boolean {
   return active.madePasskey || active.rejectedCredentialIds.length > 0 || active.pendingCandidate !== null
 }
 
+/** Record immediately that WebAuthn credentials.create() produced a passkey (before any fallback PRF assertion resolves). */
+export function markActivePasskeyRotateMadePasskey(rotationId: string): void {
+  if (!active || active.rotationId !== rotationId) return
+  active.madePasskey = true
+}
+
 function distinctHandle(session: RotationSession, handle: string): void {
   const next = checked(() => handleBytes(handle))
   const old = session.oldVaultUserHandle

@@ -188,6 +188,7 @@ import {
   getPasskeyRotateGeneration,
   hasActivePasskeyRotateSession,
   isRetryablePasskeyRotateCreateCode,
+  markActivePasskeyRotateMadePasskey,
   parsePasskeyRotateAuthorizePayload,
   parsePasskeyRotateCreatePayload,
   parsePasskeyRotateRevokePayload,
@@ -407,6 +408,12 @@ type TopLevelAuthorizationResult =
   | HdAuthorizationResult
 
 type PasskeyRotateStep2InboundMessage =
+  | {
+      type: "passkey-rotate-step2-created-notice"
+      id: string
+      attemptId: number
+      credentialId: string
+    }
   | {
       type: "passkey-rotate-step2-attempt"
       id: string
@@ -1399,7 +1406,8 @@ function requestTopLevelAuthorization(
         finish(() => reject(new RpcError(message.code, message.message, Boolean(message.retryable), message.diagnostics)))
       } else if (
         onStep2Message &&
-        (message.type === "passkey-rotate-step2-attempt" ||
+        (message.type === "passkey-rotate-step2-created-notice" ||
+          message.type === "passkey-rotate-step2-attempt" ||
           message.type === "passkey-rotate-step2-error" ||
           message.type === "passkey-rotate-step2-confirm-legacy-apple" ||
           message.type === "passkey-rotate-step2-revoke")
@@ -3561,6 +3569,11 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
             },
           ): void => {
             if (merged.signal.aborted) return
+            if (msg.type === "passkey-rotate-step2-created-notice") {
+              madePasskeyBeforeExpiry = true
+              markActivePasskeyRotateMadePasskey(parsed.rotationId)
+              return
+            }
             if (msg.type === "passkey-rotate-step2-revoke") {
               if (!twoKey) return
               try {
@@ -4948,6 +4961,15 @@ function authorizationTopLevelView(): void {
                     prfSalt,
                     abortSignal: attemptCtrl.signal,
                     extraExcludeCredentialIds: extraExclude,
+                    onCredentialCreated: (credentialId) => {
+                      reply({
+                        type: "passkey-rotate-step2-created-notice",
+                        build: BUILD,
+                        id,
+                        attemptId: clickAttemptId,
+                        credentialId,
+                      })
+                    },
                   })
                   if (expired || done || attemptCtrl.signal.aborted || Date.now() >= request.expiresAtMs) {
                     created.prfOutput.fill(0)

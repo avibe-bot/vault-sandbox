@@ -801,6 +801,8 @@ export async function createPasskeyCredentialWithPrf(input: {
   prfSalt: Uint8Array
   abortSignal?: AbortSignal
   extraExcludeCredentialIds?: Uint8Array[]
+  /** Invoked synchronously as soon as credentials.create() produces a credential, before awaiting any fallback PRF assertion. */
+  onCredentialCreated?: (credentialId: string) => void
 }): Promise<{
   credentialId: string
   authzRegistration: AuthzRegistration
@@ -829,6 +831,7 @@ export async function createPasskeyCredentialWithPrf(input: {
   }
   if (!credential) throw new Error("passkey-cancelled")
   const credentialId = bytesToBase64(credential.rawId)
+  input.onCredentialCreated?.(credentialId)
   const serialized = serializeAttestationCredential(credential)
   const authzRegistration: AuthzRegistration = challengeId
     ? { challenge_id: challengeId, credential: serialized }

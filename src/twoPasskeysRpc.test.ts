@@ -1813,5 +1813,43 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     expect(sixthPopupRef?.messages).toContainEqual(
       expect.objectContaining({ type: "passkey-rotate-step2-expired", outcome: "unknown", flow: "replace" }),
     )
+
+    // (d8) Codex P2: credential created before fallback PRF assertion resolves + TTL expires while fallback is pending
+    //      -> passkey-rotate-step2-created-notice immediately marks madePasskey=true so expiry reports madePasskey: true!
+    const shortFallbackCtx = makeAuthCtx(Date.now() + 100)
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        const ch = passkeyRotateAuthorizeChallengeBytes(req.context as PasskeyRotateAuthorizeContext)
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "passkey-rotate-unlock",
+            assertion: makeAssertion(ch, cred0Id, handle1),
+            prfOutput: b64(prf0),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        // Popup notifies iframe as soon as credentials.create() succeeded, BEFORE fallback PRF assertion resolves,
+        // and then the session expires while fallback assertion is still pending.
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-created-notice",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred2Id,
+        })
+      }
+    })
+    rt.setPopupMessageHandler(() => {})
+    const win9 = "preopen_s2_fallback_exp1"
+    const auth9 = rt.rpc("authorizePasskeyRotate", { context: shortFallbackCtx, wrapMeta: wrap2, existingProviderId: "apple_passwords" }, win9)
+    rt.preopenWindow(win9)
+    expect((await auth9).ok).toBe(true)
+    const fallbackExpired = await rt.rpc("createReplacementPasskey", baseCreatePayload)
+    expect(fallbackExpired.ok).toBe(false)
+    expect(fallbackExpired.error).toMatchObject({ code: "passkey_rotate_expired", madePasskey: true })
   })
 })
