@@ -1,7 +1,6 @@
 import { equalBytes } from "@noble/curves/utils.js"
 import { RpcError, type PasskeyAuthFlags } from "./rpc"
 import {
-  MAX_PASSKEY_COPIES,
   base64ToBytes,
   bytesToBase64,
   computePasskeyProbeSalt,
@@ -226,29 +225,6 @@ export function passkeyCreationOptions(input: {
   }
 }
 
-function sharedPasskeyPrfEntries(entries: PasskeyPrfSalt[]): { prfSalt: Uint8Array; entries: PasskeyPrfSalt[] } {
-  if (entries.length === 0) throw new Error("passkey-not-configured")
-  if (entries.length > MAX_PASSKEY_COPIES) throw new Error("passkey-multiple-not-supported")
-  const firstSalt = entries[0].prfSalt
-  if (firstSalt.byteLength !== 32) throw new Error("passkey PRF salt must be 32 bytes")
-  const seenCreds: Uint8Array[] = []
-  for (let i = 0; i < entries.length; i++) {
-    const salt = entries[i].prfSalt
-    if (salt.byteLength !== 32 || !equalBytes(salt, firstSalt)) {
-      throw new Error("passkey-prf-salt-mismatch")
-    }
-    if (entries[i].credentialId !== undefined) {
-      const credBytes = base64ToBytes(entries[i].credentialId as string)
-      if (credBytes.byteLength === 0) throw new Error("invalid passkey credential_id")
-      if (seenCreds.some((seen) => equalBytes(seen, credBytes))) {
-        throw new Error("duplicate passkey credential_id")
-      }
-      seenCreds.push(credBytes)
-    }
-  }
-  return { prfSalt: firstSalt, entries }
-}
-
 function credentialIdsEqual(a: string, b: string): boolean {
   try {
     const bytesA = base64ToBytes(a)
@@ -259,40 +235,82 @@ function credentialIdsEqual(a: string, b: string): boolean {
   }
 }
 
+function isSoundPrfEntry(entry: PasskeyPrfSalt): boolean {
+  if (!entry || !(entry.prfSalt instanceof Uint8Array) || entry.prfSalt.byteLength !== 32) return false
+  if (entry.credentialId !== undefined) {
+    if (typeof entry.credentialId !== "string" || entry.credentialId.length === 0) return false
+    try {
+      if (base64ToBytes(entry.credentialId).byteLength === 0) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+function selectPasskeyPrfAssertion(
+  entries: PasskeyPrfSalt[],
+  preferredCredentialId?: string,
+): { prfSalt: Uint8Array; allowCredentials?: PublicKeyCredentialDescriptor[] } {
+  const sound = entries.filter(isSoundPrfEntry)
+  if (sound.length === 0) throw new Error("passkey-not-configured")
+
+  if (preferredCredentialId !== undefined) {
+    const matched = sound.find(
+      (entry) => entry.credentialId !== undefined && credentialIdsEqual(entry.credentialId, preferredCredentialId),
+    )
+    if (!matched) {
+      throw new Error("passkey-preferred-credential-not-found")
+    }
+    return {
+      prfSalt: matched.prfSalt,
+      allowCredentials: [
+        {
+          type: "public-key",
+          id: bufferSource(base64ToBytes(matched.credentialId as string)),
+        },
+      ],
+    }
+  }
+
+  // Resilient read/unlock: select the first healthy copy's salt and include
+  // only copies sharing that salt (skipping any corrupt mismatched-salt copy
+  // rather than locking out the healthy copy).
+  const selectedSalt = sound[0].prfSalt
+  const seenCreds: Uint8Array[] = []
+  const descriptors: PublicKeyCredentialDescriptor[] = []
+  for (const entry of sound) {
+    if (!equalBytes(entry.prfSalt, selectedSalt)) continue
+    if (!entry.credentialId) continue
+    const credBytes = base64ToBytes(entry.credentialId)
+    if (seenCreds.some((seen) => equalBytes(seen, credBytes))) continue
+    seenCreds.push(credBytes)
+    descriptors.push({
+      type: "public-key",
+      id: bufferSource(credBytes),
+    })
+  }
+  return {
+    prfSalt: selectedSalt,
+    ...(descriptors.length > 0 ? { allowCredentials: descriptors } : {}),
+  }
+}
+
 export function passkeyPrfAssertionOptions(
   entries: PasskeyPrfSalt[],
   currentRpId: string,
   challenge?: Uint8Array,
   preferredCredentialId?: string,
 ): PublicKeyCredentialRequestOptions {
-  const { prfSalt } = sharedPasskeyPrfEntries(entries)
+  const { prfSalt, allowCredentials } = selectPasskeyPrfAssertion(entries, preferredCredentialId)
   const options: PublicKeyCredentialRequestOptions = {
     challenge: challenge ? bufferSource(challenge) : randomChallenge(),
     rpId: currentRpId,
     userVerification: "required",
     extensions: webAuthnPrfExtensionInput(prfSalt) as AuthenticationExtensionsClientInputs,
   }
-  if (preferredCredentialId !== undefined) {
-    const matched = entries.find((entry) => entry.credentialId !== undefined && credentialIdsEqual(entry.credentialId, preferredCredentialId))
-    if (!matched) {
-      throw new Error("passkey-preferred-credential-not-found")
-    }
-    options.allowCredentials = [
-      {
-        type: "public-key",
-        id: bufferSource(base64ToBytes(preferredCredentialId)),
-      },
-    ]
-  } else {
-    const descriptors = entries
-      .filter((entry) => entry.credentialId)
-      .map((entry) => ({
-        type: "public-key" as const,
-        id: bufferSource(base64ToBytes(entry.credentialId as string)),
-      }))
-    if (descriptors.length > 0) {
-      options.allowCredentials = descriptors
-    }
+  if (allowCredentials) {
+    options.allowCredentials = allowCredentials
   }
   return options
 }
@@ -583,18 +601,25 @@ export async function assertPasskeyPrf(
   abortSignal?: AbortSignal,
   preferredCredentialId?: string,
 ): Promise<PasskeyPrfResult> {
+  const selected = selectPasskeyPrfAssertion(entries, preferredCredentialId)
+  const publicKey: PublicKeyCredentialRequestOptions = {
+    challenge: randomChallenge(),
+    rpId: currentRpId,
+    userVerification: "required",
+    extensions: webAuthnPrfExtensionInput(selected.prfSalt) as AuthenticationExtensionsClientInputs,
+    ...(selected.allowCredentials ? { allowCredentials: selected.allowCredentials } : {}),
+  }
   const assertion = (await navigator.credentials.get(
-    credentialRequestOptions(passkeyPrfAssertionOptions(entries, currentRpId, undefined, preferredCredentialId), abortSignal),
+    credentialRequestOptions(publicKey, abortSignal),
   )) as PublicKeyCredential | null
   if (!assertion) throw new Error("passkey-cancelled")
   const prfOutput = readPasskeyPrfResult(assertion)
   try {
     const credentialId = bytesToBase64(assertion.rawId)
     const authFlags = readAssertionFlags(assertion)
-    const used = entries.find((entry) => entry.credentialId !== undefined && credentialIdsEqual(entry.credentialId, credentialId))
     return {
       prfOutput,
-      prfSalt: used?.prfSalt ?? entries[0].prfSalt,
+      prfSalt: selected.prfSalt,
       credentialId,
       ...(authFlags ? { authFlags, uv: authFlags.uv } : {}),
     }
@@ -616,17 +641,23 @@ export async function assertPasskeyPrfWithAssertion(
   timeout?: number,
   preferredCredentialId?: string,
 ): Promise<PasskeyPrfResult & { assertion: SerializedCredential }> {
-  const publicKey = passkeyPrfAssertionOptions(entries, currentRpId, challenge, preferredCredentialId)
+  const selected = selectPasskeyPrfAssertion(entries, preferredCredentialId)
+  const publicKey: PublicKeyCredentialRequestOptions = {
+    challenge: bufferSource(challenge),
+    rpId: currentRpId,
+    userVerification: "required",
+    extensions: webAuthnPrfExtensionInput(selected.prfSalt) as AuthenticationExtensionsClientInputs,
+    ...(selected.allowCredentials ? { allowCredentials: selected.allowCredentials } : {}),
+  }
   if (timeout !== undefined) publicKey.timeout = timeout
   const credential = (await navigator.credentials.get(
     credentialRequestOptions(publicKey, abortSignal),
   )) as PublicKeyCredential | null
   if (!credential) throw new Error("passkey-cancelled")
   const assertion = serializeAssertionCredential(credential)
-  const used = entries.find((entry) => entry.credentialId !== undefined && credentialIdsEqual(entry.credentialId, assertion.rawId))
   return {
     prfOutput: readPasskeyPrfResult(credential),
-    prfSalt: used?.prfSalt ?? entries[0].prfSalt,
+    prfSalt: selected.prfSalt,
     ...serializedAssertionFactor(assertion),
     assertion,
   }

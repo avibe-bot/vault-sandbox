@@ -103,6 +103,7 @@ export type UnwrapVmkMatchResult = {
   vmk: Uint8Array
   copyIndex: number
   credentialId?: string
+  otherCopyCorrupt: boolean
 }
 
 export type ProtectedRecordContext = {
@@ -517,54 +518,11 @@ export function webAuthnPrfExtensionInput(prfSalt: BytesLike): WebAuthnPrfExtens
   }
 }
 
-function validateMultiCopyWrapMeta(copies: unknown[]): void {
-  const passkeyCopies = copies.filter(
-    (copy): copy is PasskeyPrfCopy => typeof copy === "object" && copy !== null && (copy as { kind?: unknown }).kind === "passkey",
-  )
-  if (passkeyCopies.length > MAX_PASSKEY_COPIES) {
-    throw new Error("too many protected VMK copies")
-  }
-  if (passkeyCopies.length <= 1) return
-  let sharedSalt: Uint8Array | undefined
-  const seenNonces: Uint8Array[] = []
-  const seenCredIds: Uint8Array[] = []
-  for (const copy of passkeyCopies) {
-    if (typeof copy.prf_salt !== "string" || typeof copy.nonce !== "string") {
-      throw new Error("invalid protected passkey copy")
-    }
-    const salt = base64ToBytes(copy.prf_salt)
-    assertLength(salt, PASSKEY_PRF_SALT_BYTES, "passkey PRF salt")
-    if (!sharedSalt) {
-      sharedSalt = salt
-    } else if (!equalBytes(salt, sharedSalt)) {
-      throw new Error("mismatched passkey PRF salt across copies")
-    }
-    const nonce = base64ToBytes(copy.nonce)
-    assertLength(nonce, NONCE_BYTES, "passkey copy nonce")
-    if (seenNonces.some((seen) => equalBytes(seen, nonce))) {
-      throw new Error("duplicate passkey nonce across copies")
-    }
-    seenNonces.push(nonce)
-    if (copy.credential_id !== undefined) {
-      if (typeof copy.credential_id !== "string" || copy.credential_id.length === 0) {
-        throw new Error("invalid passkey credential_id")
-      }
-      const credBytes = base64ToBytes(copy.credential_id)
-      if (credBytes.length === 0) throw new Error("invalid passkey credential_id")
-      if (seenCredIds.some((seen) => equalBytes(seen, credBytes))) {
-        throw new Error("duplicate passkey credential_id across copies")
-      }
-      seenCredIds.push(credBytes)
-    }
-  }
-}
-
 export function parseWrapMeta(wrapMeta: string | WrapMeta): WrapMeta {
   const parsed = typeof wrapMeta === "string" ? JSON.parse(wrapMeta) : wrapMeta
   if (parsed?.v !== WRAP_META_VERSION || !Array.isArray(parsed.copies)) {
     throw new Error("invalid protected wrap_meta")
   }
-  validateMultiCopyWrapMeta(parsed.copies)
   return parsed as WrapMeta
 }
 
@@ -680,16 +638,58 @@ async function unwrapPasskeyCopy(copy: PasskeyPrfCopy, factor: PasskeyUnlockFact
   }
 }
 
-function isWellSizedPasskeyCopy(copy: PasskeyPrfCopy): boolean {
+function isWellSizedPasskeyCopy(copy: unknown): copy is PasskeyPrfCopy {
+  if (typeof copy !== "object" || copy === null) return false
+  const candidate = copy as Partial<PasskeyPrfCopy>
+  if (
+    candidate.kind !== "passkey" ||
+    typeof candidate.prf_salt !== "string" ||
+    typeof candidate.nonce !== "string" ||
+    typeof candidate.wrapped !== "string"
+  ) {
+    return false
+  }
   try {
-    return (
-      base64ToBytes(copy.prf_salt).length === PASSKEY_PRF_SALT_BYTES &&
-      base64ToBytes(copy.nonce).length === NONCE_BYTES &&
-      base64ToBytes(copy.wrapped).length === KEY_BYTES + 16
-    )
+    if (
+      base64ToBytes(candidate.prf_salt).length !== PASSKEY_PRF_SALT_BYTES ||
+      base64ToBytes(candidate.nonce).length !== NONCE_BYTES ||
+      base64ToBytes(candidate.wrapped).length !== KEY_BYTES + 16
+    ) {
+      return false
+    }
+    if (candidate.credential_id !== undefined) {
+      if (typeof candidate.credential_id !== "string" || candidate.credential_id.length === 0) return false
+      if (base64ToBytes(candidate.credential_id).length === 0) return false
+    }
+    return true
   } catch {
     return false
   }
+}
+
+function hasCorruptSiblingCopy(copies: unknown[], unlockedIndex: number): boolean {
+  if (copies.length <= 1) return false
+  const unlocked = copies[unlockedIndex]
+  if (!isWellSizedPasskeyCopy(unlocked)) return true
+  const unlockedSalt = base64ToBytes(unlocked.prf_salt)
+  const seenNonces: Uint8Array[] = [base64ToBytes(unlocked.nonce)]
+  const seenCredIds: Uint8Array[] = unlocked.credential_id ? [base64ToBytes(unlocked.credential_id)] : []
+  for (let i = 0; i < copies.length; i++) {
+    if (i === unlockedIndex) continue
+    const other = copies[i]
+    if (!isWellSizedPasskeyCopy(other)) return true
+    const otherSalt = base64ToBytes(other.prf_salt)
+    if (!equalBytes(otherSalt, unlockedSalt)) return true
+    const otherNonce = base64ToBytes(other.nonce)
+    if (seenNonces.some((seen) => equalBytes(seen, otherNonce))) return true
+    seenNonces.push(otherNonce)
+    if (other.credential_id !== undefined) {
+      const otherCred = base64ToBytes(other.credential_id)
+      if (seenCredIds.some((seen) => equalBytes(seen, otherCred))) return true
+      seenCredIds.push(otherCred)
+    }
+  }
+  return false
 }
 
 function credentialMatch(copy: PasskeyPrfCopy, factor: PasskeyUnlockFactor): boolean | undefined {
@@ -713,59 +713,25 @@ export async function unwrapVmkWithMatch(
 ): Promise<UnwrapVmkMatchResult> {
   const meta = parseWrapMeta(wrapMeta)
 
-  // First check whether the returned credential ID byte-matches a specific passkey copy.
-  let matchedCopyIndex: number | null = null
-  for (const [index, copy] of meta.copies.entries()) {
-    if (copy.kind === "passkey" && credentialMatch(copy, factor) === true) {
-      matchedCopyIndex = index
-      break
-    }
-  }
-
-  // If a copy's credential_id matched byte-wise, attempt decryption ONLY on that copy
-  // so PRF drift on copy[0] is never misclassified via copy[1] or unlocked cross-copy.
-  if (matchedCopyIndex !== null) {
-    const copy = meta.copies[matchedCopyIndex]
-    try {
-      const vmk = await unwrapPasskeyCopy(copy, factor)
-      try {
-        assertLength(vmk, KEY_BYTES, "VMK")
-        return {
-          vmk,
-          copyIndex: matchedCopyIndex,
-          ...(copy.credential_id ? { credentialId: copy.credential_id } : {}),
-        }
-      } catch (error) {
-        vmk.fill(0)
-        throw error
-      }
-    } catch (error) {
-      if (error instanceof CopyDecryptAuthError && isWellSizedPasskeyCopy(copy)) {
-        const diagnostics: PasskeyErrorDiagnostics = {
-          ...(factor.authFlags ? { auth_flags: factor.authFlags } : {}),
-          factor_match: "matched",
-          copy_index: matchedCopyIndex,
-        }
-        const code = (factor.authFlags?.uv ?? factor.uv) === false ? "passkey_uv_missing" : "passkey_prf_mismatch"
-        throw new RpcError(code, undefined, false, diagnostics)
-      }
-      throw new Error("no protected VMK copy could be unwrapped")
-    }
-  }
-
-  // No copy matched by credential_id: try legacy copies lacking credential_id first,
-  // then remaining copies (preserving valid PRF decryption without pre-rejection).
+  // Key tried first, checks only name the error:
+  // 1) Try copies whose credential_id byte-matches factor.credentialId first.
+  // 2) Then try legacy copies without credential_id.
+  // 3) Then try every remaining copy (so swapped credential_id labels or a
+  //    corrupt sibling copy never block a key that cryptographically fits).
+  const matchedIndices: number[] = []
   const legacyIndices: number[] = []
   const otherIndices: number[] = []
   for (const [index, copy] of meta.copies.entries()) {
-    if (copy.kind !== "passkey") continue
-    if (!copy.credential_id) legacyIndices.push(index)
+    if (typeof copy !== "object" || copy === null || copy.kind !== "passkey") continue
+    if (credentialMatch(copy, factor) === true) matchedIndices.push(index)
+    else if (!copy.credential_id) legacyIndices.push(index)
     else otherIndices.push(index)
   }
 
   let sawValidCopyAuthError = false
+  let matchedAuthErrorIndex: number | null = null
   let sawAnyStoredCredentialId = false
-  for (const index of [...legacyIndices, ...otherIndices]) {
+  for (const index of [...matchedIndices, ...legacyIndices, ...otherIndices]) {
     const copy = meta.copies[index]
     try {
       const vmk = await unwrapPasskeyCopy(copy, factor)
@@ -775,6 +741,7 @@ export async function unwrapVmkWithMatch(
           vmk,
           copyIndex: index,
           ...(copy.credential_id ? { credentialId: copy.credential_id } : {}),
+          otherCopyCorrupt: hasCorruptSiblingCopy(meta.copies, index),
         }
       } catch (error) {
         vmk.fill(0)
@@ -783,15 +750,22 @@ export async function unwrapVmkWithMatch(
     } catch (error) {
       if (error instanceof CopyDecryptAuthError && isWellSizedPasskeyCopy(copy)) {
         sawValidCopyAuthError = true
-        if (credentialMatch(copy, factor) !== undefined) sawAnyStoredCredentialId = true
+        const match = credentialMatch(copy, factor)
+        if (match !== undefined) sawAnyStoredCredentialId = true
+        if (match === true && matchedAuthErrorIndex === null) matchedAuthErrorIndex = index
       }
+      // Corrupt copy or wrong factor for this copy; try the remaining copies.
     }
   }
 
   if (sawValidCopyAuthError) {
+    // Only reached after EVERY copy failed to unwrap. A matched copy wins over
+    // unmatched siblings so PRF drift on copy[0] is never misclassified as
+    // passkey_wrong_credential because of copy[1].
     const diagnostics: PasskeyErrorDiagnostics = {
       ...(factor.authFlags ? { auth_flags: factor.authFlags } : {}),
-      factor_match: sawAnyStoredCredentialId ? "unmatched" : "unknown",
+      factor_match: matchedAuthErrorIndex !== null ? "matched" : sawAnyStoredCredentialId ? "unmatched" : "unknown",
+      ...(matchedAuthErrorIndex !== null ? { copy_index: matchedAuthErrorIndex } : {}),
     }
     const code = diagnostics.factor_match === "unmatched"
       ? "passkey_wrong_credential"
@@ -908,12 +882,15 @@ export function passkeyPrfSalts(wrapMeta: string | WrapMeta): Uint8Array[] {
 }
 
 export function passkeyPrfSaltEntries(wrapMeta: string | WrapMeta): PasskeyPrfSalt[] {
-  return parseWrapMeta(wrapMeta)
-    .copies.filter((copy): copy is PasskeyPrfCopy => copy.kind === "passkey")
-    .map((copy) => ({
+  const entries: PasskeyPrfSalt[] = []
+  for (const copy of parseWrapMeta(wrapMeta).copies) {
+    if (!isWellSizedPasskeyCopy(copy)) continue
+    entries.push({
       prfSalt: base64ToBytes(copy.prf_salt),
       ...(copy.credential_id ? { credentialId: copy.credential_id } : {}),
-    }))
+    })
+  }
+  return entries
 }
 
 export function withWrapMetaMetadata(
