@@ -573,20 +573,20 @@ export async function buildPasskeyCopy(
   factor: PasskeyWrapFactor,
   options?: { forbiddenNonces?: BytesLike[] },
 ): Promise<PasskeyPrfCopy> {
-  const vmkBytes = toUint8Array(vmk, "VMK")
-  const forbidden = (options?.forbiddenNonces ?? []).map((n) => toUint8Array(n, "forbidden nonce"))
-  let nonce = randomBytes(NONCE_BYTES)
-  if (forbidden.some((old) => equalBytes(old, nonce))) {
-    nonce = randomBytes(NONCE_BYTES)
-  }
-  if (forbidden.some((old) => equalBytes(old, nonce))) {
-    vmkBytes.fill(0)
-    throw new Error("fresh passkey copy nonce collided with forbidden nonce")
-  }
+  let vmkBytes: Uint8Array | undefined
   let kek: Uint8Array | undefined
   let prfSalt: Uint8Array | undefined
   try {
+    vmkBytes = toUint8Array(vmk, "VMK")
     assertLength(vmkBytes, KEY_BYTES, "VMK")
+    const forbidden = (options?.forbiddenNonces ?? []).map((n) => toUint8Array(n, "forbidden nonce"))
+    let nonce = randomBytes(NONCE_BYTES)
+    if (forbidden.some((old) => equalBytes(old, nonce))) {
+      nonce = randomBytes(NONCE_BYTES)
+    }
+    if (forbidden.some((old) => equalBytes(old, nonce))) {
+      throw new Error("fresh passkey copy nonce collided with forbidden nonce")
+    }
     prfSalt = toUint8Array(factor.prfSalt, "passkey PRF salt")
     assertLength(prfSalt, PASSKEY_PRF_SALT_BYTES, "passkey PRF salt")
     kek = await derivePasskeyKek(factor.prfOutput, prfSalt)
@@ -602,7 +602,7 @@ export async function buildPasskeyCopy(
   } finally {
     kek?.fill(0)
     prfSalt?.fill(0)
-    vmkBytes.fill(0)
+    vmkBytes?.fill(0)
   }
 }
 
@@ -1078,10 +1078,12 @@ export async function rewrapProtectedDek(
   newVmk: BytesLike,
   context: ProtectedRecordContext,
 ): Promise<WrappedProtectedDek> {
-  const oldVmkBytes = toUint8Array(oldVmk, "old VMK")
-  const newVmkBytes = toUint8Array(newVmk, "new VMK")
+  let oldVmkBytes: Uint8Array | undefined
+  let newVmkBytes: Uint8Array | undefined
   let dek: Uint8Array | undefined
   try {
+    oldVmkBytes = toUint8Array(oldVmk, "old VMK")
+    newVmkBytes = toUint8Array(newVmk, "new VMK")
     assertLength(oldVmkBytes, KEY_BYTES, "old VMK")
     assertLength(newVmkBytes, KEY_BYTES, "new VMK")
     const oldDekNonce = base64ToBytes(sealed.dek_nonce)
@@ -1105,8 +1107,8 @@ export async function rewrapProtectedDek(
     }
   } finally {
     dek?.fill(0)
-    oldVmkBytes.fill(0)
-    newVmkBytes.fill(0)
+    oldVmkBytes?.fill(0)
+    newVmkBytes?.fill(0)
   }
 }
 

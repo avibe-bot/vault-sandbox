@@ -108,53 +108,26 @@ function readCborArg(bytes: Uint8Array, offset: number): { major: number; ai: nu
     if (hi > 0x1fffff) throw new Error("CBOR integer exceeds safe range")
     return { major, ai, arg: hi * 0x100000000 + lo, next: pos + 8 }
   }
-  if (ai === 31) return { major, ai, arg: -1, next: pos }
-  throw new Error("unsupported CBOR additional info")
+  throw new Error("indefinite-length or unsupported CBOR additional info")
 }
 
 function skipCborItem(bytes: Uint8Array, offset: number, depth: number): number {
   if (depth > MAX_CBOR_DEPTH) throw new Error("CBOR nesting exceeds bound")
-  const { major, ai, arg, next } = readCborArg(bytes, offset)
-  if (major === 0 || major === 1) {
-    if (ai === 31) throw new Error("invalid indefinite CBOR integer")
+  const { major, arg, next } = readCborArg(bytes, offset)
+  if (major === 0 || major === 1 || major === 7) {
     return next
   }
   if (major === 2 || major === 3) {
-    if (ai === 31) {
-      let pos = next
-      while (pos < bytes.length && bytes[pos] !== 0xff) {
-        const chunk = readCborArg(bytes, pos)
-        if (chunk.major !== major || chunk.ai === 31 || chunk.next + chunk.arg > bytes.length) {
-          throw new Error("invalid indefinite CBOR string")
-        }
-        pos = chunk.next + chunk.arg
-      }
-      if (pos >= bytes.length || bytes[pos] !== 0xff) throw new Error("unterminated indefinite CBOR string")
-      return pos + 1
-    }
     if (next + arg > bytes.length) throw new Error("truncated CBOR string")
     return next + arg
   }
   if (major === 4) {
     let pos = next
-    if (ai === 31) {
-      while (pos < bytes.length && bytes[pos] !== 0xff) pos = skipCborItem(bytes, pos, depth + 1)
-      if (pos >= bytes.length || bytes[pos] !== 0xff) throw new Error("unterminated indefinite CBOR array")
-      return pos + 1
-    }
     for (let i = 0; i < arg; i++) pos = skipCborItem(bytes, pos, depth + 1)
     return pos
   }
   if (major === 5) {
     let pos = next
-    if (ai === 31) {
-      while (pos < bytes.length && bytes[pos] !== 0xff) {
-        pos = skipCborItem(bytes, pos, depth + 1)
-        pos = skipCborItem(bytes, pos, depth + 1)
-      }
-      if (pos >= bytes.length || bytes[pos] !== 0xff) throw new Error("unterminated indefinite CBOR map")
-      return pos + 1
-    }
     for (let i = 0; i < arg; i++) {
       pos = skipCborItem(bytes, pos, depth + 1)
       pos = skipCborItem(bytes, pos, depth + 1)
@@ -162,18 +135,13 @@ function skipCborItem(bytes: Uint8Array, offset: number, depth: number): number 
     return pos
   }
   if (major === 6) {
-    if (ai === 31) throw new Error("invalid indefinite CBOR tag")
     return skipCborItem(bytes, next, depth + 1)
-  }
-  if (major === 7) {
-    if (ai === 31) throw new Error("unexpected CBOR break")
-    return next
   }
   throw new Error("invalid CBOR major type")
 }
 
 /**
- * Extract `authData` byte string from a WebAuthn CBOR `attestationObject`.
+ * Extract `authData` byte string from a WebAuthn definite-length CBOR `attestationObject`.
  */
 export function extractAuthDataFromAttestationObject(attestationObject: Uint8Array | ArrayBuffer | string): Uint8Array {
   const bytes =
@@ -184,24 +152,25 @@ export function extractAuthDataFromAttestationObject(attestationObject: Uint8Arr
     throw new Error("attestationObject length out of bounds")
   }
   const top = readCborArg(bytes, 0)
-  if (top.major !== 5) throw new Error("attestationObject must be a CBOR map")
+  if (top.major !== 5) throw new Error("attestationObject must be a definite-length CBOR map")
 
   let pos = top.next
   let authData: Uint8Array | undefined
-  const readPair = (): void => {
+  const seenKeys = new Set<string>()
+  for (let i = 0; i < top.arg; i++) {
     const keyHdr = readCborArg(bytes, pos)
-    let keyName: string | undefined
-    if (keyHdr.major === 3 && keyHdr.ai !== 31) {
-      if (keyHdr.next + keyHdr.arg > bytes.length) throw new Error("truncated CBOR map key")
-      keyName = utf8Decoder.decode(bytes.subarray(keyHdr.next, keyHdr.next + keyHdr.arg))
-      pos = keyHdr.next + keyHdr.arg
-    } else {
-      pos = skipCborItem(bytes, pos, 1)
+    if (keyHdr.major !== 3) {
+      throw new Error("attestationObject map key must be a UTF-8 text string")
     }
+    if (keyHdr.next + keyHdr.arg > bytes.length) throw new Error("truncated CBOR map key")
+    const keyName = utf8Decoder.decode(bytes.subarray(keyHdr.next, keyHdr.next + keyHdr.arg))
+    if (seenKeys.has(keyName)) throw new Error(`duplicate key in attestationObject: ${keyName}`)
+    seenKeys.add(keyName)
+    pos = keyHdr.next + keyHdr.arg
+
     if (keyName === "authData") {
-      if (authData !== undefined) throw new Error("duplicate authData in attestationObject")
       const valHdr = readCborArg(bytes, pos)
-      if (valHdr.major !== 2 || valHdr.ai === 31 || valHdr.next + valHdr.arg > bytes.length) {
+      if (valHdr.major !== 2 || valHdr.next + valHdr.arg > bytes.length) {
         throw new Error("attestationObject authData must be a definite byte string")
       }
       authData = bytes.slice(valHdr.next, valHdr.next + valHdr.arg)
@@ -209,14 +178,6 @@ export function extractAuthDataFromAttestationObject(attestationObject: Uint8Arr
     } else {
       pos = skipCborItem(bytes, pos, 1)
     }
-  }
-
-  if (top.ai === 31) {
-    while (pos < bytes.length && bytes[pos] !== 0xff) readPair()
-    if (pos >= bytes.length || bytes[pos] !== 0xff) throw new Error("unterminated attestationObject CBOR map")
-    pos += 1
-  } else {
-    for (let i = 0; i < top.arg; i++) readPair()
   }
   if (pos !== bytes.length) throw new Error("trailing bytes in attestationObject")
   if (!authData) throw new Error("attestationObject missing authData")

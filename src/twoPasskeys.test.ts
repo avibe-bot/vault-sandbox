@@ -1196,9 +1196,15 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       rotationId,
       serverNonce,
       vaultUserHandle: handle3,
-      authzRegistrationOptions: { webauthn: { user: { id: handle3 } } },
+      authzRegistrationOptions: {
+        webauthn: {
+          user: { id: handle3 },
+          excludeCredentials: [{ type: "public-key", id: cred0.credentialId }],
+        },
+      },
       records,
     })
+    assertReplacementPasskeyCreationAllowed(parsedCreate)
     expect(parsedCreate.records).toHaveLength(300)
 
     const openSpy = vi.spyOn(vault, "openProtected")
@@ -1297,5 +1303,268 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
         location,
       ),
     ).toThrow()
+  })
+
+  it("enforces excludeCredentials fail-closed across add, 2-key replace, and 1-key replace, and rejects existingProviderId: null downgrade on Tap 2", async () => {
+    const vmk = vault.newVmk()
+    const w1 = await make1KeyRoot(vmk, handle1)
+    const w2 = await make2KeyRoot(vmk, handle1)
+
+    // 1. mode="add": requires excludeCredentials = [cred0] strictly; accepts base64 & base64url; rejects omitted/empty/wrong/2-element
+    const addAuthCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId,
+      challengeId: "chg_excl_add",
+      nonce: b64(bytes(0x81, 32)),
+      expiresAt: new Date(Date.now() + 90_000).toISOString(),
+      rpId: location.hostname,
+      origin: location.origin,
+      vaultHost: "test-host",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [cred0],
+    }
+    signRotateContext(addAuthCtx)
+    await beginAuthorizedRotationSession({
+      context: addAuthCtx,
+      wrapMeta: w1,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(addAuthCtx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+
+    for (const badExclude of [
+      undefined,
+      [],
+      [{ type: "public-key", id: cred1.credentialId }],
+      [{ type: "public-key", id: cred0.credentialId }, { type: "public-key", id: cred1.credentialId }],
+      [{ type: "wrong", id: cred0.credentialId }],
+    ]) {
+      const badPayload = parsePasskeyRotateCreatePayload({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        authzRegistrationOptions: {
+          webauthn: { user: { id: handle2 }, ...(badExclude !== undefined ? { excludeCredentials: badExclude } : {}) },
+        },
+      })
+      expect(() => assertReplacementPasskeyCreationAllowed(badPayload)).toThrow(
+        expect.objectContaining({ code: "invalid_payload" }),
+      )
+    }
+
+    // Valid [cred0] in base64 and base64url passes
+    for (const goodId of [cred0.credentialId, url(cred0.credentialId)]) {
+      const okPayload = parsePasskeyRotateCreatePayload({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        authzRegistrationOptions: { webauthn: { user: { id: handle2 }, excludeCredentials: [{ type: "public-key", id: goodId }] } },
+      })
+      expect(() => assertReplacementPasskeyCreationAllowed(okPayload)).not.toThrow()
+    }
+
+    // existingProviderId: null downgrade on Tap 2 MUST be rejected (both before create AND in completeReplacementPasskeyCreation)
+    const downgradePayload = parsePasskeyRotateCreatePayload({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle2,
+      authzRegistrationOptions: { webauthn: { user: { id: handle2 }, excludeCredentials: [{ type: "public-key", id: cred0.credentialId }] } },
+      existingProviderId: null,
+    })
+    expect(() => assertReplacementPasskeyCreationAllowed(downgradePayload)).toThrow(/existingProviderId mismatch/)
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd" }),
+        existingProviderId: null,
+        prfOutput: new Uint8Array(prf1),
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_payload" })
+
+    // 2. 2-key mode="replace": requires excludeCredentials = [cred_surviving] ONLY (never cred_target or both!)
+    const rep2Ctx: PasskeyRotateAuthorizeContext = {
+      ...addAuthCtx,
+      mode: "replace",
+      challengeId: "chg_excl_rep2",
+      oldRootSha256: rootWrapMetaSha256(w2),
+      factors: [cred1], // surviving=cred1, target=cred0
+    }
+    signRotateContext(rep2Ctx)
+    await beginAuthorizedRotationSession({
+      context: rep2Ctx,
+      wrapMeta: w2,
+      existingProviderId: "apple_passwords",
+      assertion: makeRotateAssertion(rep2Ctx, cred1.credentialId, handle1),
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: sharedSalt,
+    })
+    for (const badExclude of [
+      undefined,
+      [],
+      [{ type: "public-key", id: cred0.credentialId }], // cred_target MUST be rejected!
+      [{ type: "public-key", id: cred1.credentialId }, { type: "public-key", id: cred0.credentialId }],
+    ]) {
+      const p = parsePasskeyRotateCreatePayload({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle3,
+        authzRegistrationOptions: {
+          webauthn: { user: { id: handle3 }, ...(badExclude !== undefined ? { excludeCredentials: badExclude } : {}) },
+        },
+        records: [],
+      })
+      expect(() => assertReplacementPasskeyCreationAllowed(p)).toThrow(expect.objectContaining({ code: "invalid_payload" }))
+    }
+    const okRep2 = parsePasskeyRotateCreatePayload({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle3,
+      authzRegistrationOptions: { webauthn: { user: { id: handle3 }, excludeCredentials: [{ type: "public-key", id: cred1.credentialId }] } },
+      records: [],
+    })
+    expect(() => assertReplacementPasskeyCreationAllowed(okRep2)).not.toThrow()
+    cancelPasskeyRotateSession()
+
+    // 3. 1-key mode="replace": requires excludeCredentials to be undefined or [] (rejects non-empty)
+    const rep1Ctx: PasskeyRotateAuthorizeContext = {
+      ...addAuthCtx,
+      mode: "replace",
+      challengeId: "chg_excl_rep1",
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [cred0],
+    }
+    signRotateContext(rep1Ctx)
+    await beginAuthorizedRotationSession({
+      context: rep1Ctx,
+      wrapMeta: w1,
+      assertion: makeRotateAssertion(rep1Ctx, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    for (const okExclude of [undefined, []]) {
+      const p = parsePasskeyRotateCreatePayload({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        authzRegistrationOptions: {
+          webauthn: { user: { id: handle2 }, ...(okExclude !== undefined ? { excludeCredentials: okExclude } : {}) },
+        },
+        records: [],
+      })
+      expect(() => assertReplacementPasskeyCreationAllowed(p)).not.toThrow()
+    }
+    const badRep1 = parsePasskeyRotateCreatePayload({
+      rotationId,
+      serverNonce,
+      vaultUserHandle: handle2,
+      authzRegistrationOptions: { webauthn: { user: { id: handle2 }, excludeCredentials: [{ type: "public-key", id: cred0.credentialId }] } },
+      records: [],
+    })
+    expect(() => assertReplacementPasskeyCreationAllowed(badRep1)).toThrow(expect.objectContaining({ code: "invalid_payload" }))
+  })
+
+  it("rejects indefinite-length CBOR, non-text/duplicate top-level map keys, trailing bytes, excessive depth, and short authData (< 53B)", async () => {
+    const validAuthData = new Uint8Array(55)
+    validAuthData.set(sha(location.hostname), 0)
+    validAuthData[32] = 0x5d // UP|UV|BE|BS|AT
+    const encT = (s: string) => Uint8Array.from([0x60 | s.length, ...utf8.encode(s)])
+    const encB = (b: Uint8Array) => Uint8Array.from([0x58, b.length, ...b])
+    const concat = (...parts: Uint8Array[]) => {
+      const out = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0))
+      let off = 0
+      for (const p of parts) { out.set(p, off); off += p.length }
+      return out
+    }
+
+    // 1. Indefinite-length top-level map (0xbf ... 0xff)
+    const indefMap = concat(Uint8Array.from([0xbf]), encT("authData"), encB(validAuthData), Uint8Array.from([0xff]))
+    expect(() => extractAaguidFromAttestationObject(indefMap)).toThrow(/indefinite-length/)
+
+    // 2. Indefinite-length text string value (0x7f 0x64 "none" 0xff)
+    const indefText = concat(
+      Uint8Array.from([0xa2]),
+      encT("fmt"), Uint8Array.from([0x7f]), encT("none"), Uint8Array.from([0xff]),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(indefText)).toThrow(/indefinite-length/)
+
+    // 3. Indefinite-length byte string value (0x5f ... 0xff)
+    const indefBytes = concat(
+      Uint8Array.from([0xa1]),
+      encT("authData"), Uint8Array.from([0x5f]), encB(validAuthData), Uint8Array.from([0xff]),
+    )
+    expect(() => extractAaguidFromAttestationObject(indefBytes)).toThrow(/indefinite-length/)
+
+    // 4. Indefinite-length map key
+    const indefKey = concat(
+      Uint8Array.from([0xa1]),
+      Uint8Array.from([0x7f]), encT("authData"), Uint8Array.from([0xff]),
+      encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(indefKey)).toThrow(/indefinite-length/)
+
+    // 5. Non-text top-level map key (integer 1)
+    const nonTextKey = concat(
+      Uint8Array.from([0xa2]),
+      Uint8Array.from([0x01, 0x02]),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(nonTextKey)).toThrow(/UTF-8 text string/)
+
+    // 6. Duplicate top-level key "fmt"
+    const dupFmt = concat(
+      Uint8Array.from([0xa3]),
+      encT("fmt"), encT("none"),
+      encT("fmt"), encT("packed"),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(dupFmt)).toThrow(/duplicate key/)
+
+    // 7. Duplicate top-level key "authData"
+    const dupAuthData = concat(
+      Uint8Array.from([0xa2]),
+      encT("authData"), encB(validAuthData),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(dupAuthData)).toThrow(/duplicate key/)
+
+    // 8. Trailing bytes after valid CBOR map
+    const trailing = concat(buildCborAttestationObject({ aaguidHex: ZERO_AAGUID }), Uint8Array.from([0x00]))
+    expect(() => extractAaguidFromAttestationObject(trailing)).toThrow(/trailing bytes/)
+
+    // 9. Nesting depth > 16 inside attStmt
+    const deepNested = concat(
+      Uint8Array.from([0xa2]),
+      encT("attStmt"),
+      new Uint8Array(18).fill(0x81), // 18 nested 1-element arrays
+      Uint8Array.from([0x00]),
+      encT("authData"), encB(validAuthData),
+    )
+    expect(() => extractAaguidFromAttestationObject(deepNested)).toThrow(/nesting exceeds bound/)
+
+    // 10. authData shorter than 53 bytes with AT flag set (52 bytes)
+    const shortAuth = new Uint8Array(52)
+    shortAuth.set(sha(location.hostname), 0)
+    shortAuth[32] = 0x5d
+    const shortAtt = concat(Uint8Array.from([0xa1]), encT("authData"), encB(shortAuth))
+    expect(() => extractAaguidFromAttestationObject(shortAtt)).toThrow(/truncated/)
+
+    // 11. buildPasskeyCopy and rewrapProtectedDek reject invalid inputs cleanly after try/finally wipe refactor
+    const vmk = vault.newVmk()
+    await expect(
+      vault.buildPasskeyCopy(vmk, { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt }, { forbiddenNonces: [null as unknown as Uint8Array] }),
+    ).rejects.toThrow(/must be bytes/)
+    await expect(
+      vault.rewrapProtectedDek({ dek_nonce: b64(bytes(1, 12)), wrapped_dek: b64(bytes(2, 48)) }, vmk, null as unknown as Uint8Array, { name: "A", kind: "static" }),
+    ).rejects.toThrow(/must be bytes/)
   })
 })

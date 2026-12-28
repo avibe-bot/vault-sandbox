@@ -888,6 +888,18 @@ function distinctHandle(session: RotationSession, handle: string): void {
   }
 }
 
+function decodeDescriptorCredentialId(value: unknown): Uint8Array {
+  const encoded = text(value, 1368, /^[A-Za-z0-9+/_-]+={0,2}$/)
+  if (/[+/]/.test(encoded) && /[-_]/.test(encoded)) invalid("mixed excludeCredentials id alphabets")
+  const bytes = base64ToBytes(encoded)
+  const standard = encoded.replace(/-/g, "+").replace(/_/g, "/")
+  const canonical = bytesToBase64(bytes)
+  if (!bytes.length || bytes.length > 1023 || (standard !== canonical && standard !== canonical.replace(/=+$/, ""))) {
+    invalid("invalid excludeCredentials id encoding")
+  }
+  return bytes
+}
+
 /** Call before credentials.create: supplied WebAuthn user.id overrides the root scope. */
 export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCreatePayload, now?: number): void {
   const session = authorized(payload.rotationId, now)
@@ -899,6 +911,13 @@ export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCr
   if (session.mode !== "replace" && payload.records !== undefined) {
     invalid("records are only accepted in replace mode")
   }
+  if (
+    session.existingProviderId !== null &&
+    payload.existingProviderId !== undefined &&
+    payload.existingProviderId !== session.existingProviderId
+  ) {
+    invalid("existingProviderId mismatch between authorize and create")
+  }
   const retainsVaultUserHandle = session.mode === "add" || (session.mode === "replace" && session.oldCopies.length === 2)
   if (!retainsVaultUserHandle) {
     distinctHandle(session, payload.vaultUserHandle)
@@ -908,6 +927,26 @@ export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCr
   const options = payload.authzRegistrationOptions
   const webauthn = Object.hasOwn(options, "webauthn") ? object(options.webauthn) : options
   distinctHandle(session, text(object(webauthn.user).id, 88))
+  if (session.mode === "add" || (session.mode === "replace" && session.oldCopies.length === 2)) {
+    const exclude = webauthn.excludeCredentials
+    if (!Array.isArray(exclude) || exclude.length !== 1) {
+      invalid("excludeCredentials must contain strictly the single surviving/existing credential")
+    }
+    const entry = object(exclude[0])
+    if (entry.type !== "public-key") {
+      invalid("excludeCredentials entry must have type public-key")
+    }
+    const excludedBytes = checked(() => decodeDescriptorCredentialId(entry.id))
+    const expectedBytes = base64ToBytes(session.oldCredentialId)
+    if (!equalBytes(excludedBytes, expectedBytes)) {
+      invalid("excludeCredentials id must match the surviving/existing credential")
+    }
+  } else if (session.mode === "replace" && session.oldCopies.length === 1) {
+    const exclude = webauthn.excludeCredentials
+    if (exclude !== undefined && (!Array.isArray(exclude) || exclude.length !== 0)) {
+      invalid("1-key replace must not exclude existing credentials")
+    }
+  }
 }
 
 /** Tap 1. The caller owns the original WebAuthn PRF buffer and must wipe it too. */
@@ -1071,16 +1110,14 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       invalid("replacement credential matches an existing credential")
     }
 
-    const effectiveExistingProviderId =
-      input.existingProviderId !== undefined ? input.existingProviderId : session.existingProviderId
     if (
-      input.existingProviderId !== undefined &&
       session.existingProviderId !== null &&
-      input.existingProviderId !== null &&
+      input.existingProviderId !== undefined &&
       input.existingProviderId !== session.existingProviderId
     ) {
       invalid("existingProviderId mismatch between authorize and create")
     }
+    const effectiveExistingProviderId = input.existingProviderId ?? session.existingProviderId
 
     // --- Path A: Legacy 1-key rotation (mode === undefined) ---
     if (session.mode === undefined) {
