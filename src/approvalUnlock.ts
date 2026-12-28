@@ -10,6 +10,7 @@ export type ApprovalUnlockResult = {
   expiresAt: number
   copyIndex: number
   credentialId?: string
+  otherCopyCorrupt: boolean
 }
 
 export type ApprovalUnlockAssertion = {
@@ -121,6 +122,7 @@ export async function unlockVmkFromPasskeyPrfAssertion(input: {
       expiresAt: unlocked.expiresAt,
       copyIndex: match.copyIndex,
       ...(match.credentialId ? { credentialId: match.credentialId } : {}),
+      otherCopyCorrupt: match.otherCopyCorrupt,
     }
   } finally {
     input.assertion.prfOutput.fill(0)

@@ -1166,6 +1166,12 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       return { rotationId, newWrapMeta, tag1 }
     }
 
+    // Explicit mode ("add" | "replace") MUST supply createdRegistration so
+    // AAGUID / provider-independence checks can never be skipped.
+    if (!input.createdRegistration) {
+      throw new RpcError("authorization_result_invalid", "createdRegistration is required for explicit passkey rotation")
+    }
+
     // --- Path B: Mode "add" (1 -> 2, VMK unchanged) ---
     if (session.mode === "add") {
       if (input.records !== undefined) invalid("add mode does not accept records")
@@ -1178,14 +1184,11 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       if (equalBytes(prfOutput, session.authorizingPrfOutput)) {
         throw new RpcError("passkey_same_store", "second passkey returned identical PRF output")
       }
-      let provider: PasskeyProviderClassification | undefined
-      if (input.createdRegistration) {
-        provider = assertIndependentPasskeyStore(
-          effectiveExistingProviderId,
-          inspectBoundRegistration(input.createdRegistration, credentialId),
-          { allowLegacyAppleConfirm: input.allowLegacyAppleConfirm === true },
-        )
-      }
+      const provider = assertIndependentPasskeyStore(
+        effectiveExistingProviderId,
+        inspectBoundRegistration(input.createdRegistration, credentialId),
+        { allowLegacyAppleConfirm: input.allowLegacyAppleConfirm === true },
+      )
       const copy0 = { ...session.oldCopies[0] }
       const copy0Nonce = base64ToBytes(copy0.nonce)
       const copy1 = await buildPasskeyCopy(
@@ -1252,7 +1255,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
     if (equalBytes(vmkNew, oldVmk)) invalid("fresh VMK collided with old VMK")
 
     const isTwoKey = session.oldCopies.length === 2
-    let provider: PasskeyProviderClassification | undefined
+    let provider: PasskeyProviderClassification
     let base: string
     let nextVaultUserHandle: string
 
@@ -1266,13 +1269,11 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       if (equalBytes(prfOutput, session.authorizingPrfOutput)) {
         throw new RpcError("passkey_same_store", "replacement passkey returned identical PRF output to surviving passkey")
       }
-      if (input.createdRegistration) {
-        provider = assertIndependentPasskeyStore(
-          effectiveExistingProviderId,
-          inspectBoundRegistration(input.createdRegistration, credentialId),
-          { allowLegacyAppleConfirm: input.allowLegacyAppleConfirm === true },
-        )
-      }
+      provider = assertIndependentPasskeyStore(
+        effectiveExistingProviderId,
+        inspectBoundRegistration(input.createdRegistration, credentialId),
+        { allowLegacyAppleConfirm: input.allowLegacyAppleConfirm === true },
+      )
       const oldSurvivingNonce = base64ToBytes(session.authorizingCopyNonce)
       const copySurvivingNew = await buildPasskeyCopy(
         vmkNew,
@@ -1304,9 +1305,7 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       if (prfSalt.length !== 32 || equalBytes(prfSalt, oldSalt)) {
         invalid("1-key replace requires a fresh 32-byte prf_salt")
       }
-      if (input.createdRegistration) {
-        provider = inspectBoundRegistration(input.createdRegistration, credentialId)
-      }
+      provider = inspectBoundRegistration(input.createdRegistration, credentialId)
       base = await buildWrapMeta(vmkNew, [{ kind: "passkey", prfOutput, prfSalt, credentialId }])
       assertCurrent(session, now)
       nextVaultUserHandle = vaultUserHandle

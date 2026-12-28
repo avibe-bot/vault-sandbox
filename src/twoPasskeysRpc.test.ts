@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto"
 import { ed25519 } from "@noble/curves/ed25519.js"
-import { hexToBytes } from "@noble/curves/utils.js"
+import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { stableJson } from "./operationContext"
+import { base58Encode } from "./solana/base58"
 import {
   PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
   PASSKEY_ROTATE_VERIFY_PURPOSE,
@@ -16,6 +17,16 @@ import {
 } from "./passkeyRotate"
 import { BUILD, CHANNEL, VERSION } from "./rpc"
 import { STANDARD_REVEAL_PURPOSE, standardRevealChallenge, type StandardRevealContext } from "./standardReveal"
+import {
+  STANDARD_UPGRADE_PURPOSE,
+  standardUpgradeChallenge,
+  type StandardUpgradeContext,
+} from "./standardUpgrade"
+import {
+  STANDARD_UPGRADE_KEY_PURPOSE,
+  standardUpgradeKeyChallenge,
+  type StandardUpgradeKeyContext,
+} from "./standardUpgradeKey"
 import { installCardDocument } from "./testDom"
 import * as vault from "./vaultCrypto"
 import { resetVaultSessionForTests } from "./vaultLifecycle"
@@ -269,7 +280,7 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     const resA = await unlockA
     expect(resA).toMatchObject({
       ok: true,
-      result: { state: "unlocked", copyIndex: 0, credentialId: cred1Id },
+      result: { state: "unlocked", copyIndex: 0, credentialId: cred1Id, otherCopyCorrupt: false },
     })
 
     // Seal a secret in Context A
@@ -318,7 +329,7 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     const resB = await unlockB
     expect(resB).toMatchObject({
       ok: true,
-      result: { state: "unlocked", copyIndex: 1, credentialId: cred2Id },
+      result: { state: "unlocked", copyIndex: 1, credentialId: cred2Id, otherCopyCorrupt: false },
     })
 
     // Confirm Context B unlocked the exact same VMK by decrypting Context A's sealed envelope
@@ -928,5 +939,207 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     }, winVer)
     rtCold.preopenWindow(winVer)
     expect(await verPromise).toMatchObject({ ok: true, result: { tag2: tag1 } })
+  })
+
+  it("unlocks resiliently through RPC across all 5 sibling corruption modes with otherCopyCorrupt=true, and handles 1-of-2 vs 0-of-2 authorized factors on both standardUpgrade and standardUpgradeKey", async () => {
+    const vmk = vault.newVmk()
+    const sharedSalt = bytes(0x4a, 32)
+    const otherSalt = bytes(0x5b, 32)
+    const prf0 = bytes(0x61, 32)
+    const prf1 = bytes(0x72, 32)
+    const cred0Raw = bytes(0xa1, 16)
+    const cred1Raw = bytes(0xb2, 16)
+    const cred2Raw = bytes(0xc3, 16)
+    const cred0Id = b64(cred0Raw)
+    const cred1Id = b64(cred1Raw)
+    const cred2Id = b64(cred2Raw)
+
+    const valid2 = JSON.parse(
+      vault.withWrapMetaMetadata(
+        await vault.buildWrapMeta(vmk, [
+          { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0Id },
+          { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1Id },
+        ]),
+        { rpId: "sandbox.avibe.bot", vaultUserHandle: b64(bytes(0x11, 32)) },
+      ),
+    )
+
+    // 1. All 5 corruption modes on sibling copy[1] -> unlock RPC succeeds with copy 0 + otherCopyCorrupt=true
+    const rtUnlock = await bootSandboxContext()
+    rtUnlock.setGetHandler(async () => ({
+      rawId: cred0Raw.buffer,
+      response: { authenticatorData: authDataWithFlags(0x1d) },
+      getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(prf0).buffer } } }),
+    }))
+    const corruptCopies: Array<Record<string, unknown>> = [
+      { ...valid2.copies[1], nonce: b64(bytes(0x01, 4)) }, // short nonce
+      (({ nonce: _n, ...rest }) => rest)(valid2.copies[1]), // missing nonce
+      { ...valid2.copies[1], prf_salt: b64(otherSalt) }, // mismatched prf_salt
+      { ...valid2.copies[1], nonce: valid2.copies[0].nonce }, // duplicate nonce
+      { ...valid2.copies[1], credential_id: "" }, // empty credential_id
+    ]
+    for (const badCopy1 of corruptCopies) {
+      const corruptWrapMeta = JSON.stringify({ ...valid2, copies: [valid2.copies[0], badCopy1] })
+      const p = rtUnlock.rpc("unlock", { wrapMeta: corruptWrapMeta })
+      await rtUnlock.clickContinue()
+      expect(await p).toMatchObject({
+        ok: true,
+        result: { state: "unlocked", copyIndex: 0, credentialId: cred0Id, otherCopyCorrupt: true },
+      })
+      expect((await rtUnlock.rpc("lock", {})).ok).toBe(true)
+    }
+
+    // 2. Standard upgrade (both authorizeStandardUpgrade & authorizeStandardUpgradeKey) with 2-copy root:
+    //    - 1-of-2 factors authorized -> succeeds using ONLY that authorized factor
+    //    - 0-of-2 factors authorized -> refuses with upgrade_factor_mismatch
+    //    - 2-of-2 factors authorized -> succeeds passing both credentialIds
+    const wrap2 = JSON.stringify(valid2)
+    const makeAssertion = (challenge: Uint8Array, credId: string): SerializedCredential => {
+      const auth = new Uint8Array(37)
+      auth.set(sha("sandbox.avibe.bot"), 0)
+      auth[32] = 0x05
+      return {
+        id: url(credId),
+        rawId: credId,
+        type: "public-key",
+        response: {
+          clientDataJSON: b64(
+            utf8.encode(
+              JSON.stringify({
+                type: "webauthn.get",
+                origin: SANDBOX_ORIGIN,
+                challenge: Buffer.from(challenge).toString("base64url"),
+              }),
+            ),
+          ),
+          authenticatorData: b64(auth),
+          signature: b64(bytes(0x55, 64)),
+          userHandle: null,
+        },
+      }
+    }
+
+    const rtUpgrade = await bootSandboxContext()
+    type SeenPrfUnlock = { credentialId: string; credentialIds?: string[]; prfSalt: string }
+    const seenPrfUnlockBox: { current: SeenPrfUnlock | undefined } = { current: undefined }
+    const getSeenPrfUnlock = (): SeenPrfUnlock | undefined => seenPrfUnlockBox.current
+    rtUpgrade.setPopupHandler((popup, req) => {
+      if (req.kind === "standard-upgrade" || req.kind === "standard-upgrade-key") {
+        seenPrfUnlockBox.current = req.prfUnlock as SeenPrfUnlock | undefined
+        const ch =
+          req.kind === "standard-upgrade"
+            ? standardUpgradeChallenge(req.context as StandardUpgradeContext)
+            : standardUpgradeKeyChallenge(req.context as StandardUpgradeKeyContext)
+        const credId = seenPrfUnlockBox.current!.credentialId
+        const prf = credId === cred1Id ? prf1 : prf0
+        rtUpgrade.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: {
+            kind: "standard-upgrade-unlock",
+            assertion: makeAssertion(ch, credId),
+            prfOutput: b64(prf),
+            prfSalt: b64(sharedSalt),
+          },
+        })
+      }
+    })
+
+    // 2a. authorizeStandardUpgrade: 1-of-2 present (only cred1), 0-of-2 present (only cred2), 2-of-2 present,
+    //     plus corrupt duplicate-credential_id sibling deduplicated cleanly!
+    const dupCredWrap2 = JSON.stringify({
+      ...valid2,
+      copies: [valid2.copies[0], { ...valid2.copies[1], credential_id: cred0Id }],
+    })
+    for (const [label, rootMeta, factors, expectOk, expectedCredId, expectedIds] of [
+      ["1-of-2", wrap2, [{ factorId: "f1", credentialId: cred1Id }], true, cred1Id, undefined],
+      ["0-of-2", wrap2, [{ factorId: "f2", credentialId: cred2Id }], false, undefined, undefined],
+      ["2-of-2", wrap2, [{ factorId: "f0", credentialId: cred0Id }, { factorId: "f1", credentialId: cred1Id }], true, cred0Id, [cred0Id, cred1Id]],
+      ["dup-cred", dupCredWrap2, [{ factorId: "f0", credentialId: cred0Id }], true, cred0Id, undefined],
+    ] as const) {
+      expect((await rtUpgrade.rpc("lock", {})).ok).toBe(true)
+      seenPrfUnlockBox.current = undefined
+      const begun = await rtUpgrade.rpc("beginStandardUpgrade", {})
+      expect(begun.ok).toBe(true)
+      const { upgradeSessionId, recipientPublicKeySha256 } = begun.result as {
+        upgradeSessionId: string
+        recipientPublicKeySha256: string
+      }
+      const ctx: StandardUpgradeContext = {
+        v: 1,
+        purpose: STANDARD_UPGRADE_PURPOSE,
+        challengeId: `chg_su_${label.replace(/\W+/g, "_")}`,
+        nonce: b64(bytes(0x33, 32)),
+        expiresAt: new Date(Date.now() + 90_000).toISOString(),
+        rpId: "sandbox.avibe.bot",
+        origin: SANDBOX_ORIGIN,
+        target: { secretId: "sec_su", name: "API_TOKEN", fields: ["value"] },
+        recipientPublicKeySha256,
+        factors: [...factors],
+      }
+      const winId = `preopen_su_${label.replace(/\W+/g, "_")}_123456`
+      const authPromise = rtUpgrade.rpc("authorizeStandardUpgrade", { upgradeSessionId, context: ctx, wrapMeta: rootMeta }, winId)
+      if (expectOk) rtUpgrade.preopenWindow(winId)
+      const reply = await authPromise
+      if (expectOk) {
+        expect(reply.ok).toBe(true)
+        expect(getSeenPrfUnlock()?.credentialId).toBe(expectedCredId)
+        expect(getSeenPrfUnlock()?.credentialIds).toEqual(expectedIds)
+      } else {
+        expect(reply.ok).toBe(false)
+        expect(reply.error?.code).toBe("upgrade_factor_mismatch")
+      }
+    }
+
+    // 2b. authorizeStandardUpgradeKey: 1-of-2, 0-of-2, 2-of-2, and duplicate-credential_id corrupt sibling
+    const edPubBytes = ed25519.getPublicKey(bytes(0x41, 32))
+    const edPubHex = bytesToHex(edPubBytes)
+    const solAddress = base58Encode(edPubBytes)
+    for (const [label, rootMeta, factors, expectOk, expectedCredId, expectedIds] of [
+      ["1-of-2", wrap2, [{ factorId: "f1", credentialId: cred1Id }], true, cred1Id, undefined],
+      ["0-of-2", wrap2, [{ factorId: "f2", credentialId: cred2Id }], false, undefined, undefined],
+      ["2-of-2", wrap2, [{ factorId: "f0", credentialId: cred0Id }, { factorId: "f1", credentialId: cred1Id }], true, cred0Id, [cred0Id, cred1Id]],
+      ["dup-cred", dupCredWrap2, [{ factorId: "f0", credentialId: cred0Id }], true, cred0Id, undefined],
+    ] as const) {
+      expect((await rtUpgrade.rpc("lock", {})).ok).toBe(true)
+      seenPrfUnlockBox.current = undefined
+      const begun = await rtUpgrade.rpc("beginStandardUpgradeKey", {})
+      expect(begun.ok).toBe(true)
+      const { upgradeSessionId, recipientPublicKeySha256 } = begun.result as {
+        upgradeSessionId: string
+        recipientPublicKeySha256: string
+      }
+      const ctx: StandardUpgradeKeyContext = {
+        v: 1,
+        purpose: STANDARD_UPGRADE_KEY_PURPOSE,
+        challengeId: `chg_suk_${label.replace(/\W+/g, "_")}`,
+        nonce: b64(bytes(0x34, 32)),
+        expiresAt: new Date(Date.now() + 90_000).toISOString(),
+        rpId: "sandbox.avibe.bot",
+        origin: SANDBOX_ORIGIN,
+        target: {
+          secretId: "sec_suk",
+          name: "SOL_SIGNER",
+          mode: "keypair-ed25519",
+          expectedPublicKey: edPubHex,
+          addresses: { solana: solAddress },
+        },
+        recipientPublicKeySha256,
+        factors: [...factors],
+      }
+      const winId = `preopen_suk_${label.replace(/\W+/g, "_")}_123456`
+      const authPromise = rtUpgrade.rpc("authorizeStandardUpgradeKey", { upgradeSessionId, context: ctx, wrapMeta: rootMeta }, winId)
+      if (expectOk) rtUpgrade.preopenWindow(winId)
+      const reply = await authPromise
+      if (expectOk) {
+        expect(reply.ok).toBe(true)
+        expect(getSeenPrfUnlock()?.credentialId).toBe(expectedCredId)
+        expect(getSeenPrfUnlock()?.credentialIds).toEqual(expectedIds)
+      } else {
+        expect(reply.ok).toBe(false)
+        expect(reply.error?.code).toBe("upgrade_factor_mismatch")
+      }
+    }
   })
 })

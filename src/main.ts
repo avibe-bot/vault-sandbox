@@ -1,3 +1,4 @@
+import { equalBytes } from "@noble/curves/utils.js"
 import "./style.css"
 import { ceremonyParameters, ceremonyUrl, requireReleaseReady, sameBuild } from "./releaseNavigation"
 import {
@@ -2445,6 +2446,38 @@ async function handleBeginStandardUpgrade() {
   }
 }
 
+function selectStandardUpgradePrfUnlock(
+  wrapMeta: string,
+  factors: ReadonlyArray<{ credentialId: string }>,
+): StandardUpgradePrfUnlock {
+  const entries = passkeyPrfSaltEntries(wrapMeta)
+  if (entries.length === 0) throw new Error("passkey-not-configured")
+  const matchedEntries = entries.filter(
+    (entry): entry is typeof entry & { credentialId: string } =>
+      typeof entry.credentialId === "string" &&
+      factors.some((factor) => factor.credentialId === entry.credentialId),
+  )
+  if (matchedEntries.length === 0) {
+    throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
+  }
+  const selectedSalt = matchedEntries[0].prfSalt
+  const sameSaltMatched = matchedEntries.filter((entry) => equalBytes(entry.prfSalt, selectedSalt))
+  const seenCredBytes: Uint8Array[] = []
+  const credentialIds: string[] = []
+  for (const entry of sameSaltMatched) {
+    const credBytes = base64ToBytes(entry.credentialId)
+    if (seenCredBytes.some((seen) => equalBytes(seen, credBytes))) continue
+    seenCredBytes.push(credBytes)
+    credentialIds.push(entry.credentialId)
+    if (credentialIds.length === 2) break
+  }
+  return {
+    credentialId: credentialIds[0],
+    ...(credentialIds.length > 1 ? { credentialIds } : {}),
+    prfSalt: bytesToBase64(selectedSalt),
+  }
+}
+
 async function requestStandardUpgradeAuthorization(
   upgradeSessionId: string,
   context: StandardUpgradeContext,
@@ -2456,20 +2489,7 @@ async function requestStandardUpgradeAuthorization(
   const unlockedForRoot = isVaultUnlockedForRoot(wrapMeta)
   let prfUnlock: StandardUpgradePrfUnlock | undefined
   if (!unlockedForRoot) {
-    const entries = passkeyPrfSaltEntries(wrapMeta)
-    if (entries.length === 0) throw new Error("passkey-not-configured")
-    if (entries.length > 2) throw new Error("passkey-multiple-not-supported")
-    const credentialIds = entries.map((entry) => {
-      if (!entry.credentialId || !context.factors.some((factor) => factor.credentialId === entry.credentialId)) {
-        throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
-      }
-      return entry.credentialId
-    })
-    prfUnlock = {
-      credentialId: credentialIds[0],
-      ...(credentialIds.length > 1 ? { credentialIds } : {}),
-      prfSalt: bytesToBase64(entries[0].prfSalt),
-    }
+    prfUnlock = selectStandardUpgradePrfUnlock(wrapMeta, context.factors)
   }
 
   let assertion: SerializedCredential | undefined
@@ -2631,20 +2651,7 @@ async function requestStandardUpgradeKeyAuthorization(
   const unlockedForRoot = isVaultUnlockedForRoot(wrapMeta)
   let prfUnlock: StandardUpgradeKeyPrfUnlock | undefined
   if (!unlockedForRoot) {
-    const entries = passkeyPrfSaltEntries(wrapMeta)
-    if (entries.length === 0) throw new Error("passkey-not-configured")
-    if (entries.length > 2) throw new Error("passkey-multiple-not-supported")
-    const credentialIds = entries.map((entry) => {
-      if (!entry.credentialId || !context.factors.some((factor) => factor.credentialId === entry.credentialId)) {
-        throw new RpcError("upgrade_factor_mismatch", "vault PRF passkey is not in the authorized factor set")
-      }
-      return entry.credentialId
-    })
-    prfUnlock = {
-      credentialId: credentialIds[0],
-      ...(credentialIds.length > 1 ? { credentialIds } : {}),
-      prfSalt: bytesToBase64(entries[0].prfSalt),
-    }
+    prfUnlock = selectStandardUpgradePrfUnlock(wrapMeta, context.factors)
   }
 
   let assertion: SerializedCredential | undefined

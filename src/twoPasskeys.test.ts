@@ -209,25 +209,25 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe("2-copy unwrapVmk, unwrapVmkWithMatch, and shared prf_salt invariants", () => {
-  it("decrypts ONLY the matched copy on 2-copy root: PRF drift on copy[0] never becomes passkey_wrong_credential and cross-copy PRF fails closed", async () => {
+describe("2-copy unwrapVmk, unwrapVmkWithMatch, read resilience, and shared prf_salt invariants", () => {
+  it("tries matched copy first then all other copies (swapped labels open cleanly), and classifies errors by matched copy only when every copy fails", async () => {
     const vmk = vault.newVmk()
     const wrapMeta = await vault.buildWrapMeta(vmk, [
       { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
       { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId },
     ])
 
-    // 1. unwrapVmkWithMatch identifies exact copy index and credentialId for both keys
+    // 1. unwrapVmkWithMatch identifies exact copy index, credentialId, and otherCopyCorrupt=false for both keys
     const m0 = await vault.unwrapVmkWithMatch(wrapMeta, {
       kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId, uv: true,
     })
-    expect(m0).toEqual({ vmk, copyIndex: 0, credentialId: cred0.credentialId })
+    expect(m0).toEqual({ vmk, copyIndex: 0, credentialId: cred0.credentialId, otherCopyCorrupt: false })
     const m1 = await vault.unwrapVmkWithMatch(wrapMeta, {
       kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId, uv: true,
     })
-    expect(m1).toEqual({ vmk, copyIndex: 1, credentialId: cred1.credentialId })
+    expect(m1).toEqual({ vmk, copyIndex: 1, credentialId: cred1.credentialId, otherCopyCorrupt: false })
 
-    // 2. PRF drift on copy[0] -> passkey_prf_mismatch (copy_index: 0), NEVER passkey_wrong_credential!
+    // 2. PRF drift on copy[0] (fits NO copy) -> passkey_prf_mismatch (copy_index: 0), NEVER passkey_wrong_credential!
     const authFlags = { up: true, uv: true, be: true, bs: true }
     await expect(
       vault.unwrapVmk(wrapMeta, {
@@ -238,17 +238,31 @@ describe("2-copy unwrapVmk, unwrapVmkWithMatch, and shared prf_salt invariants",
       diagnostics: { auth_flags: authFlags, factor_match: "matched", copy_index: 0 },
     })
 
-    // 3. Adversarial cross-copy attempt: cred0 paired with prf1 must NOT fall through to copy[1]
-    await expect(
-      vault.unwrapVmk(wrapMeta, {
-        kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred0.credentialId, authFlags,
-      }),
-    ).rejects.toMatchObject({
-      code: "passkey_prf_mismatch",
-      diagnostics: { auth_flags: authFlags, factor_match: "matched", copy_index: 0 },
+    // 3. Key tried first, checks only name the error: a key that cryptographically fits copy[1]
+    //    (e.g. swapped credential_id labels) MUST open cleanly via AES-GCM tag verification!
+    const crossFit = await vault.unwrapVmkWithMatch(wrapMeta, {
+      kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred0.credentialId, authFlags,
     })
+    expect(crossFit).toEqual({ vmk, copyIndex: 1, credentialId: cred1.credentialId, otherCopyCorrupt: false })
 
-    // 4. UV=0 on copy[1] -> passkey_uv_missing (copy_index: 1)
+    const swapped = JSON.parse(wrapMeta)
+    ;[swapped.copies[0].credential_id, swapped.copies[1].credential_id] = [
+      swapped.copies[1].credential_id,
+      swapped.copies[0].credential_id,
+    ]
+    const swappedJson = JSON.stringify(swapped)
+    expect(
+      await vault.unwrapVmkWithMatch(swappedJson, {
+        kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId,
+      }),
+    ).toEqual({ vmk, copyIndex: 0, credentialId: cred1.credentialId, otherCopyCorrupt: false })
+    expect(
+      await vault.unwrapVmkWithMatch(swappedJson, {
+        kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId,
+      }),
+    ).toEqual({ vmk, copyIndex: 1, credentialId: cred0.credentialId, otherCopyCorrupt: false })
+
+    // 4. UV=0 on copy[1] (fits NO copy) -> passkey_uv_missing (copy_index: 1)
     const noUvFlags = { up: true, uv: false, be: true, bs: true }
     await expect(
       vault.unwrapVmk(wrapMeta, {
@@ -270,9 +284,9 @@ describe("2-copy unwrapVmk, unwrapVmkWithMatch, and shared prf_salt invariants",
     })
   })
 
-  it("fails closed on mixed prf_salt, duplicate credential_id, duplicate nonce, and > 2 copies in buildWrapMeta, parseWrapMeta, and passkeyPrfAssertionOptions", async () => {
+  it("keeps strict multi-copy validation on write/mutation paths while staying resilient across all 5 sibling corruption modes on read/unlock", async () => {
     const vmk = vault.newVmk()
-    // Mixed prf_salt in buildWrapMeta
+    // Strict WRITE path (buildWrapMeta): mixed salt, duplicate cred_id, > 2 copies fail closed
     await expect(
       vault.buildWrapMeta(vmk, [
         { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
@@ -280,7 +294,6 @@ describe("2-copy unwrapVmk, unwrapVmkWithMatch, and shared prf_salt invariants",
       ]),
     ).rejects.toThrow(/mismatched passkey PRF salt/)
 
-    // Duplicate credential_id in buildWrapMeta
     await expect(
       vault.buildWrapMeta(vmk, [
         { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
@@ -288,7 +301,6 @@ describe("2-copy unwrapVmk, unwrapVmkWithMatch, and shared prf_salt invariants",
       ]),
     ).rejects.toThrow(/duplicate passkey credential_id/)
 
-    // > 2 copies in buildWrapMeta
     await expect(
       vault.buildWrapMeta(vmk, [
         { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
@@ -297,27 +309,109 @@ describe("2-copy unwrapVmk, unwrapVmkWithMatch, and shared prf_salt invariants",
       ]),
     ).rejects.toThrow(/too many/)
 
-    // parseWrapMeta rejects mutated mixed salt, duplicate nonce, duplicate cred_id, and 3 copies
     const valid2 = JSON.parse(
       await vault.buildWrapMeta(vmk, [
         { kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0.credentialId },
         { kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId },
       ]),
     )
-    expect(() =>
-      vault.parseWrapMeta({ ...valid2, copies: [valid2.copies[0], { ...valid2.copies[1], prf_salt: b64(freshSalt) }] }),
-    ).toThrow(/mismatched passkey PRF salt/)
-    expect(() =>
-      vault.parseWrapMeta({ ...valid2, copies: [valid2.copies[0], { ...valid2.copies[1], nonce: valid2.copies[0].nonce }] }),
-    ).toThrow(/duplicate passkey nonce/)
-    expect(() =>
-      vault.parseWrapMeta({ ...valid2, copies: [valid2.copies[0], { ...valid2.copies[1], credential_id: valid2.copies[0].credential_id }] }),
-    ).toThrow(/duplicate passkey credential_id/)
-    expect(() =>
-      vault.parseWrapMeta({ ...valid2, copies: [valid2.copies[0], valid2.copies[1], { ...valid2.copies[1], credential_id: cred2.credentialId, nonce: b64(bytes(0xee, 12)) }] }),
-    ).toThrow(/too many/)
 
-    // Multi-copy passkeyPrfAssertionOptions: both allowCredentials, single eval.first, zero evalByCredential
+    // Strict MUTATION path (parsePasskeyRotateAuthorizePayload / baseRoot): rejects all malformed 2-copy mutations
+    for (const badCopies of [
+      [valid2.copies[0], { ...valid2.copies[1], prf_salt: b64(freshSalt) }],
+      [valid2.copies[0], { ...valid2.copies[1], nonce: valid2.copies[0].nonce }],
+      [valid2.copies[0], { ...valid2.copies[1], credential_id: valid2.copies[0].credential_id }],
+      [valid2.copies[0], valid2.copies[1], { ...valid2.copies[1], credential_id: cred2.credentialId, nonce: b64(bytes(0xee, 12)) }],
+    ]) {
+      const raw = JSON.stringify({ ...valid2, rp_id: location.hostname, copies: badCopies })
+      expect(() =>
+        parsePasskeyRotateAuthorizePayload(
+          {
+            context: {
+              v: 1,
+              mode: "replace",
+              purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+              rotationId,
+              challengeId: "chg_strict_mut",
+              nonce: b64(bytes(0x70, 32)),
+              expiresAt: new Date(Date.now() + 90_000).toISOString(),
+              rpId: location.hostname,
+              origin: location.origin,
+              vaultHost: "test-host",
+              protectedCount: 0,
+              oldRootSha256: rootWrapMetaSha256(raw),
+              factors: [cred0],
+            },
+            wrapMeta: raw,
+          },
+          location,
+        ),
+      ).toThrow()
+    }
+
+    // Resilient READ/UNLOCK path: ALL 5 corruption modes on sibling copy[1] still let healthy copy[0]
+    // produce assertion options AND unlock with otherCopyCorrupt === true!
+    const corruptionModes: Array<[string, Record<string, unknown>]> = [
+      ["short nonce", { ...valid2.copies[1], nonce: b64(bytes(0x11, 4)) }],
+      ["missing nonce", (({ nonce: _n, ...rest }) => rest)(valid2.copies[1])],
+      ["mismatched prf_salt", { ...valid2.copies[1], prf_salt: b64(freshSalt) }],
+      ["duplicate nonce", { ...valid2.copies[1], nonce: valid2.copies[0].nonce }],
+      ["empty credential_id", { ...valid2.copies[1], credential_id: "" }],
+    ]
+
+    for (const [_label, corruptCopy1] of corruptionModes) {
+      const corruptMeta = JSON.stringify({ ...valid2, copies: [valid2.copies[0], corruptCopy1] })
+      expect(() => vault.parseWrapMeta(corruptMeta)).not.toThrow()
+      const entries = vault.passkeyPrfSaltEntries(corruptMeta)
+      expect(entries.length).toBeGreaterThanOrEqual(1)
+
+      const opts = passkeyPrfAssertionOptions(entries, location.hostname)
+      const ext = (opts.extensions as { prf: { eval: { first: ArrayBuffer }; evalByCredential?: unknown } }).prf
+      expect(new Uint8Array(ext.eval.first)).toEqual(sharedSalt)
+      expect(ext.evalByCredential).toBeUndefined()
+      expect(opts.allowCredentials!.some((d) => b64(new Uint8Array(d.id as ArrayBuffer)) === cred0.credentialId)).toBe(true)
+
+      const unlocked = await vault.unwrapVmkWithMatch(corruptMeta, {
+        kind: "passkey",
+        prfOutput: prf0,
+        prfSalt: sharedSalt,
+        credentialId: cred0.credentialId,
+      })
+      expect(unlocked).toEqual({
+        vmk,
+        copyIndex: 0,
+        credentialId: cred0.credentialId,
+        otherCopyCorrupt: true,
+      })
+    }
+
+    // Mismatched-salt copy[1] is STILL targetable via preferredCredentialId when healthy copy[1] is chosen!
+    const mismatchedSaltEntries = [
+      { credentialId: cred0.credentialId, prfSalt: sharedSalt },
+      { credentialId: cred1.credentialId, prfSalt: freshSalt },
+    ]
+    const defaultMixedOpts = passkeyPrfAssertionOptions(mismatchedSaltEntries, location.hostname)
+    expect(defaultMixedOpts.allowCredentials).toHaveLength(1)
+    expect(b64(new Uint8Array(defaultMixedOpts.allowCredentials![0].id as ArrayBuffer))).toBe(cred0.credentialId)
+    expect(new Uint8Array((defaultMixedOpts.extensions as { prf: { eval: { first: ArrayBuffer } } }).prf.eval.first)).toEqual(sharedSalt)
+
+    const prefMixedOpts = passkeyPrfAssertionOptions(mismatchedSaltEntries, location.hostname, undefined, cred1.credentialId)
+    expect(prefMixedOpts.allowCredentials).toHaveLength(1)
+    expect(b64(new Uint8Array(prefMixedOpts.allowCredentials![0].id as ArrayBuffer))).toBe(cred1.credentialId)
+    expect(new Uint8Array((prefMixedOpts.extensions as { prf: { eval: { first: ArrayBuffer } } }).prf.eval.first)).toEqual(freshSalt)
+
+    // Healthy copy[1] also survives when copy[0] is structurally corrupt!
+    const corruptCopy0Meta = JSON.stringify({ ...valid2, copies: [{ ...valid2.copies[0], nonce: b64(bytes(1, 4)) }, valid2.copies[1]] })
+    const optsCopy1 = passkeyPrfAssertionOptions(vault.passkeyPrfSaltEntries(corruptCopy0Meta), location.hostname)
+    expect(optsCopy1.allowCredentials).toHaveLength(1)
+    expect(b64(new Uint8Array(optsCopy1.allowCredentials![0].id as ArrayBuffer))).toBe(cred1.credentialId)
+    expect(
+      await vault.unwrapVmkWithMatch(corruptCopy0Meta, {
+        kind: "passkey", prfOutput: prf1, prfSalt: sharedSalt, credentialId: cred1.credentialId,
+      }),
+    ).toEqual({ vmk, copyIndex: 1, credentialId: cred1.credentialId, otherCopyCorrupt: true })
+
+    // Healthy 2-copy passkeyPrfAssertionOptions: both allowCredentials, single eval.first, zero evalByCredential
     const entries = [
       { credentialId: cred0.credentialId, prfSalt: sharedSalt },
       { credentialId: cred1.credentialId, prfSalt: sharedSalt },
@@ -337,17 +431,6 @@ describe("2-copy unwrapVmk, unwrapVmkWithMatch, and shared prf_salt invariants",
     expect(() => passkeyPrfAssertionOptions(entries, location.hostname, undefined, cred2.credentialId)).toThrow(
       /passkey-preferred-credential-not-found/,
     )
-
-    // Mixed salts in passkeyPrfAssertionOptions fails closed
-    expect(() =>
-      passkeyPrfAssertionOptions(
-        [
-          { credentialId: cred0.credentialId, prfSalt: sharedSalt },
-          { credentialId: cred1.credentialId, prfSalt: freshSalt },
-        ],
-        location.hostname,
-      ),
-    ).toThrow(/passkey-prf-salt-mismatch/)
 
     // Plain JS Array support in copyBytes() (1Password Chrome extension compatibility)
     expect(vault.copyBytes([1, 2, 3, 4])).toEqual(Uint8Array.from([1, 2, 3, 4]))
@@ -998,6 +1081,10 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       vaultUserHandle: handle2,
       rpId: location.hostname,
       createdCredential: cred1,
+      createdRegistration: makeRegistration({
+        credentialId: cred1.credentialId,
+        aaguidHex: "bada5566-a7aa-401f-bd96-45619a55120d",
+      }),
       records,
       prfOutput: new Uint8Array(prf1),
       prfSalt: freshSalt,
@@ -1214,6 +1301,10 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       vaultUserHandle: handle3,
       rpId: location.hostname,
       createdCredential: cred2,
+      createdRegistration: makeRegistration({
+        credentialId: cred2.credentialId,
+        aaguidHex: "bada5566-a7aa-401f-bd96-45619a55120d",
+      }),
       records: parsedCreate.records,
       prfOutput: new Uint8Array(prf2),
       prfSalt: sharedSalt,
@@ -1711,5 +1802,96 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
         prfSalt: sharedSalt,
       }),
     ).rejects.toMatchObject({ code: "passkey_same_store_apple" })
+  })
+
+  it("requires createdRegistration fail-closed in explicit mode=add and mode=replace (1-key & 2-key)", async () => {
+    const vmk = vault.newVmk()
+    const w1 = await make1KeyRoot(vmk, handle1)
+    const w2 = await make2KeyRoot(vmk, handle1)
+
+    const cases: Array<{
+      label: string
+      mode: "add" | "replace"
+      wrapMeta: string
+      authFactor: typeof cred0
+      authPrf: Uint8Array
+      createdCred: typeof cred1
+      createdPrf: Uint8Array
+      createdSalt: Uint8Array
+      records?: PasskeyRotateRecordInput[]
+    }> = [
+      {
+        label: "mode=add",
+        mode: "add",
+        wrapMeta: w1,
+        authFactor: cred0,
+        authPrf: prf0,
+        createdCred: cred1,
+        createdPrf: prf1,
+        createdSalt: sharedSalt,
+      },
+      {
+        label: "1-key mode=replace",
+        mode: "replace",
+        wrapMeta: w1,
+        authFactor: cred0,
+        authPrf: prf0,
+        createdCred: cred1,
+        createdPrf: prf1,
+        createdSalt: freshSalt,
+        records: [],
+      },
+      {
+        label: "2-key mode=replace",
+        mode: "replace",
+        wrapMeta: w2,
+        authFactor: cred0,
+        authPrf: prf0,
+        createdCred: cred2,
+        createdPrf: prf2,
+        createdSalt: sharedSalt,
+        records: [],
+      },
+    ]
+
+    for (const c of cases) {
+      const ctx: PasskeyRotateAuthorizeContext = {
+        v: 1,
+        mode: c.mode,
+        purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+        rotationId,
+        challengeId: `chg_req_reg_${c.label.replace(/\W+/g, "_")}`,
+        nonce: b64(bytes(0x95, 32)),
+        expiresAt: new Date(Date.now() + 90_000).toISOString(),
+        rpId: location.hostname,
+        origin: location.origin,
+        vaultHost: "test-host",
+        protectedCount: 0,
+        oldRootSha256: rootWrapMetaSha256(c.wrapMeta),
+        factors: [c.authFactor],
+      }
+      signRotateContext(ctx)
+      await beginAuthorizedRotationSession({
+        context: ctx,
+        wrapMeta: c.wrapMeta,
+        existingProviderId: "apple_passwords",
+        assertion: makeRotateAssertion(ctx, c.authFactor.credentialId, handle1),
+        prfOutput: new Uint8Array(c.authPrf),
+        prfSalt: sharedSalt,
+      })
+      await expect(
+        completeReplacementPasskeyCreation({
+          rotationId,
+          serverNonce,
+          vaultUserHandle: handle3,
+          rpId: location.hostname,
+          createdCredential: c.createdCred,
+          ...(c.records !== undefined ? { records: c.records } : {}),
+          prfOutput: new Uint8Array(c.createdPrf),
+          prfSalt: c.createdSalt,
+        }),
+      ).rejects.toMatchObject({ code: "authorization_result_invalid" })
+      expect(hasActivePasskeyRotateSession()).toBe(false)
+    }
   })
 })
