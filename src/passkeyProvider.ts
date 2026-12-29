@@ -291,35 +291,42 @@ export function inspectAttestationRegistration(registration: AuthzRegistration):
 }
 
 /**
- * Enforce independence rules between an existing/surviving passkey's provider
- * and a newly created passkey's provider (CONTRACT-TWO-PASSKEYS.md §2 & §2b):
- *  - Apple Passwords beside Apple Passwords -> RpcError("passkey_same_store_apple") (never overridable)
- *  - Legacy unrecorded-place key (null/undefined) + Apple Passwords -> RpcError("passkey_legacy_apple_unconfirmed")
- *    unless `allowLegacyAppleConfirm === true`
- *  - Same synced cloud password manager -> RpcError("passkey_same_store")
- *  - Unknown / all-zero AAGUID -> ACCEPTED with independence: "unverified"
+ * Enforce 4-layer store-independence rules between an existing/surviving passkey
+ * and a newly created passkey (CONTRACT-TWO-PASSKEYS.md §2, identical to
+ * avibe/storage/vault_webauthn.py):
+ *  1. Known Apple beside known Apple -> RpcError("passkey_same_store_apple") (hard)
+ *  2. Known same synced cloud store -> RpcError("passkey_same_store") (hard)
+ *  3. Layer 2: raw synced-AAGUID equality (non-empty, non-zero, equal, BE===true)
+ *     -> RpcError("passkey_same_store") (hard; hardware keys with BE===false exempt)
+ *  4. Rule 2b: existing in (null, undefined, "unknown") + new Apple Passwords
+ *     -> RpcError("passkey_legacy_apple_unconfirmed") unless allowLegacyAppleConfirm
+ *  5. Layer 3: new provider === "unknown"
+ *     -> RpcError("passkey_unknown_store_unconfirmed") unless allowUnverifiedStoreConfirm
  */
-export function assertIndependentPasskeyStore<T extends { providerId: PasskeyProviderId; independence: PasskeyIndependence }>(
+export function assertIndependentPasskeyStore<
+  T extends {
+    providerId: PasskeyProviderId
+    aaguid?: string
+    independence: PasskeyIndependence
+    authFlags?: { be: boolean }
+  },
+>(
   existingProviderId: PasskeyProviderId | null | undefined,
   newProvider: T,
-  options?: { allowLegacyAppleConfirm?: boolean },
+  options?: {
+    existingAaguid?: string | null
+    allowLegacyAppleConfirm?: boolean
+    allowUnverifiedStoreConfirm?: boolean
+  },
 ): T {
+  // 1. Known Apple beside known Apple (hard refusal, never overridable)
   if (existingProviderId === "apple_passwords" && newProvider.providerId === "apple_passwords") {
     throw new RpcError(
       "passkey_same_store_apple",
       "second passkey cannot be stored in Apple Passwords alongside an existing Apple Passwords passkey",
     )
   }
-  if (
-    (existingProviderId === null || existingProviderId === undefined) &&
-    newProvider.providerId === "apple_passwords" &&
-    options?.allowLegacyAppleConfirm !== true
-  ) {
-    throw new RpcError(
-      "passkey_legacy_apple_unconfirmed",
-      "cannot store second passkey in Apple Passwords without confirming the legacy passkey is stored elsewhere",
-    )
-  }
+  // 2. Known same synced cloud password manager (hard refusal, never overridable)
   if (
     existingProviderId &&
     SYNCED_PASSKEY_PROVIDERS.has(existingProviderId) &&
@@ -328,6 +335,40 @@ export function assertIndependentPasskeyStore<T extends { providerId: PasskeyPro
     throw new RpcError(
       "passkey_same_store",
       "second passkey cannot be stored in the same synced password manager",
+    )
+  }
+  // 3. Layer 2: list-independent raw synced-AAGUID equality (hard refusal, never overridable)
+  const existingNorm = typeof options?.existingAaguid === "string" ? options.existingAaguid.trim().toLowerCase() : ""
+  const newNorm = typeof newProvider.aaguid === "string" ? newProvider.aaguid.trim().toLowerCase() : ""
+  if (
+    existingNorm.length > 0 &&
+    newNorm.length > 0 &&
+    existingNorm !== ZERO_AAGUID &&
+    newNorm !== ZERO_AAGUID &&
+    existingNorm === newNorm &&
+    newProvider.authFlags?.be === true
+  ) {
+    throw new RpcError(
+      "passkey_same_store",
+      "second passkey was saved in the same synced passkey store",
+    )
+  }
+  // 4. Rule 2b: unrecorded or unknown staying key + known Apple Passwords
+  if (
+    (existingProviderId === null || existingProviderId === undefined || existingProviderId === "unknown") &&
+    newProvider.providerId === "apple_passwords" &&
+    options?.allowLegacyAppleConfirm !== true
+  ) {
+    throw new RpcError(
+      "passkey_legacy_apple_unconfirmed",
+      "cannot store second passkey in Apple Passwords without confirming the existing passkey is stored elsewhere",
+    )
+  }
+  // 5. Layer 3: fail-safe doubt on unknown store
+  if (newProvider.providerId === "unknown" && options?.allowUnverifiedStoreConfirm !== true) {
+    throw new RpcError(
+      "passkey_unknown_store_unconfirmed",
+      "cannot determine where the new passkey was stored without explicit owner confirmation",
     )
   }
   return newProvider

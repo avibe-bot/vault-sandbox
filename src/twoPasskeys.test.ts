@@ -20,6 +20,7 @@ import {
   PASSKEY_ROTATE_VERIFY_PURPOSE,
   PasskeyRotateConcurrentCreateError,
   PasskeyRotateLegacyAppleUnconfirmedError,
+  PasskeyRotateUnknownStoreUnconfirmedError,
   assertReplacementPasskeyCreationAllowed,
   beginAuthorizedRotationSession,
   beginPasskeyRotateCreateAttempt,
@@ -515,11 +516,16 @@ describe("AAGUID extraction, closed provider registry, Apple-beside-Apple refusa
     expect(assertIndependentPasskeyStore("keepassxc", keepass).providerId).toBe("keepassxc")
   })
 
-  it("accepts all-zero / unknown AAGUID as independence=unverified, classifies hardware security_key, and rejects malformed CBOR", () => {
+  it("requires explicit confirmation for all-zero / unknown AAGUID (Layer 3), classifies hardware security_key, and rejects malformed CBOR", () => {
     const zeroReg = makeRegistration({ credentialId: cred1.credentialId, aaguidHex: ZERO_AAGUID, transports: ["internal"] })
     const zeroInfo = inspectAttestationRegistration(zeroReg)
     expect(zeroInfo).toMatchObject({ aaguid: ZERO_AAGUID, providerId: "unknown", independence: "unverified" })
-    expect(assertIndependentPasskeyStore("apple_passwords", zeroInfo).independence).toBe("unverified")
+    expect(() => assertIndependentPasskeyStore("apple_passwords", zeroInfo)).toThrow(
+      expect.objectContaining({ code: "passkey_unknown_store_unconfirmed" }),
+    )
+    expect(
+      assertIndependentPasskeyStore("apple_passwords", zeroInfo, { allowUnverifiedStoreConfirm: true }).independence,
+    ).toBe("unverified")
 
     // Hardware security key heuristic: unlisted/zero AAGUID + BE=false + usb/nfc/ble without internal
     expect(
@@ -822,7 +828,7 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       }),
     ).rejects.toMatchObject({ code: "passkey_same_store" })
 
-    // Re-authorize and succeed with all-zero AAGUID (accepted as independence="unverified")
+    // Re-authorize and confirm all-zero AAGUID via Layer 3 parked candidate (confirmUnverifiedStore: true)
     await beginAuthorizedRotationSession({
       context: authCtx,
       wrapMeta: oldWrapMeta,
@@ -831,16 +837,30 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       prfOutput: new Uint8Array(prf0),
       prfSalt: sharedSalt,
     })
-    const createRes = await completeReplacementPasskeyCreation({
+    let unknownAttemptId = 0
+    try {
+      await completeReplacementPasskeyCreation({
+        rotationId,
+        serverNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({ credentialId: cred1.credentialId, aaguidHex: ZERO_AAGUID }),
+        prfOutput: new Uint8Array(prf1),
+        prfSalt: sharedSalt,
+      })
+      throw new Error("expected PasskeyRotateUnknownStoreUnconfirmedError")
+    } catch (error) {
+      expect(error).toBeInstanceOf(PasskeyRotateUnknownStoreUnconfirmedError)
+      unknownAttemptId = (error as PasskeyRotateUnknownStoreUnconfirmedError).attemptId
+    }
+    const createRes = (await confirmPendingLegacyApplePasskeyCreation({
       rotationId,
-      serverNonce,
-      vaultUserHandle: handle2,
-      rpId: location.hostname,
-      createdCredential: cred1,
-      createdRegistration: makeRegistration({ credentialId: cred1.credentialId, aaguidHex: ZERO_AAGUID }),
-      prfOutput: new Uint8Array(prf1),
-      prfSalt: sharedSalt,
-    })
+      attemptId: unknownAttemptId,
+      confirmedInTopLevelWindow: true,
+    }))!
+    expect(createRes.confirmUnverifiedStore).toBe(true)
+    expect(createRes.confirmLegacyNotApple).toBeUndefined()
     expect(createRes.provider).toMatchObject({ providerId: "unknown", independence: "unverified" })
     const newParsed = vault.parseWrapMeta(createRes.newWrapMeta)
     expect(newParsed.copies).toHaveLength(2)
@@ -3150,5 +3170,222 @@ describe("passkeyRotate state machine: add (1->2), VMK-renewing replace (1->1 & 
       madePasskey: true,
     })
     expect(hasActivePasskeyRotateSession()).toBe(false)
+  })
+
+  it("enforces 4-layer store independence (Layer 2 raw synced AAGUID, Rule 2b existing=unknown + Apple, Layer 3 unknown parked candidate + wipe, 1-key replace exempt)", async () => {
+    const unlistedAaguid = "11223344-5566-7788-99aa-bbccddeeff00"
+    const otherUnlisted = "aabbccdd-1122-3344-5566-778899001122"
+
+    // 1. Unit precedence on assertIndependentPasskeyStore:
+    // Layer 2: same unlisted non-zero AAGUID + BE=true -> HARD passkey_same_store (NEVER overridable!)
+    const syncedUnlisted = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: unlistedAaguid, flags: 0x5d, transports: ["internal"] }),
+    )
+    expect(syncedUnlisted).toMatchObject({ aaguid: unlistedAaguid, providerId: "unknown", authFlags: { be: true } })
+    expect(() =>
+      assertIndependentPasskeyStore("unknown", syncedUnlisted, {
+        existingAaguid: unlistedAaguid.toUpperCase(),
+        allowLegacyAppleConfirm: true,
+        allowUnverifiedStoreConfirm: true,
+      }),
+    ).toThrow(expect.objectContaining({ code: "passkey_same_store" }))
+
+    // Hardware security key (BE=false + usb) with IDENTICAL non-zero AAGUID -> NOT blocked by Layer 2, passes directly!
+    const yubikey = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: unlistedAaguid, flags: 0x45, transports: ["usb"] }),
+    )
+    expect(yubikey).toMatchObject({ providerId: "security_key", independence: "verified", authFlags: { be: false } })
+    expect(
+      assertIndependentPasskeyStore("security_key", yubikey, { existingAaguid: unlistedAaguid }).providerId,
+    ).toBe("security_key")
+
+    // All-zero AAGUID on both staying & new -> NOT hard-blocked by Layer 2; goes to Layer 3 (passkey_unknown_store_unconfirmed)
+    const zeroSynced = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: ZERO_AAGUID, flags: 0x5d, transports: ["internal"] }),
+    )
+    expect(() =>
+      assertIndependentPasskeyStore("unknown", zeroSynced, { existingAaguid: ZERO_AAGUID }),
+    ).toThrow(expect.objectContaining({ code: "passkey_unknown_store_unconfirmed" }))
+    expect(
+      assertIndependentPasskeyStore("unknown", zeroSynced, {
+        existingAaguid: ZERO_AAGUID,
+        allowUnverifiedStoreConfirm: true,
+      }).providerId,
+    ).toBe("unknown")
+
+    // Rule 2b: existing="unknown" + new="apple_passwords" -> passkey_legacy_apple_unconfirmed;
+    // existing="unknown" + new="1password" -> passes directly with ZERO extra prompt!
+    const appleNew = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd" }),
+    )
+    const onePassNew = inspectAttestationRegistration(
+      makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "bada5566-a7aa-401f-bd96-45619a55120d" }),
+    )
+    expect(() => assertIndependentPasskeyStore("unknown", appleNew)).toThrow(
+      expect.objectContaining({ code: "passkey_legacy_apple_unconfirmed" }),
+    )
+    expect(assertIndependentPasskeyStore("unknown", appleNew, { allowLegacyAppleConfirm: true }).providerId).toBe(
+      "apple_passwords",
+    )
+    expect(assertIndependentPasskeyStore("unknown", onePassNew).providerId).toBe("1password")
+
+    // 2. Payload validation: canonical 36-char lowercase UUID for existingAaguid; rejects uppercase / bad UUID / host allowUnverifiedStoreConfirm / legacy existingAaguid
+    const vmk = vault.newVmk()
+    const w1 = await make1KeyRoot(vmk, handle1)
+    const rotId = "four_layer_rot_12345678"
+    const srvNonce = "four_layer_srv_12345678"
+    const makeCtx = (mode: "add" | "replace", challengeId: string): PasskeyRotateAuthorizeContext => {
+      const ctx: PasskeyRotateAuthorizeContext = {
+        v: 1,
+        mode,
+        purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+        rotationId: rotId,
+        challengeId,
+        nonce: b64(bytes(0x7e, 32)),
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        rpId: location.hostname,
+        origin: location.origin,
+        vaultHost: "app.avibe.bot",
+        protectedCount: 0,
+        oldRootSha256: rootWrapMetaSha256(w1),
+        factors: [cred0],
+      }
+      signRotateContext(ctx)
+      return ctx
+    }
+    const loc = { hostname: location.hostname, origin: location.origin }
+    expect(() =>
+      parsePasskeyRotateAuthorizePayload({ context: makeCtx("add", "chg_bad_u"), wrapMeta: w1, existingAaguid: unlistedAaguid.toUpperCase() }, loc),
+    ).toThrow(/existingAaguid/)
+    expect(() =>
+      parsePasskeyRotateCreatePayload({
+        rotationId: rotId,
+        serverNonce: srvNonce,
+        vaultUserHandle: handle2,
+        authzRegistrationOptions: { webauthn: { user: { id: handle2 } } },
+        allowUnverifiedStoreConfirm: true,
+      }),
+    ).toThrow()
+
+    // 3. Flow: Layer 2 hard refusal inside completeReplacementPasskeyCreation (NEVER parks pendingCandidate, wipes prfOutput!)
+    const ctxL2 = makeCtx("add", "chg_l2")
+    await beginAuthorizedRotationSession({
+      context: ctxL2,
+      wrapMeta: w1,
+      existingProviderId: "unknown",
+      existingAaguid: unlistedAaguid,
+      assertion: makeRotateAssertion(ctxL2, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    // Tap 2 mismatch on existingAaguid fails closed
+    expect(() =>
+      assertReplacementPasskeyCreationAllowed({
+        rotationId: rotId,
+        serverNonce: srvNonce,
+        vaultUserHandle: handle2,
+        existingAaguid: otherUnlisted,
+        authzRegistrationOptions: {
+          webauthn: { user: { id: handle2 }, excludeCredentials: [{ type: "public-key", id: cred0.credentialId }] },
+        },
+      }),
+    ).toThrow(/existingAaguid mismatch/)
+
+    const l2Prf = new Uint8Array(prf1)
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId: rotId,
+        serverNonce: srvNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({ credentialId: cred1.credentialId, aaguidHex: unlistedAaguid, flags: 0x5d }),
+        prfOutput: l2Prf,
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toMatchObject({ code: "passkey_same_store" })
+    expect(Array.from(l2Prf)).toEqual(new Array(32).fill(0))
+    // No pendingCandidate parked -> confirm is a strict no-op!
+    expect(
+      await confirmPendingLegacyApplePasskeyCreation({ rotationId: rotId, attemptId: 1, confirmedInTopLevelWindow: true }),
+    ).toBeNull()
+
+    // 4. Flow: Layer 3 parks candidate on different unlisted AAGUID -> retry/cancel wipes PRF -> fresh park + confirm returns confirmUnverifiedStore: true (NOT confirmLegacyNotApple)
+    const l3PrfDropped = new Uint8Array(prf2)
+    await expect(
+      completeReplacementPasskeyCreation({
+        rotationId: rotId,
+        serverNonce: srvNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred2,
+        createdRegistration: makeRegistration({ credentialId: cred2.credentialId, aaguidHex: otherUnlisted, flags: 0x5d }),
+        prfOutput: l3PrfDropped,
+        prfSalt: sharedSalt,
+      }),
+    ).rejects.toBeInstanceOf(PasskeyRotateUnknownStoreUnconfirmedError)
+    expect(l3PrfDropped.some((b) => b !== 0)).toBe(true) // parked in RAM
+    cancelPasskeyRotateSession("test cancel wipe")
+    expect(Array.from(l3PrfDropped)).toEqual(new Array(32).fill(0)) // wiped on cancel!
+
+    // Fresh session -> Rule 2b (existing="unknown" + new="apple_passwords") parks legacy_apple -> confirm returns confirmLegacyNotApple: true (NOT confirmUnverifiedStore)
+    const ctx2b = makeCtx("add", "chg_2b")
+    await beginAuthorizedRotationSession({
+      context: ctx2b,
+      wrapMeta: w1,
+      existingProviderId: "unknown",
+      existingAaguid: unlistedAaguid,
+      assertion: makeRotateAssertion(ctx2b, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    let legacyAttemptId = 0
+    try {
+      await completeReplacementPasskeyCreation({
+        rotationId: rotId,
+        serverNonce: srvNonce,
+        vaultUserHandle: handle2,
+        rpId: location.hostname,
+        createdCredential: cred1,
+        createdRegistration: makeRegistration({ credentialId: cred1.credentialId, aaguidHex: "fbfc3007-154e-4ecc-8c0b-6e020557d7bd" }),
+        prfOutput: new Uint8Array(prf1),
+        prfSalt: sharedSalt,
+      })
+      throw new Error("expected legacy apple error")
+    } catch (error) {
+      expect(error).toBeInstanceOf(PasskeyRotateLegacyAppleUnconfirmedError)
+      legacyAttemptId = (error as PasskeyRotateLegacyAppleUnconfirmedError).attemptId
+    }
+    const legacyConfirmed = await confirmPendingLegacyApplePasskeyCreation({
+      rotationId: rotId,
+      attemptId: legacyAttemptId,
+      confirmedInTopLevelWindow: true,
+    })
+    expect(legacyConfirmed?.confirmLegacyNotApple).toBe(true)
+    expect(legacyConfirmed?.confirmUnverifiedStore).toBeUndefined()
+
+    // 5. 1-key replace skips 2-key independence checks even when new key has identical unlisted AAGUID!
+    const ctx1Rep = makeCtx("replace", "chg_1rep")
+    await beginAuthorizedRotationSession({
+      context: ctx1Rep,
+      wrapMeta: w1,
+      existingProviderId: "unknown",
+      existingAaguid: unlistedAaguid,
+      assertion: makeRotateAssertion(ctx1Rep, cred0.credentialId, handle1),
+      prfOutput: new Uint8Array(prf0),
+      prfSalt: sharedSalt,
+    })
+    const oneKeyRes = await completeReplacementPasskeyCreation({
+      rotationId: rotId,
+      serverNonce: srvNonce,
+      vaultUserHandle: handle2,
+      rpId: location.hostname,
+      createdCredential: cred1,
+      createdRegistration: makeRegistration({ credentialId: cred1.credentialId, aaguidHex: unlistedAaguid, flags: 0x5d }),
+      records: [],
+      prfOutput: new Uint8Array(prf1),
+      prfSalt: bytes(0x99, 32),
+    })
+    expect(oneKeyRes.provider).toMatchObject({ aaguid: unlistedAaguid, providerId: "unknown", independence: "unverified" })
   })
 })
