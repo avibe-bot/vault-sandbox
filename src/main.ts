@@ -177,6 +177,7 @@ import {
   PASSKEY_ROTATE_MAX_CREATE_ATTEMPTS,
   PasskeyRotateConcurrentCreateError,
   PasskeyRotateLegacyAppleUnconfirmedError,
+  PasskeyRotateUnknownStoreUnconfirmedError,
   assertReplacementPasskeyCreationAllowed,
   beginAuthorizedRotationSession,
   beginPasskeyRotateCreateAttempt,
@@ -432,7 +433,11 @@ type TopLevelAuthorizationResult =
     }
   | {
       kind: "passkey-rotate-step2-completed"
-      result: ReplacementCreationResult & { registration: AuthzRegistration; confirmLegacyNotApple?: true }
+      result: ReplacementCreationResult & {
+        registration: AuthzRegistration
+        confirmLegacyNotApple?: true
+        confirmUnverifiedStore?: true
+      }
     }
   | { kind: "passkey-rotate-revoke-chosen" }
   | { kind: "displayed" }
@@ -4019,6 +4024,7 @@ async function handleAuthorizePasskeyRotate(payload: unknown, rpcContext: RpcReq
         context: parsed.context,
         wrapMeta: parsed.wrapMeta,
         ...(parsed.existingProviderId !== undefined ? { existingProviderId: parsed.existingProviderId } : {}),
+        ...(parsed.existingAaguid !== undefined ? { existingAaguid: parsed.existingAaguid } : {}),
         assertion: unlockResult.assertion,
         prfOutput,
         prfSalt,
@@ -4057,7 +4063,7 @@ async function handleAuthorizePasskeyRotate(payload: unknown, rpcContext: RpcReq
 function formatReplacementCreationRpcResult(
   result: ReplacementCreationResult,
   registration: AuthzRegistration,
-  confirmLegacyNotApple?: true,
+  options?: { confirmLegacyNotApple?: true; confirmUnverifiedStore?: true },
 ) {
   return {
     rotationId: result.rotationId,
@@ -4074,7 +4080,8 @@ function formatReplacementCreationRpcResult(
           independence: result.provider.independence,
         }
       : {}),
-    ...(confirmLegacyNotApple ? { confirmLegacyNotApple: true as const } : {}),
+    ...(options?.confirmLegacyNotApple ? { confirmLegacyNotApple: true as const } : {}),
+    ...(options?.confirmUnverifiedStore ? { confirmUnverifiedStore: true as const } : {}),
   }
 }
 
@@ -4348,6 +4355,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                     createdRegistration: msg.registration,
                     ...(parsed.records !== undefined ? { records: parsed.records } : {}),
                     ...(parsed.existingProviderId !== undefined ? { existingProviderId: parsed.existingProviderId } : {}),
+                    ...(parsed.existingAaguid !== undefined ? { existingAaguid: parsed.existingAaguid } : {}),
                     prfOutput,
                     prfSalt,
                     claimedAttemptId: claim.attemptId,
@@ -4364,14 +4372,21 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
                   )
                 } catch (error) {
                   step2Completing = false
-                  if (error instanceof PasskeyRotateLegacyAppleUnconfirmedError && hasActivePasskeyRotateSession()) {
+                  if (
+                    (error instanceof PasskeyRotateLegacyAppleUnconfirmedError ||
+                      error instanceof PasskeyRotateUnknownStoreUnconfirmedError) &&
+                    hasActivePasskeyRotateSession()
+                  ) {
                     madePasskeyBeforeExpiry = true
                     const info = getActivePasskeyRotateCreateSessionInfo(parsed.rotationId)
                     controls.post({
                       type: "passkey-rotate-step2-feedback",
                       id: msg.id,
                       nextAttemptId: error.attemptId + 1,
-                      refusal: "legacy-apple-unconfirmed",
+                      refusal:
+                        error instanceof PasskeyRotateLegacyAppleUnconfirmedError
+                          ? "legacy-apple-unconfirmed"
+                          : "unknown-store-unconfirmed",
                       confirmAttemptId: error.attemptId,
                       retriesRemaining: info.retriesRemaining,
                       rejectedCredentialIds: info.rejectedCredentialIds.map((id) => bytesToBase64(id)),
@@ -4534,11 +4549,10 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
     if (popupResult.kind === "passkey-rotate-step2-completed") {
       completed = true
       keptOpenForStep3Handoff = true
-      return formatReplacementCreationRpcResult(
-        popupResult.result,
-        popupResult.result.registration,
-        popupResult.result.confirmLegacyNotApple,
-      )
+      return formatReplacementCreationRpcResult(popupResult.result, popupResult.result.registration, {
+        ...(popupResult.result.confirmLegacyNotApple ? { confirmLegacyNotApple: true as const } : {}),
+        ...(popupResult.result.confirmUnverifiedStore ? { confirmUnverifiedStore: true as const } : {}),
+      })
     }
 
     // Legacy single-shot popup reply (`kind: "passkey-rotate-created"`).
@@ -4565,6 +4579,7 @@ async function handleCreateReplacementPasskey(payload: unknown, rpcContext: RpcR
         createdRegistration: createdResult.registration,
         ...(parsed.records !== undefined ? { records: parsed.records } : {}),
         ...(parsed.existingProviderId !== undefined ? { existingProviderId: parsed.existingProviderId } : {}),
+        ...(parsed.existingAaguid !== undefined ? { existingAaguid: parsed.existingAaguid } : {}),
         prfOutput,
         prfSalt,
       })

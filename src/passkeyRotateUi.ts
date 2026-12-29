@@ -43,6 +43,7 @@ export type Step2RefusalKind =
   | "held"
   | "unsupported"
   | "legacy-apple-unconfirmed"
+  | "unknown-store-unconfirmed"
 
 export type PasskeyRotateExpiredOutcome = "unknown" | "unchanged" | "unchanged-made"
 
@@ -240,6 +241,13 @@ export function passkeyRotateCreateCard(
         : undefined
     )
     const isLegacyApple = options.refusal === "legacy-apple-unconfirmed" && options.confirmAttemptId !== undefined
+    const isUnknownStore = options.refusal === "unknown-store-unconfirmed" && options.confirmAttemptId !== undefined
+    const stayingProvider = firstKey?.providerId ?? options.existingProviderId
+    const showUnknownStoreAppleHint =
+      stayingProvider === undefined ||
+      stayingProvider === null ||
+      stayingProvider === "unknown" ||
+      stayingProvider === "apple_passwords"
     return {
       title: "passkeyTwoKeys.addStep2Title",
       subtitle: stepSubtitle(2, verifiedVaultHost),
@@ -260,7 +268,15 @@ export function passkeyRotateCreateCard(
             quietConfirmLabel: "passkeyTwoKeys.legacyAppleConfirmAdd" as const,
             quietConfirmAttemptId: options.confirmAttemptId,
           }
-        : {}),
+        : isUnknownStore
+          ? {
+              ...(showUnknownStoreAppleHint
+                ? { quietConfirmHint: "passkeyTwoKeys.unknownStoreHintAdd" as const }
+                : {}),
+              quietConfirmLabel: "passkeyTwoKeys.unknownStoreConfirmAdd" as const,
+              quietConfirmAttemptId: options.confirmAttemptId,
+            }
+          : {}),
     }
   }
   if (options.mode === "replace") {
@@ -273,6 +289,13 @@ export function passkeyRotateCreateCard(
         ))
       : null
     const isLegacyApple = options.refusal === "legacy-apple-unconfirmed" && options.confirmAttemptId !== undefined
+    const isUnknownStore = options.refusal === "unknown-store-unconfirmed" && options.confirmAttemptId !== undefined
+    const stayingProvider = otherKey?.providerId ?? options.existingProviderId
+    const showUnknownStoreAppleHint =
+      stayingProvider === undefined ||
+      stayingProvider === null ||
+      stayingProvider === "unknown" ||
+      stayingProvider === "apple_passwords"
     return {
       title: "passkeyTwoKeys.replaceStep2Title",
       subtitle: stepSubtitle(2, verifiedVaultHost),
@@ -295,7 +318,15 @@ export function passkeyRotateCreateCard(
             quietConfirmLabel: "passkeyTwoKeys.legacyAppleConfirmReplace" as const,
             quietConfirmAttemptId: options.confirmAttemptId,
           }
-        : {}),
+        : isUnknownStore
+          ? {
+              ...(showUnknownStoreAppleHint
+                ? { quietConfirmHint: "passkeyTwoKeys.unknownStoreHintReplace" as const }
+                : {}),
+              quietConfirmLabel: "passkeyTwoKeys.unknownStoreConfirmReplace" as const,
+              quietConfirmAttemptId: options.confirmAttemptId,
+            }
+          : {}),
     }
   }
   return {
@@ -569,7 +600,7 @@ function appendStep2Refusal(
   },
 ): void {
   const locale = getLocale()
-  const taken = passkeyTakenPlace(context.stays, locale)
+  const knownPlace = providerDisplayPlace(context.stays?.providerId, locale)
   const alert = document.createElement("p")
   alert.className = "pk-two-alert"
   alert.setAttribute("role", "alert")
@@ -598,16 +629,35 @@ function appendStep2Refusal(
     return
   }
 
-  // same-place (zero delete advice anywhere)
-  const placeText = taken ?? (locale === "zh" ? APPLE_PASSWORDS_ZH : APPLE_PASSWORDS_EN)
+  if (refusal === "unknown-store-unconfirmed") {
+    bindText(
+      alert,
+      context.mode === "add" ? "passkeyTwoKeys.unknownStoreErrorAdd" : "passkeyTwoKeys.unknownStoreErrorReplace",
+    )
+    container.append(alert)
+    container.append(makeParagraph({ key: "passkeyTwoKeys.refusedUnsupportedAside" }, "pk-two-aside"))
+    return
+  }
+
+  // same-place (zero delete advice anywhere; Designer #2: never guess Apple when staying passkey has no known name)
+  if (!knownPlace) {
+    bindText(
+      alert,
+      context.mode === "add" ? "passkeyTwoKeys.refusedSamePlaceNoNameAdd" : "passkeyTwoKeys.refusedSamePlaceNoNameReplace",
+    )
+    container.append(alert)
+    container.append(makeParagraph({ key: "passkeyTwoKeys.refusedUnsupportedAside" }, "pk-two-aside"))
+    return
+  }
+  const formattedPlace = locale === "zh" ? setIntoZh(knownPlace) : knownPlace
   bindText(
     alert,
     context.mode === "add" ? "passkeyTwoKeys.refusedSamePlaceAdd" : "passkeyTwoKeys.refusedSamePlaceReplace",
-    { taken: placeText },
+    { taken: formattedPlace },
   )
   container.append(alert)
   container.append(
-    makeParagraph({ key: "passkeyTwoKeys.refusedLeftBehind", params: { place: placeText.trimStart() } }, "pk-two-aside"),
+    makeParagraph({ key: "passkeyTwoKeys.refusedLeftBehind", params: { place: knownPlace } }, "pk-two-aside"),
   )
 }
 

@@ -3399,4 +3399,181 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
       expect(approved.driftedDiagnostics).toEqual([diag0])
     }
   }, 20_000)
+
+  it("PR #73 4-layer store independence RPC: Layer 2 hard refusal (same unlisted synced AAGUID, no override), Layer 3 unknown-store-unconfirmed -> top-level confirm returns confirmUnverifiedStore: true, and host allowUnverifiedStoreConfirm rejected", async () => {
+    const rt = await bootSandboxContext()
+    const vmk = vault.newVmk()
+    const sharedSalt = bytes(0x7c, 32)
+    const cred0Raw = bytes(0x5a, 16)
+    const cred1Raw = bytes(0x5b, 16)
+    const cred2Raw = bytes(0x5c, 16)
+    const cred0Id = b64(cred0Raw)
+    const cred1Id = b64(cred1Raw)
+    const cred2Id = b64(cred2Raw)
+    const prf0 = bytes(0x6a, 32)
+    const prf1 = bytes(0x6b, 32)
+    const prf2 = bytes(0x6c, 32)
+    const handle1 = b64(bytes(0x7a, 32))
+    const handle2 = b64(bytes(0x7b, 32))
+    const unlistedA = "11223344-5566-7788-99aa-bbccddeeff00"
+    const unlistedB = "aabbccdd-1122-3344-5566-778899001122"
+    const b64uLocal = (b: Uint8Array): string => Buffer.from(b).toString("base64url")
+
+    const w1 = vault.withWrapMetaMetadata(
+      await vault.buildWrapMeta(vmk, [{ kind: "passkey", prfOutput: prf0, prfSalt: sharedSalt, credentialId: cred0Id }]),
+      { rpId: "sandbox.avibe.bot", vaultUserHandle: handle1 },
+    )
+    const rotId = "rpc_4layer_rot_1234567"
+    const srvNonce = "rpc_4layer_srv_1234567"
+    const authCtx: PasskeyRotateAuthorizeContext = {
+      v: 1,
+      mode: "add",
+      purpose: PASSKEY_ROTATE_AUTHORIZE_PURPOSE,
+      rotationId: rotId,
+      challengeId: "chg_4layer_rpc",
+      nonce: b64(bytes(0x8a, 32)),
+      expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      rpId: "sandbox.avibe.bot",
+      origin: SANDBOX_ORIGIN,
+      vaultHost: "app.avibe.bot",
+      protectedCount: 0,
+      oldRootSha256: rootWrapMetaSha256(w1),
+      factors: [{ factorId: "f0", credentialId: cred0Id }],
+    }
+    const authAssert: SerializedCredential = {
+      id: b64uLocal(cred0Raw),
+      rawId: cred0Id,
+      type: "public-key",
+      response: {
+        clientDataJSON: b64(utf8.encode(JSON.stringify({
+          type: "webauthn.get",
+          origin: SANDBOX_ORIGIN,
+          challenge: b64uLocal(passkeyRotateAuthorizeChallengeBytes(authCtx)),
+        }))),
+        authenticatorData: b64(new Uint8Array([...createHash("sha256").update("sandbox.avibe.bot").digest(), 0x05, 0, 0, 0, 0])),
+        signature: b64(bytes(0x33, 64)),
+        userHandle: handle1,
+      },
+    }
+    const makeReg = (credRaw: Uint8Array, credId: string, aaguidHex: string) => ({
+      challenge_id: "reg_4l",
+      credential: {
+        id: b64uLocal(credRaw),
+        rawId: credId,
+        type: "public-key" as const,
+        response: {
+          clientDataJSON: b64(utf8.encode(JSON.stringify({ type: "webauthn.create", origin: SANDBOX_ORIGIN, challenge: "AQID" }))),
+          attestationObject: b64(buildCborAttestationObject(aaguidHex, credRaw, 0x5d)),
+        },
+      },
+    })
+
+    // Reject host-supplied allowUnverifiedStoreConfirm fail-closed
+    const hostReject = await rt.rpc("createReplacementPasskey", {
+      rotationId: rotId,
+      serverNonce: srvNonce,
+      vaultUserHandle: handle2,
+      allowUnverifiedStoreConfirm: true,
+      authzRegistrationOptions: { challenge_id: "reg_4l", webauthn: { rp: { id: "sandbox.avibe.bot", name: "Avibe Vault" }, user: { id: handle2, name: "avibe-vault", displayName: "Avibe Vault" }, challenge: "AQID", excludeCredentials: [{ type: "public-key", id: cred0Id }] } },
+    })
+    expect(hostReject.ok).toBe(false)
+    expect(hostReject.error?.code).toBe("invalid_payload")
+
+    const feedbackLog: Array<Record<string, unknown>> = []
+    let activeStep2Popup: { id: string } | undefined
+    const l2PrfBuf = new Uint8Array(prf1)
+    const l3PrfBuf = new Uint8Array(prf2)
+
+    rt.setPopupHandler((popup, req) => {
+      if (req.kind === "passkey-rotate-authorize") {
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "authorization-approved",
+          id: popup.id,
+          result: { kind: "passkey-rotate-unlock", assertion: authAssert, prfOutput: b64(prf0), prfSalt: b64(sharedSalt) },
+        })
+      } else if (req.kind === "passkey-rotate-create") {
+        activeStep2Popup = popup
+        // Attempt 1: Layer 2 same unlisted synced AAGUID -> hard refused ("same-place"), NO confirmAttemptId, wipes l2PrfBuf!
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: 1,
+          credentialId: cred1Id,
+          registration: makeReg(cred1Raw, cred1Id, unlistedA),
+          prfOutput: l2PrfBuf,
+          prfSalt: new Uint8Array(sharedSalt),
+        })
+      }
+    })
+    rt.setPopupMessageHandler((popup, msg) => {
+      if (msg.type !== "passkey-rotate-step2-feedback") return
+      feedbackLog.push(msg)
+      if (feedbackLog.length === 1) {
+        expect(msg.refusal).toBe("same-place")
+        expect(msg.confirmAttemptId).toBeUndefined()
+        expect(Array.from(l2PrfBuf)).toEqual(new Array(32).fill(0))
+        // Attempt 2: Different unlisted AAGUID -> Layer 3 parks candidate ("unknown-store-unconfirmed") with confirmAttemptId!
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-attempt",
+          id: popup.id,
+          attemptId: msg.nextAttemptId as number,
+          credentialId: cred2Id,
+          registration: makeReg(cred2Raw, cred2Id, unlistedB),
+          prfOutput: l3PrfBuf,
+          prfSalt: new Uint8Array(sharedSalt),
+        })
+      } else if (feedbackLog.length === 2) {
+        expect(msg.refusal).toBe("unknown-store-unconfirmed")
+        expect(typeof msg.confirmAttemptId).toBe("number")
+        // User clicks quiet confirm link inside top-level window -> confirmUnverifiedStore: true!
+        rt.dispatch(popup, {
+          build: BUILD,
+          type: "passkey-rotate-step2-confirm-legacy-apple",
+          id: popup.id,
+          attemptId: msg.confirmAttemptId as number,
+        })
+      }
+    })
+
+    const winAuth = "preopen_4layer_auth_123"
+    const authResP = rt.rpc(
+      "authorizePasskeyRotate",
+      { context: authCtx, wrapMeta: w1, existingProviderId: "unknown", existingAaguid: unlistedA },
+      winAuth,
+    )
+    rt.preopenWindow(winAuth)
+    expect((await authResP).ok).toBe(true)
+
+    const createRes = await rt.rpc("createReplacementPasskey", {
+      rotationId: rotId,
+      serverNonce: srvNonce,
+      vaultUserHandle: handle2,
+      existingProviderId: "unknown",
+      existingAaguid: unlistedA,
+      authzRegistrationOptions: {
+        challenge_id: "reg_4l",
+        webauthn: {
+          rp: { id: "sandbox.avibe.bot", name: "Avibe Vault" },
+          user: { id: handle2, name: "avibe-vault", displayName: "Avibe Vault" },
+          challenge: "AQID",
+          excludeCredentials: [{ type: "public-key", id: cred0Id }],
+        },
+      },
+    })
+    expect(activeStep2Popup).toBeDefined()
+    expect(createRes).toMatchObject({
+      ok: true,
+      result: {
+        aaguid: unlistedB,
+        providerId: "unknown",
+        independence: "unverified",
+        confirmUnverifiedStore: true,
+      },
+    })
+    expect(createRes.result?.confirmLegacyNotApple).toBeUndefined()
+    expect(Array.from(l3PrfBuf)).toEqual(new Array(32).fill(0))
+  })
 })

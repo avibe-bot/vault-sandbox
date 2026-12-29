@@ -64,6 +64,7 @@ export const RETRYABLE_PASSKEY_ROTATE_CREATE_CODES = new Set<string>([
   "passkey_same_store",
   "passkey_prf_unavailable",
   "passkey_legacy_apple_unconfirmed",
+  "passkey_unknown_store_unconfirmed",
   "passkey_cancelled",
 ])
 
@@ -86,6 +87,18 @@ export class PasskeyRotateLegacyAppleUnconfirmedError extends RpcError {
       "legacy passkey storage location is unknown; owner confirmation required before saving in Apple Passwords",
     )
     this.name = "PasskeyRotateLegacyAppleUnconfirmedError"
+    this.attemptId = attemptId
+  }
+}
+
+export class PasskeyRotateUnknownStoreUnconfirmedError extends RpcError {
+  readonly attemptId: number
+  constructor(attemptId: number) {
+    super(
+      "passkey_unknown_store_unconfirmed",
+      "new passkey storage location could not be identified; owner confirmation required",
+    )
+    this.name = "PasskeyRotateUnknownStoreUnconfirmedError"
     this.attemptId = attemptId
   }
 }
@@ -144,6 +157,7 @@ export type PasskeyRotateAuthorizePayload = {
   context: PasskeyRotateAuthorizeContext
   wrapMeta: string
   existingProviderId?: PasskeyProviderId | null
+  existingAaguid?: string | null
   uiContext?: PasskeyRotateUiContext
 }
 export type PasskeyRotateCreatePayload = {
@@ -153,6 +167,7 @@ export type PasskeyRotateCreatePayload = {
   authzRegistrationOptions: Record<string, unknown>
   records?: PasskeyRotateRecordInput[]
   existingProviderId?: PasskeyProviderId | null
+  existingAaguid?: string | null
   uiContext?: PasskeyRotateUiContext
 }
 export type PasskeyRotateVerifyPayload = {
@@ -296,9 +311,19 @@ function handleBytes(value: unknown): Uint8Array {
   return bytes
 }
 
+const CANONICAL_AAGUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
 function parseOptionalProviderId(value: unknown): PasskeyProviderId | null | undefined {
   if (value === undefined || value === null) return value
   if (!isPasskeyProviderId(value)) invalid("invalid existingProviderId")
+  return value
+}
+
+function parseOptionalExistingAaguid(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return value
+  if (typeof value !== "string" || !CANONICAL_AAGUID_RE.test(value)) {
+    invalid("invalid existingAaguid")
+  }
   return value
 }
 
@@ -745,12 +770,16 @@ function parseRevokeSampleRecord(raw: unknown): PasskeyRotateRevokeSampleRecord 
 
 export function parsePasskeyRotateAuthorizePayload(value: unknown, location: PasskeyRotateLocation, now = Date.now()): PasskeyRotateAuthorizePayload {
   return checked(() => {
-    const p = exact(value, ["context", "wrapMeta"], ["existingProviderId", "uiContext"])
+    const p = exact(value, ["context", "wrapMeta"], ["existingProviderId", "existingAaguid", "uiContext"])
     const context = parseContext(p.context, location, PASSKEY_ROTATE_AUTHORIZE_PURPOSE, now) as PasskeyRotateAuthorizeContext
-    if (context.mode === undefined && (Object.hasOwn(p, "existingProviderId") || Object.hasOwn(p, "uiContext"))) {
-      invalid("existingProviderId and uiContext are not valid on legacy rotation")
+    if (
+      context.mode === undefined &&
+      (Object.hasOwn(p, "existingProviderId") || Object.hasOwn(p, "existingAaguid") || Object.hasOwn(p, "uiContext"))
+    ) {
+      invalid("existingProviderId, existingAaguid, and uiContext are not valid on legacy rotation")
     }
     const existingProviderId = parseOptionalProviderId(p.existingProviderId)
+    const existingAaguid = parseOptionalExistingAaguid(p.existingAaguid)
     const uiContext = parseOptionalUiContext(p.uiContext)
     const wrapMeta = text(p.wrapMeta, MAX_JSON)
     const rawMeta = parseWrapMeta(parseJson(wrapMeta) as WrapMeta)
@@ -775,6 +804,7 @@ export function parsePasskeyRotateAuthorizePayload(value: unknown, location: Pas
       context,
       wrapMeta,
       ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+      ...(existingAaguid !== undefined ? { existingAaguid } : {}),
       ...(uiContext !== undefined ? { uiContext } : {}),
     }
   })
@@ -782,12 +812,12 @@ export function parsePasskeyRotateAuthorizePayload(value: unknown, location: Pas
 
 export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCreatePayload {
   return checked(() => {
-    // Reject allowLegacyAppleConfirm from the host page: legacy Apple confirmation
-    // is permitted ONLY from an explicit click inside the top-level sandbox window.
+    // Reject allowLegacyAppleConfirm / allowUnverifiedStoreConfirm from the host page:
+    // override confirmations are permitted ONLY from an explicit click inside the top-level sandbox window.
     const raw = exact(
       value,
       ["rotationId", "serverNonce", "vaultUserHandle", "authzRegistrationOptions"],
-      ["records", "existingProviderId", "uiContext"],
+      ["records", "existingProviderId", "existingAaguid", "uiContext"],
     )
     const rotationId = text(raw.rotationId, 128, TOKEN)
     const serverNonce = text(raw.serverNonce, 128, TOKEN)
@@ -795,6 +825,7 @@ export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCr
     handleBytes(vaultUserHandle)
     const authzRegistrationOptions = object(snapshot(raw.authzRegistrationOptions, MAX_JSON))
     const existingProviderId = parseOptionalProviderId(raw.existingProviderId)
+    const existingAaguid = parseOptionalExistingAaguid(raw.existingAaguid)
     const uiContext = parseOptionalUiContext(raw.uiContext)
     const records = raw.records !== undefined ? parseRecordInputList(snapshot(raw.records, MAX_RECORDS_JSON)) : undefined
     return {
@@ -804,6 +835,7 @@ export function parsePasskeyRotateCreatePayload(value: unknown): PasskeyRotateCr
       authzRegistrationOptions,
       ...(records !== undefined ? { records } : {}),
       ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+      ...(existingAaguid !== undefined ? { existingAaguid } : {}),
       ...(uiContext !== undefined ? { uiContext } : {}),
     }
   })
@@ -977,7 +1009,10 @@ async function authenticatedMetadata(context: SignedContext, wrapMeta: string, v
 
 // The slot stays reachable during both async transitions, so a reset can wipe
 // custody immediately. A stale continuation must never publish or erase a successor.
-type PendingLegacyAppleCandidate = {
+type PendingPasskeyConfirmKind = "legacy_apple" | "unknown_store"
+
+type PendingPasskeyCandidate = {
+  confirmKind: PendingPasskeyConfirmKind
   attemptId: number
   rotationId: string
   serverNonce: string
@@ -988,6 +1023,8 @@ type PendingLegacyAppleCandidate = {
   prfOutput: Uint8Array
   prfSalt: Uint8Array
   records?: PasskeyRotateRecordInput[]
+  existingProviderId: PasskeyProviderId | null
+  existingAaguid: string | null
   provider: PasskeyProviderClassification
 }
 
@@ -1007,6 +1044,7 @@ type RotationSession = {
   oldPrfSalt: Uint8Array | null
   authorizingPrfOutput: Uint8Array | null
   existingProviderId: PasskeyProviderId | null
+  existingAaguid: string | null
   oldVaultUserHandle?: string
   oldRootMetaNonce?: string
   oldUserId: string | null
@@ -1018,7 +1056,7 @@ type RotationSession = {
   lastAttemptId: number
   activeCreateAttemptId: number | null
   rejectedCredentialIds: Uint8Array[]
-  pendingCandidate: PendingLegacyAppleCandidate | null
+  pendingCandidate: PendingPasskeyCandidate | null
   madePasskey: boolean
   expiresAtMs: number
   controller: AbortController
@@ -1224,8 +1262,12 @@ export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCr
   }
   const session = authorized(payload.rotationId, now)
   if (session.mode === undefined) {
-    if (payload.records !== undefined || payload.existingProviderId !== undefined) {
-      invalid("legacy rotation does not accept records or existingProviderId")
+    if (
+      payload.records !== undefined ||
+      payload.existingProviderId !== undefined ||
+      payload.existingAaguid !== undefined
+    ) {
+      invalid("legacy rotation does not accept records, existingProviderId, or existingAaguid")
     }
   }
   if (session.mode !== "replace" && payload.records !== undefined) {
@@ -1237,6 +1279,13 @@ export function assertReplacementPasskeyCreationAllowed(payload: PasskeyRotateCr
     payload.existingProviderId !== session.existingProviderId
   ) {
     invalid("existingProviderId mismatch between authorize and create")
+  }
+  if (
+    session.existingAaguid !== null &&
+    payload.existingAaguid !== undefined &&
+    payload.existingAaguid !== session.existingAaguid
+  ) {
+    invalid("existingAaguid mismatch between authorize and create")
   }
   const retainsVaultUserHandle = session.mode === "add" || (session.mode === "replace" && session.oldCopyCount === 2)
   if (!retainsVaultUserHandle) {
@@ -1399,11 +1448,12 @@ export async function beginAuthorizedRotationSession(
     throw new RpcError("authorization_cancelled", "passkey rotation cancelled", true)
   }
   const now = input.now ?? Date.now()
-  const { context, wrapMeta, existingProviderId } = parsePasskeyRotateAuthorizePayload(
+  const { context, wrapMeta, existingProviderId, existingAaguid } = parsePasskeyRotateAuthorizePayload(
     {
       context: input.context,
       wrapMeta: input.wrapMeta,
       ...(input.existingProviderId !== undefined ? { existingProviderId: input.existingProviderId } : {}),
+      ...(input.existingAaguid !== undefined ? { existingAaguid: input.existingAaguid } : {}),
     },
     sandboxLocation(input.context),
     now,
@@ -1445,6 +1495,7 @@ export async function beginAuthorizedRotationSession(
     oldPrfSalt: needsSharedSaltAndPrf ? base64ToBytes(authorizingCopy.prf_salt) : null,
     authorizingPrfOutput: needsSharedSaltAndPrf ? new Uint8Array(input.prfOutput) : null,
     existingProviderId: existingProviderId ?? null,
+    existingAaguid: existingAaguid ?? null,
     oldVaultUserHandle: meta.vault_user_handle,
     ...(meta.root_meta ? { oldRootMetaNonce: meta.root_meta.nonce } : {}),
     oldUserId: assertion.response.userHandle as string | null,
@@ -1579,11 +1630,13 @@ export type ReplacementCreationResult = {
   rewrappedDigest?: string
   provider?: PasskeyProviderClassification
   confirmLegacyNotApple?: true
+  confirmUnverifiedStore?: true
 }
 
 export type LegacyAppleConfirmResult = ReplacementCreationResult & {
   registration: AuthzRegistration
-  confirmLegacyNotApple: true
+  confirmLegacyNotApple?: true
+  confirmUnverifiedStore?: true
 }
 
 function inspectBoundRegistration(registration: AuthzRegistration, credentialId: string): PasskeyProviderClassification {
@@ -1894,11 +1947,23 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
       invalid("existingProviderId mismatch between authorize and create")
     }
     const effectiveExistingProviderId = input.existingProviderId ?? session.existingProviderId
+    if (
+      session.existingAaguid !== null &&
+      input.existingAaguid !== undefined &&
+      input.existingAaguid !== session.existingAaguid
+    ) {
+      invalid("existingAaguid mismatch between authorize and create")
+    }
+    const effectiveExistingAaguid = input.existingAaguid ?? session.existingAaguid
 
     // --- Path A: Legacy 1-key rotation (mode === undefined) ---
     if (session.mode === undefined) {
-      if (input.records !== undefined || input.existingProviderId !== undefined) {
-        invalid("legacy rotation does not accept records or existingProviderId")
+      if (
+        input.records !== undefined ||
+        input.existingProviderId !== undefined ||
+        input.existingAaguid !== undefined
+      ) {
+        invalid("legacy rotation does not accept records, existingProviderId, or existingAaguid")
       }
       distinctHandle(session, vaultUserHandle)
       const metadata = session.existingRootMeta
@@ -1965,19 +2030,28 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
         throw new RpcError("passkey_same_store", "second passkey returned identical PRF output")
       }
       try {
-        // Never accept host-side allowLegacyAppleConfirm here: legacy Apple confirmation
-        // requires an explicit top-level sandbox window click via confirmPendingLegacyApplePasskeyCreation.
+        // Never accept host-side confirm flags here: both legacy-Apple and unknown-store
+        // confirmations require an explicit top-level sandbox window click via
+        // confirmPendingLegacyApplePasskeyCreation.
         provider = assertIndependentPasskeyStore(effectiveExistingProviderId, inspected, {
+          existingAaguid: effectiveExistingAaguid,
           allowLegacyAppleConfirm: false,
+          allowUnverifiedStoreConfirm: false,
         })
       } catch (error) {
-        if (error instanceof RpcError && error.code === "passkey_legacy_apple_unconfirmed") {
+        if (
+          error instanceof RpcError &&
+          (error.code === "passkey_legacy_apple_unconfirmed" || error.code === "passkey_unknown_store_unconfirmed")
+        ) {
           checkOwned()
+          const confirmKind: PendingPasskeyConfirmKind =
+            error.code === "passkey_legacy_apple_unconfirmed" ? "legacy_apple" : "unknown_store"
           // Option A: park candidate directly inside the active session (taking ownership
           // of prfOutput Uint8Array without copying so destroy()/retry/revoke/confirm
           // zeroes the exact byte buffer in place).
           session.madePasskey = true
           session.pendingCandidate = {
+            confirmKind,
             attemptId: currentAttemptId,
             rotationId,
             serverNonce,
@@ -1988,13 +2062,17 @@ export async function completeReplacementPasskeyCreation(input: ReplacementInput
             prfOutput,
             prfSalt: new Uint8Array(prfSalt),
             ...(input.records !== undefined ? { records: parseRecordInputList(input.records) } : {}),
+            existingProviderId: effectiveExistingProviderId,
+            existingAaguid: effectiveExistingAaguid,
             provider: inspected,
           }
           session.phase = "authorized"
           session.activeCreateAttemptId = null
           keepSessionAlive = true
           parkedPendingCandidate = true
-          throw new PasskeyRotateLegacyAppleUnconfirmedError(currentAttemptId)
+          throw confirmKind === "legacy_apple"
+            ? new PasskeyRotateLegacyAppleUnconfirmedError(currentAttemptId)
+            : new PasskeyRotateUnknownStoreUnconfirmedError(currentAttemptId)
         }
         if (error instanceof RpcError && (error.code === "passkey_same_store_apple" || error.code === "passkey_same_store")) {
           recordRejectedCredentialId(session, credentialId)
@@ -2089,6 +2167,16 @@ export async function confirmPendingLegacyApplePasskeyCreation(input: {
     ) {
       invalid("replacement credential matches an existing credential")
     }
+    if (session.authorizingPrfOutput && equalBytes(pending.prfOutput, session.authorizingPrfOutput)) {
+      throw new RpcError("passkey_same_store", "second passkey returned identical PRF output")
+    }
+    // Defense in depth: re-assert store independence allowing ONLY this candidate's
+    // parked confirmKind (never bypasses Layer 1/2 hard refusals or cross-kind flags).
+    assertIndependentPasskeyStore(pending.existingProviderId, pending.provider, {
+      existingAaguid: pending.existingAaguid,
+      allowLegacyAppleConfirm: pending.confirmKind === "legacy_apple",
+      allowUnverifiedStoreConfirm: pending.confirmKind === "unknown_store",
+    })
     const result = await wrapAndFinalizeExplicitCandidate({
       session,
       attemptId: confirmAttemptOwnerId,
@@ -2106,7 +2194,9 @@ export async function confirmPendingLegacyApplePasskeyCreation(input: {
     return {
       ...result,
       registration: pending.registration,
-      confirmLegacyNotApple: true,
+      ...(pending.confirmKind === "legacy_apple"
+        ? { confirmLegacyNotApple: true as const }
+        : { confirmUnverifiedStore: true as const }),
     }
   } finally {
     pending.prfOutput.fill(0)

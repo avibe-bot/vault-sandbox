@@ -319,6 +319,102 @@ describe("passkeyRotateUi Tap 1 / Waiting / Tap 2 / Tap 3 cards", () => {
     expect(t(rep2Unrec.quietConfirmLabel as string)).toBe("另一把不在苹果「密码」里，就存这里")
     expect(t(rep2Unrec.secondaryLinkLabel as string)).toBe("手边没有新的，先让旧的作废")
 
+    // Designer #2: Layer 2 same-place refusal when staying key has NO known name (null / undefined / "unknown")
+    // MUST NOT guess Apple Passwords in the refusal alert or aside!
+    const refusalAlertAndAside = (facts: Parameters<typeof renderFacts>[0]) => {
+      const root = renderFacts(facts)
+      const hits: string[] = []
+      const walk = (node: typeof root) => {
+        if (node.className.includes("pk-two-alert") || node.className.includes("pk-two-aside")) {
+          hits.push(collectText(node))
+        }
+        for (const child of node.children) walk(child)
+      }
+      walk(root)
+      return hits.join(" ")
+    }
+    for (const unknownStaying of [null, undefined, "unknown"] as const) {
+      const noNameAdd = passkeyRotateCreateCard("demo-app.avibe.bot", {
+        mode: "add",
+        existingProviderId: unknownStaying,
+        refusal: "same-place",
+      })
+      const noNameAddText = refusalAlertAndAside(noNameAdd.passkeyRotate)
+      expect(noNameAddText).toContain("这把和第一把存在同一个位置，没有加到保险库里。请选别的位置再试一次。")
+      expect(noNameAddText).toContain("那个位置里会多出今天建的这把，留着不碍事。先别去删，免得删错原来那把。")
+      expect(noNameAddText).not.toContain("苹果「密码」")
+
+      const noNameRep = passkeyRotateCreateCard("demo-app.avibe.bot", {
+        mode: "replace",
+        twoKey: true,
+        existingProviderId: unknownStaying,
+        refusal: "same-place",
+      })
+      const noNameRepText = refusalAlertAndAside(noNameRep.passkeyRotate)
+      expect(noNameRepText).toContain("这把和另一把存在同一个位置，没有加到保险库里。请选别的位置再试一次。")
+      expect(noNameRepText).toContain("那个位置里会多出今天建的这把，留着不碍事。先别去删，免得删错原来那把。")
+      expect(noNameRepText).not.toContain("苹果「密码」")
+    }
+
+    // Layer 3 unknown-store-unconfirmed (ZH): verbatim copy + CRITICAL hint visibility rule
+    for (const stayingWithHint of ["apple_passwords", "unknown", null, undefined] as const) {
+      const unkAdd = passkeyRotateCreateCard("demo-app.avibe.bot", {
+        mode: "add",
+        existingProviderId: stayingWithHint,
+        refusal: "unknown-store-unconfirmed",
+        confirmAttemptId: 2,
+      })
+      const unkAddText = collectText(renderFacts(unkAdd.passkeyRotate))
+      expect(unkAddText).toContain("认不出这把存在哪里，它可能和第一把在同一个位置，所以没有加到保险库里。请把这把存到别的地方。")
+      expect(unkAddText).toContain("那个位置里会多出今天建的这把，留着不碍事。先别去删，免得删错原来那把。")
+      expect(t(unkAdd.quietConfirmHint as string)).toBe("拿不准就打开「密码」搜 avibe-vault：不止一把，这把和第一把多半都在里面。")
+      expect(t(unkAdd.quietConfirmLabel as string)).toBe("它和第一把不在同一个位置，就存这里")
+      expect(unkAdd.quietConfirmAttemptId).toBe(2)
+
+      const unkRep = passkeyRotateCreateCard("demo-app.avibe.bot", {
+        mode: "replace",
+        twoKey: true,
+        existingProviderId: stayingWithHint,
+        refusal: "unknown-store-unconfirmed",
+        confirmAttemptId: 3,
+      })
+      const unkRepText = collectText(renderFacts(unkRep.passkeyRotate))
+      expect(unkRepText).toContain("认不出这把存在哪里，它可能和另一把在同一个位置，所以没有加到保险库里。请把这把存到别的地方。")
+      expect(unkRepText).toContain("那个位置里会多出今天建的这把，留着不碍事。先别去删，免得删错原来那把。")
+      expect(t(unkRep.quietConfirmHint as string)).toBe("拿不准就打开「密码」搜 avibe-vault：不止一把，这把和另一把多半都在里面。")
+      expect(t(unkRep.quietConfirmLabel as string)).toBe("它和另一把不在同一个位置，就存这里")
+    }
+    // Staying key known to be non-Apple -> MUST OMIT hint line completely, keeping ONLY quiet confirm link!
+    for (const nonApple of [
+      "1password",
+      "bitwarden",
+      "dashlane",
+      "proton_pass",
+      "keepassxc",
+      "google_password_manager",
+      "chrome_mac",
+      "security_key",
+    ] as const) {
+      const unkNoHintAdd = passkeyRotateCreateCard("demo-app.avibe.bot", {
+        mode: "add",
+        existingProviderId: nonApple,
+        refusal: "unknown-store-unconfirmed",
+        confirmAttemptId: 4,
+      })
+      expect(unkNoHintAdd.quietConfirmHint).toBeUndefined()
+      expect(t(unkNoHintAdd.quietConfirmLabel as string)).toBe("它和第一把不在同一个位置，就存这里")
+
+      const unkNoHintRep = passkeyRotateCreateCard("demo-app.avibe.bot", {
+        mode: "replace",
+        twoKey: true,
+        existingProviderId: nonApple,
+        refusal: "unknown-store-unconfirmed",
+        confirmAttemptId: 4,
+      })
+      expect(unkNoHintRep.quietConfirmHint).toBeUndefined()
+      expect(t(unkNoHintRep.quietConfirmLabel as string)).toBe("它和另一把不在同一个位置，就存这里")
+    }
+
     // Replace Step 1 locked backup wording + Revoke card
     const rep1 = passkeyRotateAuthorizeCard(authorizeContext({ mode: "replace" }), {
       twoKey: true,
@@ -382,6 +478,79 @@ describe("passkeyRotateUi Tap 1 / Waiting / Tap 2 / Tap 3 cards", () => {
       otherKey: { providerId: "1password", createdAt: "2026-01-04T08:00:00Z" },
     })
     expect(t((unplacedFailEn.title as { key: string; params: Record<string, string> }).key, (unplacedFailEn.title as { key: string; params: Record<string, string> }).params)).toMatch(/^Passkey created /)
+
+    // Designer #2 & #3 & Layer 3 exact EN copy
+    const enNoNameAdd = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "add",
+      existingProviderId: "unknown",
+      refusal: "same-place",
+    })
+    const enNoNameAddText = refusalAlertAndAside(enNoNameAdd.passkeyRotate)
+    expect(enNoNameAddText).toContain(
+      "This passkey was saved in the same place as the first one, so it was not added to your vault. Choose another place and try again.",
+    )
+    expect(enNoNameAddText).not.toContain("Apple Passwords")
+
+    const enNoNameRep = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "replace",
+      twoKey: true,
+      existingProviderId: null,
+      refusal: "same-place",
+    })
+    const enNoNameRepText = refusalAlertAndAside(enNoNameRep.passkeyRotate)
+    expect(enNoNameRepText).toContain(
+      "This passkey was saved in the same place as the other one, so it was not added to your vault. Choose another place and try again.",
+    )
+    expect(enNoNameRepText).not.toContain("Apple Passwords")
+
+    const enLegAdd = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "add",
+      existingProviderId: null,
+      refusal: "legacy-apple-unconfirmed",
+      confirmAttemptId: 1,
+    })
+    expect(t(enLegAdd.quietConfirmHint as string)).toBe(
+      "If unsure, search for avibe-vault in Passwords: if there is more than one, the first passkey is likely there too.",
+    )
+    const enLegRep = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "replace",
+      twoKey: true,
+      existingProviderId: null,
+      refusal: "legacy-apple-unconfirmed",
+      confirmAttemptId: 1,
+    })
+    expect(t(enLegRep.quietConfirmHint as string)).toBe(
+      "If unsure, search for avibe-vault in Passwords: if there is more than one, the other passkey is likely there too.",
+    )
+
+    const enUnkAdd = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "add",
+      existingProviderId: "apple_passwords",
+      refusal: "unknown-store-unconfirmed",
+      confirmAttemptId: 2,
+    })
+    expect(collectText(renderFacts(enUnkAdd.passkeyRotate))).toContain(
+      "Avibe can't tell where this passkey is stored. It may be in the same place as the first one, so it was not added to your vault. Save it in a different place.",
+    )
+    expect(t(enUnkAdd.quietConfirmHint as string)).toBe(
+      "If unsure, search for avibe-vault in Passwords: if there is more than one, this one and the first are likely both there.",
+    )
+    expect(t(enUnkAdd.quietConfirmLabel as string)).toBe("It is not in the same place as the first one — save it here")
+
+    const enUnkRep = passkeyRotateCreateCard("demo-app.avibe.bot", {
+      mode: "replace",
+      twoKey: true,
+      existingProviderId: "unknown",
+      refusal: "unknown-store-unconfirmed",
+      confirmAttemptId: 2,
+    })
+    expect(collectText(renderFacts(enUnkRep.passkeyRotate))).toContain(
+      "Avibe can't tell where this passkey is stored. It may be in the same place as the other one, so it was not added to your vault. Save it in a different place.",
+    )
+    expect(t(enUnkRep.quietConfirmHint as string)).toBe(
+      "If unsure, search for avibe-vault in Passwords: if there is more than one, this one and the other are likely both there.",
+    )
+    expect(t(enUnkRep.quietConfirmLabel as string)).toBe("It is not in the same place as the other one — save it here")
 
     // Waiting spec for two-passkeys add/replace uses 「第 2 步，共 3 步」 (not legacy 「更换通行密钥 · 第 2 次」)
     setLocale("zh")
