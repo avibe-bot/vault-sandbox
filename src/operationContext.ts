@@ -40,7 +40,18 @@ const MAX_CONSUMED_REQUEST_IDS = 512
 const REPLAY_STORAGE_KEY = "avibe-vault-signed-context-replay:v2"
 const REPLAY_CHANNEL_NAME = "avibe-vault-signed-context-replay:v2"
 const REPLAY_LOCK_NAME = "avibe-vault-signed-context-replay:v2"
+const REPLAY_CLAIM_X_KEY = "avibe-vault-signed-context-claim:x:v1"
+const REPLAY_CLAIM_Y_KEY = "avibe-vault-signed-context-claim:y:v1"
+const CLAIM_LEASE_TTL_MS = 3_000
+const CLAIM_SETTLE_MS = 80
+// A keepOpen popup can background the claiming iframe and clamp timers to ~1 s.
+const CLAIM_SETTLE_MAX_MS = 1_500
+const CLAIM_LEASE_MARGIN_MS = 1_000
+const CLAIM_CLOCK_SKEW_MS = 1_000
+const MAX_CLAIM_ATTEMPTS = 5
 const consumedRequestIds = new Map<string, number>()
+let inProcessClaimTail = Promise.resolve()
+let replayStorageWindow: Window | null = null
 let replayHydrated = false
 let replayChannel: BroadcastChannel | null = null
 
@@ -265,45 +276,80 @@ function sharedReplayStorage(required: boolean): Storage | null {
   return storage
 }
 
-function parseReplayEntries(value: unknown, now: number): Map<string, number> {
+function parseReplayEntries(value: unknown, now: number, strict = false): Map<string, number> {
   const parsed = new Map<string, number>()
-  if (!isRecord(value) || value.version !== 2 || !Array.isArray(value.entries)) return parsed
+  if (!isRecord(value) || value.version !== 2 || !Array.isArray(value.entries)) {
+    if (strict) throw replayStateUnavailable()
+    return parsed
+  }
   for (const entry of value.entries) {
-    if (!Array.isArray(entry) || entry.length !== 2) continue
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" || !entry[0]
+      || typeof entry[1] !== "number" || !Number.isFinite(entry[1])) {
+      if (strict) throw replayStateUnavailable()
+      continue
+    }
     const [requestId, expiresAt] = entry
-    if (typeof requestId !== "string" || requestId.length === 0 || typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) continue
     if (expiresAt > now) parsed.set(requestId, Math.max(parsed.get(requestId) ?? 0, expiresAt))
   }
   return parsed
 }
 
-function persistConsumedRequestIds(now = Date.now(), required = false): void {
+type ClaimGuard = { assertOwned: () => void; previousSnapshot: string | null }
+
+function persistConsumedRequestIds(now = Date.now(), required = false, guard?: ClaimGuard): void {
   pruneExpiredConsumedRequestIds(now)
   const storage = sharedReplayStorage(required)
   if (!storage) return
+  const snapshot = JSON.stringify({ version: 2, entries: [...consumedRequestIds] })
+  if (guard) {
+    if (storage.getItem(REPLAY_STORAGE_KEY) !== guard.previousSnapshot) throw replayContention()
+    guard.assertOwned()
+  }
   try {
-    storage.setItem(REPLAY_STORAGE_KEY, JSON.stringify({ version: 2, entries: [...consumedRequestIds] }))
+    storage.setItem(REPLAY_STORAGE_KEY, snapshot)
   } catch {
     if (required && shouldRequireSharedReplayState()) throw replayStateUnavailable()
     // Non-browser tests and legacy contexts retain in-memory protection.
   }
+  if (guard) {
+    // Confirm the entire batch (including earlier replay records) survived.
+    if (storage.getItem(REPLAY_STORAGE_KEY) !== snapshot) throw replayContention()
+    guard.assertOwned()
+  }
 }
 
-function applyConsumedRequestIdEntries(entries: Iterable<[string, number]>, now = Date.now(), persist = true): void {
+function applyConsumedRequestIdEntries(entries: Iterable<[string, number]>, now: number): void {
   for (const [requestId, expiresAt] of entries) {
     if (expiresAt > now) consumedRequestIds.set(requestId, Math.max(consumedRequestIds.get(requestId) ?? 0, expiresAt))
   }
-  if (persist) persistConsumedRequestIds(now)
+  pruneExpiredConsumedRequestIds(now)
+}
+
+// Only the claimant writes the replay snapshot. A delayed notification must
+// never flush an older receiver's cache over a more recent commit.
+function onReplayStorage(event: StorageEvent): void {
+  if (event.key !== REPLAY_STORAGE_KEY || typeof event.newValue !== "string") return
+  const now = Date.now()
+  try {
+    applyConsumedRequestIdEntries(parseReplayEntries(JSON.parse(event.newValue), now), now)
+  } catch {
+    // The required storage read at claim time still fails closed on invalid JSON.
+  }
 }
 
 function ensureReplayChannel(): void {
+  if (!replayStorageWindow && typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("storage", onReplayStorage)
+    replayStorageWindow = window
+  }
   if (replayChannel || typeof BroadcastChannel === "undefined") return
   try {
     replayChannel = new BroadcastChannel(REPLAY_CHANNEL_NAME)
     replayChannel.addEventListener("message", (event) => {
       const record = isRecord(event.data) ? event.data : null
       if (!record || record.type !== "signed-context-consumed") return
-      applyConsumedRequestIdEntries(parseReplayEntries({ version: 2, entries: record.entries }, Date.now()))
+      const now = Date.now()
+      applyConsumedRequestIdEntries(parseReplayEntries({ version: 2, entries: record.entries }, now), now)
     })
   } catch {
     replayChannel = null
@@ -317,16 +363,19 @@ function hydrateConsumedRequestIds(now = Date.now()): void {
   replayHydrated = true
 }
 
-function refreshConsumedRequestIdsFromStorage(now = Date.now(), required = false): void {
+function refreshConsumedRequestIdsFromStorage(now = Date.now(), required = false, strict = false): string | null {
   ensureReplayChannel()
   const storage = sharedReplayStorage(required)
-  if (!storage) return
+  if (!storage) return null
   try {
-    applyConsumedRequestIdEntries(parseReplayEntries(JSON.parse(storage.getItem(REPLAY_STORAGE_KEY) ?? "null"), now), now, false)
-    pruneExpiredConsumedRequestIds(now)
+    const snapshot = storage.getItem(REPLAY_STORAGE_KEY)
+    if (snapshot !== null) applyConsumedRequestIdEntries(parseReplayEntries(JSON.parse(snapshot), now, strict), now)
+    else pruneExpiredConsumedRequestIds(now)
+    return snapshot
   } catch {
     if (required && shouldRequireSharedReplayState()) throw replayStateUnavailable()
     persistConsumedRequestIds(now)
+    return null
   }
 }
 
@@ -352,11 +401,121 @@ function lockManager(): LockManagerLike | null {
   return locks as LockManagerLike
 }
 
-async function withReplayClaimLock<T>(callback: () => T | Promise<T>): Promise<T> {
+function replayContention(): RpcError {
+  return new RpcError("context_replay_contention", "signed context replay claim could not be serialized", true)
+}
+
+function readLease(storage: Storage): { token: string; expiresAt: number } | null {
+  const raw = storage.getItem(REPLAY_CLAIM_Y_KEY)
+  if (raw === null) return null
+  const lease: unknown = JSON.parse(raw)
+  if (!isRecord(lease) || typeof lease.token !== "string" || !lease.token
+    || typeof lease.expiresAt !== "number" || !Number.isSafeInteger(lease.expiresAt)
+    || lease.expiresAt > Date.now() + CLAIM_LEASE_TTL_MS + CLAIM_CLOCK_SKEW_MS) throw replayStateUnavailable()
+  return { token: lease.token, expiresAt: lease.expiresAt }
+}
+
+function claimToken(): string {
+  if (crypto.randomUUID) return crypto.randomUUID()
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+// Without Web Locks, X detects a competing entrant and Y is the expiring
+// lease. Notifications can veto a claim, never establish ownership. This
+// depends on shared storage becoming visible during settle; it is not CAS.
+async function tryReplayClaim(storage: Storage, commit: (assertOwned: () => void) => void): Promise<boolean> {
+  const token = claimToken()
+  const busy = () => {
+    const lease = readLease(storage)
+    return lease && lease.token !== token && lease.expiresAt > Date.now()
+  }
+  if (busy()) return false
+
+  let sawCompetition = false
+  const onClaim = (event: MessageEvent) => {
+    if (event.data?.type === "signed-context-claim" && event.data.token !== token) sawCompetition = true
+  }
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === REPLAY_CLAIM_X_KEY || event.key === REPLAY_CLAIM_Y_KEY || event.key === REPLAY_STORAGE_KEY) {
+      sawCompetition = true
+    }
+  }
+  const channel = replayChannel
+  try {
+    window.addEventListener("storage", onStorage)
+    channel?.addEventListener("message", onClaim)
+    storage.setItem(REPLAY_CLAIM_X_KEY, token)
+    if (busy()) return false
+    const started = Date.now()
+    const monotonic = globalThis.performance?.now()
+    storage.setItem(REPLAY_CLAIM_Y_KEY, JSON.stringify({ token, expiresAt: started + CLAIM_LEASE_TTL_MS }))
+    try {
+      channel?.postMessage({ type: "signed-context-claim", token })
+    } catch {
+      // Best effort; storage is required even when the channel works.
+    }
+
+    const ownsClaim = () => {
+      const x = storage.getItem(REPLAY_CLAIM_X_KEY)
+      const y = readLease(storage)
+      const now = Date.now()
+      return !sawCompetition && x === token && y?.token === token && y.expiresAt - now >= CLAIM_LEASE_MARGIN_MS
+        && now >= started && now - started <= CLAIM_SETTLE_MAX_MS
+        && (monotonic === undefined || performance.now() - monotonic <= CLAIM_SETTLE_MAX_MS)
+    }
+    await delay(CLAIM_SETTLE_MS)
+    if (!ownsClaim()) return false
+    // Do not yield between the final refresh, ownership checks and write.
+    commit(() => { if (!ownsClaim()) throw replayContention() })
+    return true
+  } finally {
+    window.removeEventListener("storage", onStorage)
+    channel?.removeEventListener("message", onClaim)
+    // Cleanup must not change the commit outcome or mask its error.
+    try {
+      if (readLease(storage)?.token === token) storage.removeItem(REPLAY_CLAIM_Y_KEY)
+    } catch {
+      // The lease expires independently of cleanup.
+    }
+    try {
+      if (storage.getItem(REPLAY_CLAIM_X_KEY) === token) storage.removeItem(REPLAY_CLAIM_X_KEY)
+    } catch {
+      // The next entrant overwrites X.
+    }
+  }
+}
+
+async function claimWithoutWebLocks(contexts: SignedOperationContext[], now: number): Promise<void> {
+  const storage = sharedReplayStorage(true)
+  if (!storage) throw replayStateUnavailable()
+  // Never use a stale timestamp after queueing, backoff or tab suspension.
+  const claimTime = () => Math.max(now, Date.now())
+  try {
+    for (let attempt = 0; attempt < MAX_CLAIM_ATTEMPTS; attempt++) {
+      if (attempt > 0) await delay(50 + crypto.getRandomValues(new Uint32Array(1))[0] % 71)
+      refreshConsumable(contexts, claimTime())
+      if (await tryReplayClaim(storage, (assertOwned) => commitReplay(contexts, claimTime(), assertOwned))) return
+    }
+    refreshConsumable(contexts, claimTime())
+    throw replayContention()
+  } catch (error) {
+    if (error instanceof RpcError) throw error
+    throw replayStateUnavailable()
+  }
+}
+
+async function withReplayClaimLock(contexts: SignedOperationContext[], now: number): Promise<void> {
+  const callback = () => commitReplay(contexts, now)
   const locks = lockManager()
   if (locks) return await locks.request(REPLAY_LOCK_NAME, { mode: "exclusive" }, callback)
   if (typeof window !== "undefined") {
-    throw new RpcError("context_replay_lock_unavailable", "signed context replay lock is unavailable", true)
+    const claim = inProcessClaimTail.then(() => claimWithoutWebLocks(contexts, now))
+    inProcessClaimTail = claim.catch(() => {})
+    return await claim
   }
   return await callback()
 }
@@ -387,25 +546,26 @@ export function assertSignedOperationContextsConsumable(contexts: Iterable<Signe
   void consumableRequestIds(contexts, now)
 }
 
+function refreshConsumable(contexts: SignedOperationContext[], now: number, strict = true) {
+  const previousSnapshot = refreshConsumedRequestIdsFromStorage(now, shouldRequireSharedReplayState(), strict)
+  return { previousSnapshot, unique: consumableRequestIds(contexts, now) }
+}
+
+function commitReplay(contexts: SignedOperationContext[], now: number, assertOwned?: () => void): void {
+  const { unique, previousSnapshot } = refreshConsumable(contexts, now, !!assertOwned)
+  // consumableRequestIds rejected every id already in the cache.
+  for (const [requestId, expiresAt] of unique) consumedRequestIds.set(requestId, expiresAt)
+  try {
+    persistConsumedRequestIds(now, shouldRequireSharedReplayState(), assertOwned ? { assertOwned, previousSnapshot } : undefined)
+  } catch (error) {
+    for (const requestId of unique.keys()) consumedRequestIds.delete(requestId)
+    throw error
+  }
+  broadcastConsumedRequestIds([...unique])
+}
+
 export async function consumeSignedOperationContexts(contexts: Iterable<SignedOperationContext>, now = Date.now()): Promise<void> {
-  const contextList = [...contexts]
-  await withReplayClaimLock(() => {
-    refreshConsumedRequestIdsFromStorage(now, shouldRequireSharedReplayState())
-    const unique = consumableRequestIds(contextList, now)
-    const previous = new Map<string, number | undefined>()
-    for (const requestId of unique.keys()) previous.set(requestId, consumedRequestIds.get(requestId))
-    for (const [requestId, expiresAt] of unique) consumedRequestIds.set(requestId, expiresAt)
-    try {
-      persistConsumedRequestIds(now, shouldRequireSharedReplayState())
-    } catch (error) {
-      for (const [requestId, expiresAt] of previous) {
-        if (expiresAt === undefined) consumedRequestIds.delete(requestId)
-        else consumedRequestIds.set(requestId, expiresAt)
-      }
-      throw error
-    }
-    broadcastConsumedRequestIds([...unique])
-  })
+  await withReplayClaimLock([...contexts], now)
 }
 
 export async function verifyAndConsumeSignedOperationContext(input: {
@@ -423,9 +583,15 @@ export function resetSignedContextReplayCacheForTests(options: { clearPersistent
   replayHydrated = false
   replayChannel?.close()
   replayChannel = null
+  replayStorageWindow?.removeEventListener("storage", onReplayStorage)
+  replayStorageWindow = null
+  inProcessClaimTail = Promise.resolve()
   if (options.clearPersistent !== false) {
     try {
-      replayStorage()?.removeItem(REPLAY_STORAGE_KEY)
+      const storage = replayStorage()
+      storage?.removeItem(REPLAY_STORAGE_KEY)
+      storage?.removeItem(REPLAY_CLAIM_X_KEY)
+      storage?.removeItem(REPLAY_CLAIM_Y_KEY)
     } catch {
       // test-only cleanup
     }

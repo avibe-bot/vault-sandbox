@@ -268,6 +268,21 @@ afterEach(() => {
 })
 
 describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV probe_fp RPC", () => {
+  it("returns retryable authorization_cancelled on the first in-slot unlock cancellation", async () => {
+    const credentialId = b64(bytes(0xa1, 16))
+    const wrapMeta = await vault.buildWrapMeta(vault.newVmk(), [
+      { kind: "passkey", prfOutput: bytes(0x61), prfSalt: bytes(0x41), credentialId },
+    ])
+    const rt = await bootSandboxContext()
+    vi.spyOn(await import("./operationUi"), "confirmOperationInActiveSlot").mockRejectedValueOnce(new Error("operation-cancelled"))
+    const reply = rt.rpc("unlock", { wrapMeta, uiContext: { keys: [{ credentialId, providerId: "apple_passwords" }] } })
+    expect(await reply).toMatchObject({
+      ok: false,
+      error: { code: "authorization_cancelled", message: "operation-cancelled", retryable: true },
+    })
+    expect(rt.getCalls).toHaveLength(0)
+  })
+
   it("opens the same 2-copy root from two independent browser/device contexts (Key 1 in Context A, Key 2 in Context B) and supports PRF-drift failover via preferredCredentialId", async () => {
     const vmk = vault.newVmk()
     const sharedSalt = bytes(0x41, 32)
@@ -2397,7 +2412,7 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
       vi.useRealTimers()
     }
 
-    // 2d. Pure cancel (NO prior passkey_prf_mismatch) -> still returns unlock_failed (NOT passkey_prf_mismatch)!
+    // 2d. No prior mismatch: preserve the cancellation classification.
     const inPureP = rt.rpc("unlock", { wrapMeta: wrap2, uiContext })
     await vi.waitFor(() => {
       expect(rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))).toBeDefined()
@@ -2405,7 +2420,7 @@ describe("2-copy multi-context unlock, failover, add/revoke RPC, and Standard UV
     rt.dom.card.querySelectorAll("button").find((b) => b.classList.contains("secondary"))!.click()
     const inPureRes = await inPureP
     expect(inPureRes.ok).toBe(false)
-    expect(inPureRes.error?.code).not.toBe("passkey_prf_mismatch")
+    expect(inPureRes.error?.code).toBe("authorization_cancelled")
 
     // 2e. 2-key inline failover success -> returns BOTH driftedCopyIndices AND driftedDiagnostics!
     let inlineTry = 0
