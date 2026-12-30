@@ -442,13 +442,16 @@ describe("signed operation contexts", () => {
     await expect(verifyAndConsumeSignedOperationContext({ context, rootMetadata })).rejects.toThrow(/replay state is unavailable/)
   })
 
-  it("fails closed in browsers without an atomic replay lock", async () => {
+  it("fails closed without either Web Locks or shared storage", async () => {
     const { rootMetadata, secretKey } = await daemonRoot()
     const context = await baseContext({ secretKey, agent: await avaultPublicKey(), requestId: "req-no-web-lock" })
     vi.stubGlobal("window", {})
     vi.stubGlobal("navigator", {})
 
-    await expect(verifyAndConsumeSignedOperationContext({ context, rootMetadata })).rejects.toThrow(/replay lock is unavailable/)
+    vi.stubGlobal("localStorage", undefined)
+    await expect(verifyAndConsumeSignedOperationContext({ context, rootMetadata })).rejects.toMatchObject({
+      code: "context_replay_state_unavailable", retryable: true,
+    })
   })
 })
 

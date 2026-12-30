@@ -2205,6 +2205,8 @@ function rpcFailure(error: unknown, fallbackCode: string): RpcError {
   if (isWebAuthnCancellationError(error)) return new RpcError("passkey_cancelled", "passkey-cancelled", true)
   const message = error instanceof Error ? error.message : fallbackCode
   switch (message) {
+    case "operation-cancelled":
+      return new RpcError("authorization_cancelled", message, true)
     case "passkey-cancelled":
       return new RpcError("passkey_cancelled", message, true)
     case "passkey-prf-unavailable":
@@ -5045,7 +5047,7 @@ function authorizationTopLevelView(): void {
     if (!keepOpen) window.removeEventListener("message", onMessage)
     const fail = (error: unknown): void => {
       window.removeEventListener("message", onMessage)
-      const failure = rpcFailure(error, error instanceof Error && error.message === "operation-cancelled" ? "authorization_cancelled" : "authorization_failed")
+      const failure = rpcFailure(error, "authorization_failed")
       reply({
         type: "authorization-error", build: BUILD, id,
         ...failure.toPayload(),
