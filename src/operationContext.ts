@@ -44,8 +44,11 @@ const REPLAY_CLAIM_X_KEY = "avibe-vault-signed-context-claim:x:v1"
 const REPLAY_CLAIM_Y_KEY = "avibe-vault-signed-context-claim:y:v1"
 const CLAIM_LEASE_TTL_MS = 3_000
 const CLAIM_SETTLE_MS = 80
-const CLAIM_SETTLE_MAX_MS = 250
-const MAX_CLAIM_ATTEMPTS = 4
+// A keepOpen popup can background the claiming iframe and clamp timers to ~1 s.
+const CLAIM_SETTLE_MAX_MS = 1_500
+const CLAIM_LEASE_MARGIN_MS = 1_000
+const CLAIM_CLOCK_SKEW_MS = 1_000
+const MAX_CLAIM_ATTEMPTS = 5
 const consumedRequestIds = new Map<string, number>()
 let inProcessClaimTail = Promise.resolve()
 let replayStorageWindow: Window | null = null
@@ -407,7 +410,8 @@ function readLease(storage: Storage): { token: string; expiresAt: number } | nul
   if (raw === null) return null
   const lease: unknown = JSON.parse(raw)
   if (!isRecord(lease) || typeof lease.token !== "string" || !lease.token
-    || typeof lease.expiresAt !== "number" || !Number.isSafeInteger(lease.expiresAt)) throw replayStateUnavailable()
+    || typeof lease.expiresAt !== "number" || !Number.isSafeInteger(lease.expiresAt)
+    || lease.expiresAt > Date.now() + CLAIM_LEASE_TTL_MS + CLAIM_CLOCK_SKEW_MS) throw replayStateUnavailable()
   return { token: lease.token, expiresAt: lease.expiresAt }
 }
 
@@ -420,10 +424,6 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-function hidden(): boolean {
-  return typeof document !== "undefined" && document.visibilityState === "hidden"
-}
-
 // Without Web Locks, X detects a competing entrant and Y is the expiring
 // lease. Notifications can veto a claim, never establish ownership. This
 // depends on shared storage becoming visible during settle; it is not CAS.
@@ -433,7 +433,7 @@ async function tryReplayClaim(storage: Storage, commit: (assertOwned: () => void
     const lease = readLease(storage)
     return lease && lease.token !== token && lease.expiresAt > Date.now()
   }
-  if (busy() || hidden()) return false
+  if (busy()) return false
 
   let sawCompetition = false
   const onClaim = (event: MessageEvent) => {
@@ -444,28 +444,26 @@ async function tryReplayClaim(storage: Storage, commit: (assertOwned: () => void
       sawCompetition = true
     }
   }
-  const onVisibility = () => { if (hidden()) sawCompetition = true }
   const channel = replayChannel
   try {
     window.addEventListener("storage", onStorage)
     channel?.addEventListener("message", onClaim)
-    globalThis.document?.addEventListener("visibilitychange", onVisibility)
     storage.setItem(REPLAY_CLAIM_X_KEY, token)
     if (busy()) return false
-    storage.setItem(REPLAY_CLAIM_Y_KEY, JSON.stringify({ token, expiresAt: Date.now() + CLAIM_LEASE_TTL_MS }))
+    const started = Date.now()
+    const monotonic = globalThis.performance?.now()
+    storage.setItem(REPLAY_CLAIM_Y_KEY, JSON.stringify({ token, expiresAt: started + CLAIM_LEASE_TTL_MS }))
     try {
       channel?.postMessage({ type: "signed-context-claim", token })
     } catch {
       // Best effort; storage is required even when the channel works.
     }
 
-    const started = Date.now()
-    const monotonic = globalThis.performance?.now()
     const ownsClaim = () => {
       const x = storage.getItem(REPLAY_CLAIM_X_KEY)
       const y = readLease(storage)
       const now = Date.now()
-      return !sawCompetition && !hidden() && x === token && y?.token === token && y.expiresAt > now
+      return !sawCompetition && x === token && y?.token === token && y.expiresAt - now >= CLAIM_LEASE_MARGIN_MS
         && now >= started && now - started <= CLAIM_SETTLE_MAX_MS
         && (monotonic === undefined || performance.now() - monotonic <= CLAIM_SETTLE_MAX_MS)
     }
@@ -477,9 +475,17 @@ async function tryReplayClaim(storage: Storage, commit: (assertOwned: () => void
   } finally {
     window.removeEventListener("storage", onStorage)
     channel?.removeEventListener("message", onClaim)
-    globalThis.document?.removeEventListener("visibilitychange", onVisibility)
-    if (readLease(storage)?.token === token) storage.removeItem(REPLAY_CLAIM_Y_KEY)
-    if (storage.getItem(REPLAY_CLAIM_X_KEY) === token) storage.removeItem(REPLAY_CLAIM_X_KEY)
+    // Cleanup must not change the commit outcome or mask its error.
+    try {
+      if (readLease(storage)?.token === token) storage.removeItem(REPLAY_CLAIM_Y_KEY)
+    } catch {
+      // The lease expires independently of cleanup.
+    }
+    try {
+      if (storage.getItem(REPLAY_CLAIM_X_KEY) === token) storage.removeItem(REPLAY_CLAIM_X_KEY)
+    } catch {
+      // The next entrant overwrites X.
+    }
   }
 }
 
@@ -490,7 +496,7 @@ async function claimWithoutWebLocks(contexts: SignedOperationContext[], now: num
   const claimTime = () => Math.max(now, Date.now())
   try {
     for (let attempt = 0; attempt < MAX_CLAIM_ATTEMPTS; attempt++) {
-      if (attempt > 0) await delay(25 + crypto.getRandomValues(new Uint32Array(1))[0] % 51)
+      if (attempt > 0) await delay(50 + crypto.getRandomValues(new Uint32Array(1))[0] % 71)
       refreshConsumable(contexts, claimTime())
       if (await tryReplayClaim(storage, (assertOwned) => commitReplay(contexts, claimTime(), assertOwned))) return
     }

@@ -13,7 +13,7 @@ const storage = {
 }
 const expires = () => Date.now() + 60_000
 const snapshot = (...ids: string[]) => JSON.stringify({ version: 2, entries: ids.map((id) => [id, expires()]) })
-const foreign = () => JSON.stringify({ token: "other", expiresAt: expires() })
+const foreign = () => JSON.stringify({ token: "other", expiresAt: Date.now() + 3_000 })
 const context = (requestId: string, expiry = expires()): SignedOperationContext => ({
   v: 2, purpose: "sign", requestId, expiresAt: new Date(expiry).toISOString(),
   display: { secrets: [{ name: "test", kind: "keypair" }] },
@@ -121,6 +121,34 @@ describe("browser signed context replay claims", () => {
     expect(storage.setItem).not.toHaveBeenCalled()
   })
 
+  it("rejects a far-future lease as invalid state rather than retrying it", async () => {
+    state.set(Y, JSON.stringify({ token: "other", expiresAt: Date.now() + 4_001 }))
+    await expect(consume("one")).rejects.toMatchObject(unavailable)
+    expect(storage.setItem).not.toHaveBeenCalled()
+  })
+
+  it("outlasts a healthy peer's settle even with minimum randomized backoff", async () => {
+    vi.stubGlobal("crypto", { randomUUID: crypto.randomUUID.bind(crypto), getRandomValues: (a: Uint32Array) => a })
+    const started = Date.now()
+    state.set(Y, foreign())
+    setTimeout(() => state.delete(Y), 80)
+    await finish(expect(consume("one")).resolves.toBeUndefined())
+    expect(Date.now() - started).toBe(50 + 50 + 80)
+  })
+
+  it.each(["success", "replay"])("keeps the %s outcome and clears X when Y cleanup fails", async (outcome) => {
+    storage.removeItem.mockImplementation((key) => {
+      if (key === Y) throw new Error("cleanup denied")
+      state.delete(key)
+    })
+    if (outcome === "replay") setTimeout(() => state.set(CACHE, snapshot("one")), 10)
+    const pending = consume("one")
+    await finish(outcome === "success" ? expect(pending).resolves.toBeUndefined() : expect(pending).rejects.toMatchObject(replayed))
+    expect(state.has(Y)).toBe(true)
+    expect(state.has(X)).toBe(false)
+    expect(state.has(CACHE)).toBe(true)
+  })
+
   it.each([X, Y, CACHE])("fails closed on write errors for %s and permits a clean retry", async (target) => {
     storage.setItem.mockImplementation((key, value) => {
       if (key === target) throw new Error("denied")
@@ -160,30 +188,42 @@ describe("browser signed context replay claims", () => {
     expect(() => replay.assertSignedOperationContextsConsumable([context("one")])).not.toThrow()
   })
 
-  it.each(["storage", "channel", "hidden"])("vetoes an otherwise intact attempt after %s competition or suspension", async (source) => {
+  it.each(["storage", "channel"])("vetoes an otherwise intact attempt after %s competition", async (source) => {
     vi.stubGlobal("BroadcastChannel", FakeChannel)
-    const doc = Object.assign(new EventTarget(), { visibilityState: "visible" })
-    vi.stubGlobal("document", doc)
     const pending = consume("one")
     await vi.advanceTimersByTimeAsync(10)
     expect(channel.postMessage).toHaveBeenCalledWith({ type: "signed-context-claim", token: state.get(X) })
     if (source === "storage") notify(X, "other")
     if (source === "channel") channel.deliver({ type: "signed-context-claim", token: "other" })
-    if (source === "hidden") {
-      doc.visibilityState = "hidden"
-      doc.dispatchEvent(new Event("visibilitychange"))
-      doc.visibilityState = "visible"
-    }
     await vi.advanceTimersByTimeAsync(70)
     expect(state.size).toBe(0)
     await finish(expect(pending).resolves.toBeUndefined())
   })
 
-  it("refuses repeated settle overruns even with intact tokens and unexpired leases", async () => {
+  it("allows the hidden keepOpen iframe to commit with timers clamped to one second", async () => {
+    vi.stubGlobal("document", { visibilityState: "hidden" })
+    const timer = setTimeout
+    vi.stubGlobal("setTimeout", (fn: () => void, ms: number) => timer(fn, Math.max(1_000, ms)))
+    const started = Date.now()
+    await finish(expect(consume("one")).resolves.toBeUndefined())
+    expect(Date.now() - started).toBe(1_000)
+    expect(state.has(CACHE)).toBe(true)
+    await expect(consume("one")).rejects.toMatchObject(replayed)
+  })
+
+  it.each(["wall stall", "monotonic stall", "backwards clock", "low margin"])("refuses a claim with %s", async (kind) => {
     const start = Date.now()
-    vi.stubGlobal("performance", { now: () => 4 * (Date.now() - start) })
+    if (kind === "monotonic stall") vi.stubGlobal("performance", { now: () => 20 * (Date.now() - start) })
+    storage.setItem.mockImplementation((key, value) => {
+      state.set(key, value)
+      if (key !== Y) return
+      // Alter only one constraint on each attempt, keeping ownership intact.
+      if (kind === "wall stall") vi.setSystemTime(Date.now() + 1_421)
+      if (kind === "backwards clock") vi.setSystemTime(Date.now() - 81)
+      if (kind === "low margin") state.set(Y, JSON.stringify({ token: state.get(X), expiresAt: Date.now() + 1_079 }))
+    })
     await finish(expect(consume("one")).rejects.toMatchObject(contention))
-    expect(storage.setItem.mock.calls.filter(([key]) => key === X)).toHaveLength(4)
+    expect(storage.setItem.mock.calls.filter(([key]) => key === X)).toHaveLength(5)
     expect(state.size).toBe(0)
   })
 
@@ -213,7 +253,7 @@ describe("browser signed context replay claims", () => {
   it("reports a replay committed during the last attempt rather than contention", async () => {
     let attempts = 0
     storage.getItem.mockImplementation((key) => {
-      if (key === Y && ++attempts === 4) state.set(CACHE, snapshot("one"))
+      if (key === Y && ++attempts === 5) state.set(CACHE, snapshot("one"))
       return state.get(key) ?? null
     })
     state.set(Y, foreign())
