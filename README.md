@@ -475,6 +475,13 @@ are shown unchanged. A native amount (SOL, or ETH when the verified chain id is
 1) is shown as the exact decimal figure beside the unchanged base-unit integer;
 every other amount stays a raw integer.
 
+`design/sign-any.html` draws the confirmation card for content that is no transaction
+or typed order the sandbox can translate: a message, a text, an unreadable file, or
+only a digest (`?card=keys|keys-first|sign-in|disguised|hidden|text|long|file|unread|digest|typed-hash`,
+with `&locale=zh`, `&theme=light`, `&open`). It is an approved design, not built in
+yet: `design/signAny.ts` is a mock on synthetic values that parses, hashes and signs
+nothing.
+
 `design/sign-flow.html` is a test parent for the real runtime: it embeds
 `index.html`, performs the handshake and sends one `sign` request built from the
 public acceptance corpus (`?case=<solana corpus id>` or `?case=evm:<evm corpus
