@@ -124,6 +124,8 @@ export type SigningReview = {
    * blind-signing notice and every row.
    */
   warnings?: ReviewWarningKey[]
+  /** Heaviest confirmation posture (Card C / partial tx / hash-shaped): Cancel is default & primary, Allow is secondary. */
+  cautionConfirm?: boolean
   details: ReviewGroup[]
 }
 
@@ -512,8 +514,9 @@ function parseField(value: unknown, path: string): ReviewField {
  * so the channel can carry values but never label text or markup.
  */
 export function parseSigningReview(value: unknown): SigningReview {
-  const record = plainRecord(value, ["kind", "signer", "summary", "undecoded", "warnings", "details"], "review")
+  const record = plainRecord(value, ["kind", "signer", "summary", "undecoded", "warnings", "cautionConfirm", "details"], "review")
   if (typeof record.undecoded !== "boolean") fail("review.undecoded must be a boolean")
+  if (record.cautionConfirm !== undefined && typeof record.cautionConfirm !== "boolean") fail("review.cautionConfirm must be a boolean")
   const warnings = record.warnings === undefined ? undefined
     : list(record.warnings, "review.warnings").map((warning, index) => translationKey(warning, "review.warning", `review.warnings[${index}]`))
   return {
@@ -522,6 +525,7 @@ export function parseSigningReview(value: unknown): SigningReview {
     summary: list(record.summary, "review.summary").map((field, index) => parseField(field, `review.summary[${index}]`)),
     undecoded: record.undecoded,
     ...(warnings === undefined ? {} : { warnings }),
+    ...(record.cautionConfirm === undefined ? {} : { cautionConfirm: record.cautionConfirm }),
     details: list(record.details, "review.details").map((group, position) => {
       const path = `review.details[${position}]`
       const entry = plainRecord(group, ["title", "index", "fields"], path)

@@ -25,6 +25,9 @@ export class FakeElement {
   value = ""
   disabled = false
   open = false
+  focused = false
+
+  focus(): void { this.focused = true }
 
   constructor(readonly tagName: string) {}
 

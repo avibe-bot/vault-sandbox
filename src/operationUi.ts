@@ -4,6 +4,7 @@ import {
   type I18nKey,
   type I18nParams,
 } from "./i18n"
+import { attachWrappedLineCounter, renderArbitrarySignCard, type ArbitrarySignCard } from "./arbitrarySignUi"
 import { renderPolicyDowngradeReview } from "./signingPolicyUi"
 import { renderSigningReview, type SigningReview } from "./signingReview"
 import { renderStandardRevealTarget } from "./standardRevealUi"
@@ -110,6 +111,7 @@ export function showCard(titleText: TextSpec, subtitleText: TextSpec, bodyText?:
   document.body.classList.add("interactive")
   document.body.classList.remove("confirming")
   document.body.classList.remove("compact-confirm")
+  document.body.classList.remove("any-cancel-first")
   emitUiShow()
   r.card.classList.remove("confirm-card")
   r.card.classList.remove("compact-card")
@@ -124,6 +126,7 @@ export function hideCard(): void {
   document.body.classList.remove("interactive")
   document.body.classList.remove("confirming")
   document.body.classList.remove("compact-confirm")
+  document.body.classList.remove("any-cancel-first")
   const card = document.getElementById("page")?.querySelector(".card")
   if (card) {
     card.classList.remove("confirm-card")
@@ -268,6 +271,8 @@ export function confirmOperationInActiveSlot(
     hideCancel?: boolean
     /** Structured signing review. It replaces `body`, so a notice is never shown twice. */
     review?: SigningReview
+    /** Approved A/B/C arbitrary/message signing card. Replaces `body`. */
+    arbitraryCard?: ArbitrarySignCard
     /** With `review`: the requesting session's label from the signed request context. */
     reviewSession?: string
     confirmLabel: TextSpec
@@ -276,13 +281,14 @@ export function confirmOperationInActiveSlot(
   guard?: (target: HTMLElement) => ConfirmationGuardLease,
   activate?: () => Promise<void>,
 ): Promise<void> {
-  const r = showCard(input.title, input.subtitle, input.review ? undefined : input.body)
+  const r = showCard(input.title, input.subtitle, input.review || input.arbitraryCard ? undefined : input.body)
   document.body.classList.add("confirming")
   r.card.classList.add("confirm-card")
   if (input.compact) {
     document.body.classList.add("compact-confirm")
     r.card.classList.add("compact-card")
   }
+  let detachLineCounter: (() => void) | undefined
   if (input.standardReveal) {
     renderStandardRevealTarget(r.body, input.standardReveal)
   } else if (input.standardUpgrade) {
@@ -293,19 +299,29 @@ export function confirmOperationInActiveSlot(
     renderPasskeyRotateTarget(r.body, input.passkeyRotate)
   } else if (input.policyDowngrade) {
     renderPolicyDowngradeReview(r.body, input.policyDowngrade)
+  } else if (input.arbitraryCard) {
+    renderArbitrarySignCard(r.body, input.arbitraryCard)
+    detachLineCounter = attachWrappedLineCounter(r.scroll, r.footer, input.arbitraryCard)
   } else if (input.review) {
     renderSigningReview(r.body, input.review, {
       session: input.reviewSession,
       rows: input.details && confirmationDetailRows(input.details),
     })
   } else if (input.details) renderConfirmationDetails(r.body, input.details, input.body)
+  const cautionConfirm = input.arbitraryCard?.cautionConfirm === true || input.review?.cautionConfirm === true
   const confirm = button(input.confirmLabel)
   const cancel = input.hideCancel ? null : button("common.cancel")
+  if (cautionConfirm) {
+    document.body.classList.add("any-cancel-first")
+  }
   if (cancel) {
     cancel.classList.add("secondary")
     appendFooterDynamic(r.card, cancel)
   }
   appendFooterDynamic(r.card, confirm)
+  if (cautionConfirm) {
+    cancel?.focus()
+  }
   confirm.disabled = true
   return new Promise((resolve, reject) => {
     let settled = false
@@ -335,6 +351,7 @@ export function confirmOperationInActiveSlot(
       if (settled) return
       settled = true
       clearTimeout(enableTimer)
+      detachLineCounter?.()
       guardLease?.dispose()
       signal.removeEventListener("abort", cancelPending)
       if (input.hideCancel && typeof window !== "undefined" && typeof window.removeEventListener === "function") {

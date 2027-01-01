@@ -1,3 +1,4 @@
+import { parseArbitrarySignCard, type ArbitrarySignCard } from "./arbitrarySignUi"
 import type { I18nKey } from "./i18n"
 import { rawText, type ConfirmationDetailRow, type ConfirmationDetails, type TextSpec } from "./operationUi"
 import { RpcError } from "./rpc"
@@ -16,6 +17,8 @@ export type AuthorizationPrompt = {
   details?: ConfirmationDetails
   /** Structured signing review; shown in place of `body`. */
   review?: SigningReview
+  /** Approved A/B/C arbitrary/message signing card; shown in place of `body`. */
+  arbitraryCard?: ArbitrarySignCard
   /** With `review`: the requesting session's label from the daemon-signed context. */
   reviewSession?: string
   challenge?: Uint8Array
@@ -32,6 +35,7 @@ export type AuthorizationCard = {
   body?: TextSpec
   details?: ConfirmationDetails
   review?: SigningReview
+  arbitraryCard?: ArbitrarySignCard
   reviewSession?: string
   confirmLabel: TextSpec
 }
@@ -44,6 +48,7 @@ export function authorizationCard(prompt: AuthorizationPrompt, confirmLabel: Tex
     ...(prompt.body !== undefined ? { body: prompt.body } : {}),
     ...(prompt.details ? { details: prompt.details } : {}),
     ...(prompt.review ? { review: prompt.review } : {}),
+    ...(prompt.arbitraryCard ? { arbitraryCard: prompt.arbitraryCard } : {}),
     ...(prompt.reviewSession !== undefined ? { reviewSession: prompt.reviewSession } : {}),
     confirmLabel,
   }
@@ -138,6 +143,7 @@ export function decodeAuthorizationPrompt(value: unknown): AuthorizationPrompt {
     ...(record.body !== undefined ? { body: decodeTextSpec(record.body, "prompt.body") } : {}),
     ...(record.details !== undefined ? { details: decodeConfirmationDetails(record.details) } : {}),
     ...(record.review !== undefined ? { review: decodeReview(record.review) } : {}),
+    ...(record.arbitraryCard !== undefined ? { arbitraryCard: parseArbitrarySignCard(record.arbitraryCard) } : {}),
     ...(record.reviewSession !== undefined ? { reviewSession: record.reviewSession } : {}),
     ...(challenge ? { challenge } : {}),
     label: decodeTextSpec(record.label, "prompt.label"),

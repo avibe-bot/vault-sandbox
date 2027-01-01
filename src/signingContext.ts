@@ -6,6 +6,7 @@ import {
   hashTypedData,
   keccak256,
   parseAbi,
+  parseTransaction,
   serializeTransaction,
   toFunctionSelector,
   type AbiFunction,
@@ -330,6 +331,46 @@ function evmDisplay(review: EvmTransactionReview): string {
     review.calldata === "0x" ? t("evm.calldataNone") : t("evm.calldata", { bytes: review.calldataBytes, calldata: review.calldata }),
   )
   return lines.join("\n")
+}
+
+export function evmReviewFromSerializedBytes(rawBytes: Uint8Array): EvmTransactionReview | null {
+  if (rawBytes.length === 0) return null
+  const hex = `0x${bytesToHexString(rawBytes)}` as `0x${string}`
+  let parsed: ReturnType<typeof parseTransaction>
+  try {
+    parsed = parseTransaction(hex)
+  } catch {
+    return null
+  }
+  if (!parsed || (parsed.type !== "legacy" && parsed.type !== "eip1559")) return null
+  // Reject already-signed transactions: an unsigned tx has no r/s/v signature fields.
+  if (parsed.r !== undefined || parsed.s !== undefined || parsed.v !== undefined || parsed.yParity !== undefined) return null
+  if (parsed.chainId === undefined || parsed.chainId === null) return null
+  const tx: Record<string, unknown> = {
+    type: parsed.type,
+    chainId: String(parsed.chainId),
+    nonce: String(parsed.nonce ?? 0),
+    gas: String(parsed.gas ?? 0n),
+    value: String(parsed.value ?? 0n),
+    ...(parsed.to ? { to: parsed.to } : {}),
+    ...(parsed.data ? { data: parsed.data } : {}),
+    ...(parsed.type === "legacy"
+      ? { gasPrice: String(parsed.gasPrice ?? 0n) }
+      : {
+          maxFeePerGas: String(parsed.maxFeePerGas ?? 0n),
+          maxPriorityFeePerGas: String(parsed.maxPriorityFeePerGas ?? 0n),
+        }),
+  }
+  try {
+    const normalized = normalizeEvmQuantities(tx)
+    const reserialized = serializeTransaction(normalized as Parameters<typeof serializeTransaction>[0])
+    if (reserialized.toLowerCase() !== hex.toLowerCase()) return null
+    const review = evmReview(tx, normalized, reserialized)
+    if (getSerializedTransactionType(reserialized) !== review.type) return null
+    return review
+  } catch {
+    return null
+  }
 }
 
 export function verifySigningContext(context: VerifiableSigningContext): VerifiedSigningContext {

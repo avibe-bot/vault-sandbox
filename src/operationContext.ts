@@ -25,6 +25,7 @@ export type SignedOperationContext = {
   display: {
     secrets: Array<{ name: string; kind: ProtectedRecordKind }>
     sessionLabel?: string
+    reason?: string
     command?: string
     egress?: string
     source?: { env?: string[]; tags?: string[]; skills?: string[] }
@@ -150,6 +151,7 @@ export function parseSignedOperationContext(value: unknown): SignedOperationCont
     parseKind(secret.kind, `context.display.secrets[${index}].kind`)
   })
   if (display.sessionLabel !== undefined) optionalString(display.sessionLabel, "context.display.sessionLabel")
+  if (display.reason !== undefined) optionalString(display.reason, "context.display.reason")
   if (display.command !== undefined) optionalString(display.command, "context.display.command")
   if (display.egress !== undefined) optionalString(display.egress, "context.display.egress")
   const source = display.source
