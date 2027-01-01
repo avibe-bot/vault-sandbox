@@ -816,16 +816,19 @@ function inspect0x19Bytes(
     return { status: "eip191-validator", validatorAddress }
   }
   if (startsWithBytes(bytes, EIP191_PREFIX_BYTES)) {
-    let pos = EIP191_PREFIX_BYTES.length
+    const start = EIP191_PREFIX_BYTES.length
+    // Codex PRRT_kwDOTQav-c7LCvYv: check candidate decimal length prefixes against the remaining byte
+    // count instead of greedily eating all ASCII digits (which would swallow a numeric message like "123").
     let lenDigits = ""
-    while (pos < bytes.length && bytes[pos] >= 0x30 && bytes[pos] <= 0x39 && lenDigits.length < 10) {
-      lenDigits += String.fromCharCode(bytes[pos])
-      pos += 1
-    }
-    if (lenDigits && !(lenDigits.length > 1 && lenDigits.startsWith("0"))) {
+    for (let pos = start; pos < bytes.length && lenDigits.length < 10; pos += 1) {
+      const b = bytes[pos]
+      if (b < 0x30 || b > 0x39) break
+      lenDigits += String.fromCharCode(b)
+      if (lenDigits.length > 1 && lenDigits.startsWith("0")) break
       const declared = Number(lenDigits)
-      if (Number.isSafeInteger(declared) && bytes.length - pos === declared) {
-        return { status: "eip191-matched", message: bytes.subarray(pos) }
+      const bodyStart = pos + 1
+      if (Number.isSafeInteger(declared) && bytes.length - bodyStart === declared) {
+        return { status: "eip191-matched", message: bytes.subarray(bodyStart) }
       }
     }
   }
@@ -959,8 +962,10 @@ function matchesBip143Preimage(bytes: Uint8Array): boolean {
   const cs = readCompactSize(bytes, 104)
   if (!cs) return false
   const [scriptLen, afterCs] = cs
-  if (scriptLen < 1) return false
-  return afterCs + scriptLen + 8 + 4 + 32 + 4 + 4 === bytes.length
+  if (scriptLen < 1 || afterCs + scriptLen + 8 + 4 + 32 + 4 + 4 !== bytes.length) return false
+  // Deputy 64375 & Steward 64386: no real input holds 2^56 base units, so the highest byte of a
+  // real amount is 0. Ordinary text has none there: prevents length-only false positives on prose.
+  return bytes[afterCs + scriptLen + 7] === 0
 }
 
 /**
@@ -1093,20 +1098,36 @@ function buildHashOrUnreadableMessageCard(input: {
   const hasReadableText = typeof input.readableText === "string"
   const isHexDigestText = hasReadableText && HASH_TEXT_RE.test(input.readableText!.trim())
   const isHashSizedBinary = !hasReadableText && input.messageBytes.length === 32
-  // Designer #7 / Product #8 / Deputy 63830 #5d:
-  // - 32 non-text bytes or 64 hex chars keep "Only a digest, no content" (64 hex also displays its text).
-  // - 32-byte non-hex readable text shows "32-byte text (same size as a hash)" + full text + C heavy warning.
-  // - Non-text bytes in a chain message (other than 32 bytes) use "<Chain> · unreadable message" + size + sha256.
-  const kind = hasReadableText
-    ? (isHexDigestText ? "any.kind.digest" : "any.kind.hashLikeText")
-    : (!isHashSizedBinary && input.chain
-        ? (input.chain === "ethereum"
-            ? "any.kind.ethUnreadableMessage"
-            : input.chain === "bitcoin"
-              ? "any.kind.btcUnreadableMessage"
-              : "any.kind.solUnreadableMessage")
-        : "any.kind.digest")
   const isTextHashLike = hasReadableText && !isHexDigestText
+  // Designer 64365 #1 & #2 + Product 64369:
+  // - 32 raw bytes or 64 hex chars: card's "Digest" row shows the EXACT 32 bytes handed over by the Agent
+  //   (replacing the text block for 64 hex); the computed signature digest goes to Details as "computedDigest".
+  // - 32-byte non-hex readable text: uses the ordinary text title ("Ethereum · text message" / "Other content · text"),
+  //   drops the Digest row from the card so the text stands above the fold, and keeps C heavy warning!
+  // - Non-text bytes in a chain message (other than 32 bytes): "<Chain> · unreadable message" + size + sha256.
+  const suppliedHashHex = isHashSizedBinary
+    ? bytesToHex(input.messageBytes)
+    : isHexDigestText
+      ? input.readableText!.trim().replace(/^0x/i, "").toLowerCase()
+      : null
+  const ordinaryTextKind = input.chain === "ethereum"
+    ? "any.kind.eip191"
+    : input.chain === "bitcoin"
+      ? "any.kind.btcMessage"
+      : input.chain === "solana"
+        ? "any.kind.solMessage"
+        : "any.kind.text"
+  const kind = isTextHashLike
+    ? ordinaryTextKind
+    : suppliedHashHex !== null
+      ? "any.kind.digest"
+      : input.chain === "ethereum"
+        ? "any.kind.ethUnreadableMessage"
+        : input.chain === "bitcoin"
+          ? "any.kind.btcUnreadableMessage"
+          : input.chain === "solana"
+            ? "any.kind.solUnreadableMessage"
+            : "any.kind.digest"
   return {
     kind,
     effect: isTextHashLike
@@ -1114,15 +1135,17 @@ function buildHashOrUnreadableMessageCard(input: {
       : { tone: "heavy", lead: "any.heavy.digestLead", text: "any.heavy.digestText" },
     rows: [
       ...summaryRows,
-      ...(!hasReadableText && !isHashSizedBinary
-        ? [{ label: "any.row.size" as const, value: "", after: { key: "any.row.sizeNotText" as const, params: { size: formatByteSize(input.messageBytes.length) } } }]
-        : []),
-      ...(input.digest
-        ? [{ label: "any.row.digest" as const, value: input.digest }]
-        : [{ label: "any.row.sha256" as const, value: contentSha }]),
+      ...(suppliedHashHex !== null
+        ? [{ label: "any.row.digest" as const, value: suppliedHashHex }]
+        : isTextHashLike
+          ? []
+          : [
+              { label: "any.row.size" as const, value: "", after: { key: "any.row.sizeNotText" as const, params: { size: formatByteSize(input.messageBytes.length) } } },
+              { label: "any.row.sha256" as const, value: contentSha },
+            ]),
     ],
     agent: makeAgentBox(input.agent),
-    ...(hasReadableText
+    ...(isTextHashLike
       ? {
           content: { label: "any.row.fullText" as const, text: input.readableText!, prose: true },
           textSize: formatByteSize(input.messageBytes.length),
@@ -1131,9 +1154,9 @@ function buildHashOrUnreadableMessageCard(input: {
     details: [
       ...detailRows,
       { label: "any.row.how", value: input.howText },
-      ...(input.digest ? [{ label: "any.row.digest" as const, value: input.digest }] : []),
+      ...(input.digest ? [{ label: "any.row.computedDigest" as const, value: input.digest }] : []),
       { label: "any.row.sha256", value: contentSha },
-      ...(!hasReadableText ? [{ label: "any.row.hexPreview" as const, value: bytesToHex(input.messageBytes.subarray(0, 256)) }] : []),
+      ...(!hasReadableText && !isHashSizedBinary ? [{ label: "any.row.hexPreview" as const, value: bytesToHex(input.messageBytes.subarray(0, 256)) }] : []),
     ],
     cautionConfirm: true,
     confirmLabel: "sign.confirmAnyway",
@@ -1381,10 +1404,14 @@ function buildEip7702Card(input: {
   const chainRow: ArbitraryCardRow = input.auth.chainId === 0n
     ? { label: "review.field.chainId", value: "", after: "any.row.chainEvery" }
     : { label: "review.field.chainId", value: input.auth.chainId.toString() }
-  // Designer #11 & Product #1: ETH address ONLY (no BTC); row label is "Contract" / "合约".
+  const isRevoke = input.auth.contractAddress.toLowerCase() === "0x0000000000000000000000000000000000000000"
+  // Designer #11 & 64365 #4 + Product 64369: ETH address ONLY (no BTC); zero address is revocation
+  // (clears account code) with its own C-strength title & sentences!
   return {
-    kind: "any.kind.eip7702",
-    effect: { tone: "heavy", lead: "any.heavy.eip7702Lead", text: "any.heavy.eip7702Text" },
+    kind: isRevoke ? "any.kind.eip7702Revoke" : "any.kind.eip7702",
+    effect: isRevoke
+      ? { tone: "heavy", lead: "any.heavy.eip7702RevokeLead", text: "any.heavy.eip7702RevokeText" }
+      : { tone: "heavy", lead: "any.heavy.eip7702Lead", text: "any.heavy.eip7702Text" },
     rows: [
       { label: "any.row.contract", value: input.auth.contractAddress, elide: true },
       chainRow,
@@ -1803,8 +1830,9 @@ export function verifyArbitraryOrMessageContext(
       // 1. Solana transaction / off-chain reader (NO UTF-8 exemption; Deputy #2 & #8)
       const solRes = inspectSolanaBytes(bytes, publicKeyHex, isEd25519)
       if (solRes.status === "matched-tx") {
-        // Designer #4 & Product #4/#5: show Agent box on the card, distinguish transfer vs transaction,
-        // and show foreign-hash / wrong-signer complete txs with Product #4's heavy box!
+        // Designer #4, Deputy 64375 #1, Codex PRRT_kwDOTQav-c7LCvYq: show Agent box on the card,
+        // distinguish transfer vs transaction, and for foreign-hash / wrong-key complete txs show
+        // the ACTUAL signing key/address, scheme, public key, and digest alongside Product #4's heavy box!
         const baseReview = solanaSigningReview(solRes.facts)
         const foreignOrWrongKey = !isEd25519 || !solRes.signerMatchesKey
         const isTransfer = baseReview.kind === "review.kind.solanaSystemTransfer"
@@ -1812,13 +1840,28 @@ export function verifyArbitraryOrMessageContext(
         const disguisedWarning = isTransfer
           ? "review.warning.disguisedTransfer" as const
           : "review.warning.disguisedTransaction" as const
+        const foreignDetails = foreignOrWrongKey
+          ? baseReview.details.map((group, idx) => (idx !== 0 ? group : {
+              ...group,
+              fields: [
+                ...group.fields.map((field) => (field.label === "review.field.scheme" ? { ...field, value: scheme } : field)),
+                { label: "review.field.publicKey" as const, value: publicKeyHex.toLowerCase() },
+                ...(computedDigest ? [{ label: "review.field.digest" as const, value: computedDigest }] : []),
+              ],
+            }))
+          : baseReview.details
         return {
           payload,
           review: {
             ...baseReview,
+            details: foreignDetails,
             agent: makeAgentBox(agent, ctx.contentName),
             ...(foreignOrWrongKey
               ? {
+                  // The translated message names its own fee payer there. The card names the key that signs.
+                  signer: isEd25519
+                    ? { label: "review.field.signingKey" as const, value: base58Encode(bytesFromHex(publicKeyHex)), elide: true }
+                    : { label: "review.field.signingAddress" as const, value: ethAddressOf(publicKeyHex), elide: true },
                   heavyWarning: { lead: "any.heavy.foreignTxLead" as const, text: "any.heavy.foreignTxText" as const },
                   cautionConfirm: true,
                 }

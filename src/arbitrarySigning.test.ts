@@ -973,8 +973,9 @@ describe("Protected arbitrary signing (A / B / C + Steward 63551 + Deputy 63568 
     expect(resSolV1.tier).toBe("partial-tx-caution")
     expect(resSolV1.arbitraryCard?.kind).toBe("any.kind.unreadSolana")
 
-    // Deputy 63830 #5d & Designer #7 / Product #8:
-    // - 32-byte readable text -> Card C (`any.kind.hashLikeText`) AND text shown!
+    // Deputy 63830 #5d & Designer 64365 #1/#2 / Product 64369:
+    // - 32-byte readable text -> ordinary text title ("Ethereum · text message"), drops digest row, keeps C heavy box + text!
+    // - 32 raw bytes or 64 hex chars -> "Digest" row shows the Agent's exact 32 bytes (replaces text block for 64 hex); computed digest in Details!
     // - 5 non-text bytes in EIP-191 / BTC / Solana -> `<Chain> · unreadable message`!
     const text32 = utf8("Please sign in, nonce 0123456789")
     expect(text32.length).toBe(32)
@@ -985,8 +986,113 @@ describe("Protected arbitrary signing (A / B / C + Steward 63551 + Deputy 63568 
       digest: computeEip191Digest(text32),
     }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
     expect(resText32.tier).toBe("hash-like-content")
-    expect(resText32.arbitraryCard?.kind).toBe("any.kind.hashLikeText")
+    expect(resText32.arbitraryCard?.kind).toBe("any.kind.eip191")
+    expect(resText32.arbitraryCard?.rows.some((r) => r.label === "any.row.digest")).toBe(false)
     expect(resText32.arbitraryCard?.content?.text).toBe("Please sign in, nonce 0123456789")
+
+    // Designer 64365 #1: 32 raw bytes (e.g. Safe hash) & 64 hex chars show Agent's exact 32 bytes in `any.row.digest` (no duplicate text block),
+    // with the computed EIP-191/SHA-256 signature digest moved to Details as `any.row.computedDigest`!
+    const safeHashBytes = hexToBytes("de".repeat(32))
+    const safeEip191Digest = computeEip191Digest(safeHashBytes)
+    const resSafe32 = verifyArbitraryOrMessageContext({
+      kind: EIP191_CONTEXT_KIND,
+      messageHex: bytesToHex(safeHashBytes),
+      digestAlgorithm: "eip191-personal-sign",
+      digest: safeEip191Digest,
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(resSafe32.arbitraryCard?.kind).toBe("any.kind.digest")
+    expect(resSafe32.arbitraryCard?.rows.find((r) => r.label === "any.row.digest")?.value).toBe("de".repeat(32))
+    expect(resSafe32.arbitraryCard?.details.find((d) => d.label === "any.row.computedDigest")?.value).toBe(safeEip191Digest)
+    expect(resSafe32.arbitraryCard?.content).toBeUndefined()
+
+    const hex64Text = utf8("0x" + "AB".repeat(32))
+    const hex64SigDigest = bytesToHex(sha256(hex64Text))
+    const resHex64 = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(hex64Text),
+      hashAlgorithm: "sha256",
+      digest: hex64SigDigest,
+    }, SIGN_SCHEME_ECDSA_SECP256K1_DER, f.publicKey)
+    expect(resHex64.arbitraryCard?.kind).toBe("any.kind.digest")
+    expect(resHex64.arbitraryCard?.rows.find((r) => r.label === "any.row.digest")?.value).toBe("ab".repeat(32))
+    expect(resHex64.arbitraryCard?.details.find((d) => d.label === "any.row.computedDigest")?.value).toBe(hex64SigDigest)
+    expect(resHex64.arbitraryCard?.content).toBeUndefined()
+
+    // Designer 64365 #4 + Product 64369: EIP-7702 to 0x0000...0000 (revocation) uses revocation title & C heavy box!
+    const eip7702RevokeBytes = new Uint8Array([0x05, ...hexToBytes(toRlp(["0x", "0x0000000000000000000000000000000000000000", "0x02"]).slice(2))])
+    const res7702Revoke = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(eip7702RevokeBytes),
+      hashAlgorithm: "keccak256",
+      digest: bytesToHex(keccak_256(eip7702RevokeBytes)),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(res7702Revoke.tier).toBe("eip7702-delegation")
+    expect(res7702Revoke.arbitraryCard?.kind).toBe("any.kind.eip7702Revoke")
+    expect(res7702Revoke.arbitraryCard?.effect).toEqual({
+      tone: "heavy",
+      lead: "any.heavy.eip7702RevokeLead",
+      text: "any.heavy.eip7702RevokeText",
+    })
+    expect(res7702Revoke.arbitraryCard?.cautionConfirm).toBe(true)
+
+    // Codex PRRT_kwDOTQav-c7LCvYv: EIP-191 personal-sign preimage with numeric message ("123") parses as A, not length 3123!
+    const eip191NumericPreimage = utf8("\x19Ethereum Signed Message:\n3123")
+    const resNumeric191 = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(eip191NumericPreimage),
+      hashAlgorithm: "keccak256",
+      digest: bytesToHex(keccak_256(eip191NumericPreimage)),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(resNumeric191.tier).toBe("understood")
+    expect(resNumeric191.arbitraryCard?.kind).toBe("any.kind.eip191")
+    expect(resNumeric191.arbitraryCard?.content?.text).toBe("123")
+
+    // Deputy 64375 #1 & Codex PRRT_kwDOTQav-c7LCvYq: foreign/wrong-key Solana tx names ACTUAL signing key, scheme, pubkey, digest!
+    const otherPayer = ed25519.getPublicKey(new Uint8Array(32).fill(8))
+    const foreignSolTx = cat(
+      Uint8Array.of(1, 0, 1, 3),
+      otherPayer,
+      new Uint8Array(32).fill(5),
+      new Uint8Array(32),
+      new Uint8Array(32).fill(3),
+      Uint8Array.of(1, 2, 2, 0, 1, 12, 2, 0, 0, 0),
+      Uint8Array.of(0, 0xca, 0x9a, 0x3b, 0, 0, 0, 0),
+    )
+    const resForeignSolEd = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(foreignSolTx),
+      hashAlgorithm: "raw-ed25519",
+    }, SIGN_SCHEME_ED25519, fEd.publicKey)
+    expect(resForeignSolEd.review?.signer).toMatchObject({ label: "review.field.signingKey", value: base58Encode(hexToBytes(fEd.publicKey)) })
+    expect(resForeignSolEd.review?.details[0].fields.find((x) => x.label === "review.field.publicKey")?.value).toBe(fEd.publicKey.toLowerCase())
+
+    const foreignSolSha = bytesToHex(sha256(foreignSolTx))
+    const resForeignSolSecp = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(foreignSolTx),
+      hashAlgorithm: "sha256",
+      digest: foreignSolSha,
+    }, SIGN_SCHEME_ECDSA_SECP256K1_DER, f.publicKey)
+    expect(resForeignSolSecp.review?.signer).toMatchObject({ label: "review.field.signingAddress", value: deriveSigningAddresses(f.publicKey).eth })
+    expect(resForeignSolSecp.review?.details[0].fields.find((x) => x.label === "review.field.scheme")?.value).toBe(SIGN_SCHEME_ECDSA_SECP256K1_DER)
+    expect(resForeignSolSecp.review?.details[0].fields.find((x) => x.label === "review.field.publicKey")?.value).toBe(f.publicKey.toLowerCase())
+    expect(resForeignSolSecp.review?.details[0].fields.find((x) => x.label === "review.field.digest")?.value).toBe(foreignSolSha)
+    parseSigningReview(JSON.parse(JSON.stringify(resForeignSolSecp.review)))
+
+    // Deputy 64375 #2: ordinary text of 1..600 bytes NEVER falsely triggers BIP-143 Bitcoin payment by length alone!
+    for (let size = 1; size <= 600; size += 1) {
+      for (const letter of [" ", "x", "é"]) {
+        const textBytes = utf8(letter.repeat(size))
+        if (textBytes.length === 32) continue
+        const resNote = verifyArbitraryOrMessageContext({
+          kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+          contentHex: bytesToHex(textBytes),
+          hashAlgorithm: "sha256",
+          digest: bytesToHex(sha256(textBytes)),
+        }, SIGN_SCHEME_ECDSA_SECP256K1_DER, f.publicKey)
+        expect(resNote.arbitraryCard?.kind).toBe("any.kind.text")
+      }
+    }
 
     const bin5 = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04])
     const resBinEth = verifyArbitraryOrMessageContext({

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "buildHash": "6b9e33dca49935c953ce7feece7e1d517e324ab5bc96df8c278a3038200b42c6",
+  "buildHash": "bfd48841a73f427bcec0f24a33bd8b44580282678c1311b49aaa21252e1f2b9a",
   "inputs": {
     "index.html": "sha256-9l3JbbT1sU+VTxfxRpMTYnBD3nY71SNO3TSlArsA3uc=",
     "package-lock.json": "sha256-I4aPy+X06EHJSb/z/0mnRpJrlJ65G7azpMEle+VTPRs=",
@@ -10,8 +10,8 @@
     "src/approvalUnlock.ts": "sha256-Hpy+1Bwpzfep4hUGrdWovi693vdpuYxaBwoHb+nRJQY=",
     "src/approveRelease.ts": "sha256-HaquYcmfmwtatveD0mhBbZ9kccBMl9OpjqMV9Rj42rw=",
     "src/arbitrarySignUi.ts": "sha256-9Nh24H7G5ydmgDNGChnY2ofKH9Ahe55O5AepXwdheJU=",
-    "src/arbitrarySigning.test.ts": "sha256-pK0MMhuPqob2dcufO7H/jEIvoWlGxU/QZL7w4P6p4AU=",
-    "src/arbitrarySigning.ts": "sha256-YIQ5YzHBlv1ZsNKLANmaeZywcwt15iUYEnwQrPa0JAM=",
+    "src/arbitrarySigning.test.ts": "sha256-cAIySo4fWj1XpGaNYdtiNrx3PJiDRfzV/i5ZVkVPEL0=",
+    "src/arbitrarySigning.ts": "sha256-BlxouvTf/VcaAowia2NUdHRDF8tsILD5cBhgdsOsxsA=",
     "src/authorizationPrompt.ts": "sha256-XzV2COqxIIVuRWjhnnP59MR9B+YBXPsqM89LQNFcnnk=",
     "src/authorizationWindow.test.ts": "sha256-2+UNjoljebwXp/bNrj4gNgwKKiNOCzAnYGk84VH3tho=",
     "src/authz.ts": "sha256-mdwGNFhruIeIPvPgGWmOtOpaQDOeAgYK8S5+eGMXqIs=",
@@ -67,7 +67,7 @@
     "src/hdPassphraseLabel.test.ts": "sha256-nojwTl6QliHutpG4z1+ViVAhJ6c62axZN1zoE2TwryI=",
     "src/hdPhrase.test.ts": "sha256-XK7T/4H+iB/nhjNVfBJ0thpoRSWyrdHyiP02XjZzoq0=",
     "src/hdPhrase.ts": "sha256-GGanflG8+aJjdsSUiYM3PU2O0bul+o6Bqle3SeWg4yA=",
-    "src/i18n.ts": "sha256-+Kt4KzVv0gQ6+nloYKQ0l+Qz3Mqtmqw5dOTwn+m8dMg=",
+    "src/i18n.ts": "sha256-aoFTgkmc2jD7jDU3LuW0XbupJAanfcg1VdE3O+6f91M=",
     "src/main.ts": "sha256-dIM4amIxO9+3YBpV3bUjeVcWUbzKKjSXOBzVroSLWXI=",
     "src/nodeCryptoShim.ts": "sha256-n6seFIMDKWKJe+3FSg86OHyDUaCO/txOsykd/MjB9M0=",
     "src/operationContext.test.ts": "sha256-eJ6DOK5C5q6XX2AFGTFDIA8tJxsKTDMsAHTaCj3oMSk=",
