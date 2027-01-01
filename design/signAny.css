@@ -1,0 +1,80 @@
+/* PROPOSED additions for signAny.ts, on the sandbox's own tokens. */
+.any { gap: 14px; }
+.any .review-info { font-weight: 400; }
+.any-plain { color: var(--foreground); font-size: 12.5px; line-height: 1.5; }
+.any .review-notice-text, .any-heavy-text, .any .review-info { text-wrap: pretty; }
+
+/* The Agent's words: one box, always the same, and its first line says whose words these are. */
+.any-agent {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+}
+.any-agent p { margin: 0; }
+.any-agent-label, .any-agent-from { color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+.any-agent-why { margin: 2px 0 !important; color: var(--foreground); font-size: 13px; line-height: 1.5; }
+.any-agent-from { overflow-wrap: anywhere; }
+/* However much an Agent writes, it cannot push the facts or the buttons away: three lines, the rest in Details. */
+.any-agent-why { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
+
+/* The content itself, whole: it grows with its text and the card scrolls, never a box within a box. */
+.any-text {
+  margin-top: 5px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  color: var(--foreground);
+  font: 500 11.5px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.any-text.any-prose { font: 400 13px/1.6 var(--font-sans); }
+.any-hidden {
+  margin: 0 1px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--destructive) 12%, transparent);
+  color: var(--destructive);
+  font: 600 10.5px/1.5 var(--font-mono);
+  white-space: nowrap;
+}
+.any-hidden-note { margin: 4px 0 0; color: var(--destructive); font-size: 12px; line-height: 1.5; }
+
+/* C: the one box that warns. Its weight comes from standing alone and from the buttons, not from colour. */
+.any-heavy {
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--destructive) 38%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--destructive) 7%, transparent);
+}
+.any-heavy p { margin: 0; }
+.any-heavy-lead { display: flex; gap: 7px; color: var(--destructive); font-size: 14px; font-weight: 700; line-height: 1.45; }
+.any-heavy-text { margin-top: 5px !important; color: var(--foreground); font-size: 13px; line-height: 1.6; }
+
+.confirm-card .card-footer { flex-wrap: wrap; }
+.any-more { flex: 0 0 100%; margin: -4px 0 0; color: var(--muted); font: 500 12px/1.5 var(--font-sans); text-align: center; }
+.any-more[hidden] { display: none; }
+/* B, before the end of the text has been seen: nothing in the footer is green. */
+body.any-not-yet .card-footer .action:not(.secondary) { background: transparent; color: var(--foreground); border: 1px solid var(--border-strong); box-shadow: none; }
+
+/* A: the site first and large, never shortened. */
+.any-over { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.any-site { margin: 2px 0 0; color: var(--foreground); font-size: 22px; font-weight: 700; line-height: 1.25; overflow-wrap: anywhere; }
+
+/* A: which keys count after this signature. */
+.any-keys { margin: 0; padding: 0; list-style: none; border: 1px solid var(--border-strong); border-radius: 10px; }
+.any-key { padding: 9px 12px; }
+.any-key + .any-key { border-top: 1px solid var(--border); }
+.any-key p { margin: 0; }
+.any-key-name { display: flex; justify-content: space-between; gap: 10px; color: var(--foreground); font-size: 13.5px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.any-key-change { flex: none; font-size: 12px; font-weight: 600; color: var(--primary-ink, var(--primary)); }
+.any-key-public { color: var(--muted); font: 500 11.5px/1.5 var(--font-mono); }
+.any-key-gone .any-key-name > span:first-child { color: var(--muted); text-decoration: line-through; }
+.any-key-gone .any-key-change { color: var(--destructive); }
+.any-keys-against { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.any .review-summary:empty { display: none; }
+
+/* C: cancelling is the filled button and has the focus; signing is the quiet one. Places stay as on every card. */
+body.any-cancel-first .card-footer .action.secondary { flex: 1 1 0; background: var(--primary); color: var(--primary-foreground); border-color: transparent; box-shadow: none; }
+body.any-cancel-first .card-footer .action:not(.secondary) { flex: 0 0 42%; background: transparent; color: var(--foreground); border: 1px solid var(--border-strong); box-shadow: none; }

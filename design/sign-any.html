@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PUBLIC design — signing any content, no signing</title></head>
+<body>
+<script type="module">
+// Inert design frame: PROPOSED card for content Avibe cannot translate (signAny.ts). Real shell, real
+// confirmation component, synthetic public values. No runtime, key, passkey, parser or signer.
+// ?card=keys|keys-first|sign-in|disguised|hidden|text|long|file|unread|digest|typed-hash &locale=zh &theme=light &open &scroll=<px>
+import shell from '../index.html?raw';
+import '../src/style.css';
+import './signAny.css';
+import { setLocale } from '../src/i18n.ts';
+import { confirmOperationInActiveSlot, rawText } from '../src/operationUi.ts';
+import { renderCard, say, tellWhatIsBelow } from './signAny.ts';
+import { CARDS } from './signAnyCards.ts';
+const params = new URLSearchParams(location.search);
+const zh = params.get('locale') === 'zh';
+setLocale(zh ? 'zh' : 'en');
+document.documentElement.lang = zh ? 'zh' : 'en';
+document.documentElement.dataset.theme = params.get('theme') === 'light' ? 'light' : 'dark';
+document.body.classList.add('setup-mode');
+document.body.append(new DOMParser().parseFromString(shell, 'text/html').getElementById('page'));
+const card = CARDS[params.get('card')] ?? CARDS['sign-in'];
+const heavy = card.effect?.tone === 'heavy';
+document.body.classList.toggle('any-cancel-first', heavy);
+void confirmOperationInActiveSlot({ title: 'sign.title', subtitle: rawText(card.key), confirmLabel: card.confirm ? rawText(say(card.confirm)) : 'sign.confirm' }, new AbortController().signal).then(() => 'sign', () => 'cancel').then((press) => {
+  // For a walk through the design: say which button it was, then stand again.
+  if (parent !== window) parent.postMessage({ signAny: press }, '*');
+  setTimeout(() => location.reload(), 900);
+});
+const scroll = document.querySelector('.card-scroll');
+renderCard(scroll.querySelector('.body'), card);
+tellWhatIsBelow(scroll, document.querySelector('.card-footer'), card);
+if (heavy) document.querySelector('.card-footer .secondary').focus({ focusVisible: false });
+if (params.has('open')) document.querySelector('.review-details').open = true;
+if (params.has('scroll')) scroll.scrollTop = Number(params.get('scroll'));
+</script>
+</body>
+</html>
