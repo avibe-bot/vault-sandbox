@@ -1,4 +1,4 @@
-/* PROPOSED additions for signAny.ts, on the sandbox's own tokens. */
+/* APPROVED additions for signAny.ts, on the sandbox's own tokens. */
 .any { gap: 14px; }
 .any .review-info { font-weight: 400; }
 .any-plain { color: var(--foreground); font-size: 12.5px; line-height: 1.5; }

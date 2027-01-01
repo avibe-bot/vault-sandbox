@@ -1,4 +1,4 @@
-// PROPOSED, not shipped: the confirmation card when a Protected key signs something that is no
+// APPROVED by the owner (2027-01-01), not built in yet: the confirmation card when a Protected key signs something that is no
 // transaction or typed order Avibe can translate. Drawn with the real shell, the real confirmation
 // component and the review's own styles; what is new lives here and in signAny.css.
 //
