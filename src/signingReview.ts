@@ -1,3 +1,4 @@
+import { renderAgentBox, renderHeavyBox } from "./arbitrarySignUi"
 import { bindText, isI18nKey, setRawText, type I18nKey } from "./i18n"
 
 type Keys<Prefix extends string> = Extract<I18nKey, `${Prefix}.${string}`>
@@ -7,6 +8,7 @@ export type ReviewLabelKey = Keys<"review.field">
 export type ReviewNoteKey = Keys<"review.note">
 export type ReviewTitleKey = Keys<"review.group">
 export type ReviewWarningKey = Keys<"review.warning">
+export type ReviewHeavyKey = Keys<"any.heavy">
 export type ReviewValueKey = Keys<"review.value">
 
 /** A sandbox-owned qualifier. `count` fills `{{count}}`, e.g. a byte length. */
@@ -124,6 +126,10 @@ export type SigningReview = {
    * blind-signing notice and every row.
    */
   warnings?: ReviewWarningKey[]
+  /** C-strength heavy warning box (e.g. a complete transaction signed with a foreign hash or wrong key). */
+  heavyWarning?: { lead: ReviewHeavyKey; text: ReviewHeavyKey }
+  /** Untrusted Agent box shown right on disguised-transaction cards (contrasted with the translated tx). */
+  agent?: { why?: string; chat?: string; file?: string }
   /** Heaviest confirmation posture (Card C / partial tx / hash-shaped): Cancel is default & primary, Allow is secondary. */
   cautionConfirm?: boolean
   details: ReviewGroup[]
@@ -368,7 +374,7 @@ export function renderSigningReview(target: HTMLElement, review: SigningReview, 
   const kind = element("p", "review-kind")
   bindText(kind, review.kind)
   heading.append(kind)
-  if (request.session) {
+  if (request.session && !review.agent) {
     const session = element("p", "review-session")
     const sessionLabel = element("span", "review-session-label")
     bindText(sessionLabel, "context.session")
@@ -378,6 +384,10 @@ export function renderSigningReview(target: HTMLElement, review: SigningReview, 
     heading.append(session)
   }
   root.append(heading)
+
+  if (review.heavyWarning) {
+    root.append(renderHeavyBox(review.heavyWarning.lead, review.heavyWarning.text))
+  }
 
   for (const warning of review.warnings ?? []) {
     const line = element("p", "review-warning")
@@ -402,6 +412,10 @@ export function renderSigningReview(target: HTMLElement, review: SigningReview, 
   const summary = element("div", "review-summary")
   summary.append(...review.summary.map((field) => fieldRow(field, true)), fieldRow(review.signer, true))
   root.append(summary)
+
+  if (review.agent) {
+    root.append(renderAgentBox(review.agent))
+  }
 
   const details = element("details", "review-details")
   const toggle = element("summary", "review-details-toggle")
@@ -514,17 +528,39 @@ function parseField(value: unknown, path: string): ReviewField {
  * so the channel can carry values but never label text or markup.
  */
 export function parseSigningReview(value: unknown): SigningReview {
-  const record = plainRecord(value, ["kind", "signer", "summary", "undecoded", "warnings", "cautionConfirm", "details"], "review")
+  const record = plainRecord(value, ["kind", "signer", "summary", "undecoded", "warnings", "heavyWarning", "agent", "cautionConfirm", "details"], "review")
   if (typeof record.undecoded !== "boolean") fail("review.undecoded must be a boolean")
   if (record.cautionConfirm !== undefined && typeof record.cautionConfirm !== "boolean") fail("review.cautionConfirm must be a boolean")
   const warnings = record.warnings === undefined ? undefined
     : list(record.warnings, "review.warnings").map((warning, index) => translationKey(warning, "review.warning", `review.warnings[${index}]`))
+  let heavyWarning: SigningReview["heavyWarning"]
+  if (record.heavyWarning !== undefined) {
+    const hw = plainRecord(record.heavyWarning, ["lead", "text"], "review.heavyWarning")
+    heavyWarning = {
+      lead: translationKey(hw.lead, "any.heavy", "review.heavyWarning.lead"),
+      text: translationKey(hw.text, "any.heavy", "review.heavyWarning.text"),
+    }
+  }
+  let agent: SigningReview["agent"]
+  if (record.agent !== undefined) {
+    const ag = plainRecord(record.agent, ["why", "chat", "file"], "review.agent")
+    if (ag.why !== undefined && typeof ag.why !== "string") fail("review.agent.why must be a string")
+    if (ag.chat !== undefined && typeof ag.chat !== "string") fail("review.agent.chat must be a string")
+    if (ag.file !== undefined && typeof ag.file !== "string") fail("review.agent.file must be a string")
+    agent = {
+      ...(ag.why !== undefined ? { why: ag.why } : {}),
+      ...(ag.chat !== undefined ? { chat: ag.chat } : {}),
+      ...(ag.file !== undefined ? { file: ag.file } : {}),
+    }
+  }
   return {
     kind: translationKey(record.kind, "review.kind", "review.kind"),
     signer: parseField(record.signer, "review.signer"),
     summary: list(record.summary, "review.summary").map((field, index) => parseField(field, `review.summary[${index}]`)),
     undecoded: record.undecoded,
     ...(warnings === undefined ? {} : { warnings }),
+    ...(heavyWarning === undefined ? {} : { heavyWarning }),
+    ...(agent === undefined ? {} : { agent }),
     ...(record.cautionConfirm === undefined ? {} : { cautionConfirm: record.cautionConfirm }),
     details: list(record.details, "review.details").map((group, position) => {
       const path = `review.details[${position}]`

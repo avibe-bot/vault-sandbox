@@ -38,8 +38,10 @@ export type ArbitrarySignCard = {
   effect?:
     | { tone: "plain" | "warn"; text: CardText }
     | { tone: "heavy"; lead: CardText; text: CardText }
+  /** Additional warning lines shown directly under `effect` (e.g. stacked sign-in or key-list warnings). */
+  warnings?: CardText[]
   /** Avibe program-layer keys list. */
-  keys?: { list: ArbitraryCardListedKey[]; against: CardText }
+  keys?: { list: ArbitraryCardListedKey[]; against?: CardText }
   rows: ArbitraryCardRow[]
   /** Untrusted Agent metadata, explicitly boxed and labelled as not checked by Avibe. */
   agent: { why?: string; chat?: string; file?: string }
@@ -52,7 +54,8 @@ export type ArbitrarySignCard = {
   confirmLabel?: I18nKey
 }
 
-const HIDDEN_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb]|[\u{e0000}-\u{e007f}]/gu
+// Mark every control/invisible/bidi code point EXCEPT tab (\t), LF (\n), and CR immediately before LF (\r\n).
+const HIDDEN_CHARS = /\r(?!\n)|[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb]|[\u{e0000}-\u{e007f}]/gu
 
 const TRIANGLE_PATHS = [
   "M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z",
@@ -101,25 +104,70 @@ function warningTriangle(): HTMLElement | SVGElement {
   return icon
 }
 
+export function appendMarkedText(target: HTMLElement, text: string): number {
+  let at = 0
+  let hiddenCount = 0
+  for (const match of text.matchAll(HIDDEN_CHARS)) {
+    const idx = match.index ?? 0
+    if (idx > at) target.append(el("span", "", text.slice(at, idx)))
+    const cp = match[0].codePointAt(0)!
+    target.append(el("span", "any-hidden", `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`))
+    at = idx + match[0].length
+    hiddenCount += 1
+  }
+  if (at < text.length || text.length === 0) {
+    target.append(el("span", "", text.slice(at)))
+  }
+  return hiddenCount
+}
+
+/** Shared C-strength heavy warning box (used by both ArbitrarySignCard and disguised foreign-hash SigningReview). */
+export function renderHeavyBox(leadSpec: CardText, textSpec: CardText): HTMLElement {
+  const box = el("div", "any-heavy")
+  const lead = el("p", "any-heavy-lead")
+  const leadText = el("span")
+  bindCardText(leadText, leadSpec)
+  lead.append(warningTriangle() as unknown as Node, leadText)
+  const body = el("p", "any-heavy-text")
+  bindCardText(body, textSpec)
+  box.append(lead, body)
+  return box
+}
+
+/** Shared untrusted Agent box with inline hidden/bidi marking (used by both ArbitrarySignCard and disguised SigningReview). */
+export function renderAgentBox(meta: { why?: string; chat?: string; file?: string }): HTMLElement {
+  const agent = el("div", "any-agent")
+  const agentLabel = el("p", "any-agent-label")
+  bindText(agentLabel, "any.agent.heading")
+  const agentWhy = el("p", "any-agent-why")
+  if (meta.why) appendMarkedText(agentWhy, meta.why)
+  else bindText(agentWhy, "any.agent.noReason")
+  agent.append(agentLabel, agentWhy)
+  if (meta.chat || meta.file) {
+    const from = el("p", "any-agent-from")
+    if (meta.chat) {
+      from.append(el("span", "", t("any.agent.chat")))
+      appendMarkedText(from, meta.chat)
+    }
+    if (meta.chat && meta.file) {
+      from.append(el("span", "", " · "))
+    }
+    if (meta.file) {
+      from.append(el("span", "", t("any.agent.file")))
+      appendMarkedText(from, meta.file)
+    }
+    agent.append(from)
+  }
+  return agent
+}
+
 /**
  * Render exact text with every hidden/control/bidi code point visibly highlighted
  * as a `U+XXXX` badge (never silently stripped).
  */
 export function buildExactTextNode(text: string): { node: HTMLElement; hiddenCount: number } {
   const node = el("div", "any-text")
-  let at = 0
-  let hiddenCount = 0
-  for (const match of text.matchAll(HIDDEN_CHARS)) {
-    const idx = match.index ?? 0
-    if (idx > at) node.append(el("span", "", text.slice(at, idx)))
-    const cp = match[0].codePointAt(0)!
-    node.append(el("span", "any-hidden", `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`))
-    at = idx + match[0].length
-    hiddenCount += 1
-  }
-  if (at < text.length || text.length === 0) {
-    node.append(el("span", "", text.slice(at)))
-  }
+  const hiddenCount = appendMarkedText(node, text)
   return { node, hiddenCount }
 }
 
@@ -177,15 +225,15 @@ export function renderArbitrarySignCard(target: HTMLElement, card: ArbitrarySign
     line.append(warningTriangle() as unknown as Node, span)
     root.append(line)
   } else if (effect?.tone === "heavy") {
-    const box = el("div", "any-heavy")
-    const lead = el("p", "any-heavy-lead")
-    const leadText = el("span")
-    bindCardText(leadText, effect.lead)
-    lead.append(warningTriangle() as unknown as Node, leadText)
-    const body = el("p", "any-heavy-text")
-    bindCardText(body, effect.text)
-    box.append(lead, body)
-    root.append(box)
+    root.append(renderHeavyBox(effect.lead, effect.text))
+  }
+
+  for (const warn of card.warnings ?? []) {
+    const line = el("p", "review-notice any-warn")
+    const span = el("span", "review-notice-text")
+    bindCardText(span, warn)
+    line.append(warningTriangle() as unknown as Node, span)
+    root.append(line)
   }
 
   if (card.keys) {
@@ -204,9 +252,12 @@ export function renderArbitrarySignCard(target: HTMLElement, card: ArbitrarySign
       list.append(item)
     }
     const block = el("div")
-    const against = el("p", "any-keys-against")
-    bindCardText(against, card.keys.against)
-    block.append(list, against)
+    block.append(list)
+    if (card.keys.against) {
+      const against = el("p", "any-keys-against")
+      bindCardText(against, card.keys.against)
+      block.append(against)
+    }
     root.append(block)
   }
 
@@ -217,20 +268,8 @@ export function renderArbitrarySignCard(target: HTMLElement, card: ArbitrarySign
   }
 
   // Separated Agent box — always labelled as not verified by Avibe.
-  const agent = el("div", "any-agent")
-  const agentLabel = el("p", "any-agent-label")
-  bindText(agentLabel, "any.agent.heading")
-  const agentWhy = el("p", "any-agent-why")
-  if (card.agent.why) agentWhy.textContent = card.agent.why
-  else bindText(agentWhy, "any.agent.noReason")
-  agent.append(agentLabel, agentWhy)
-  if (card.agent.chat || card.agent.file) {
-    const parts: string[] = []
-    if (card.agent.chat) parts.push(`${t("any.agent.chat")}${card.agent.chat}`)
-    if (card.agent.file) parts.push(`${t("any.agent.file")}${card.agent.file}`)
-    agent.append(el("p", "any-agent-from", parts.join(" · ")))
-  }
-  root.append(agent)
+  // Deputy 63830 #7: mark hidden/bidi chars in why, chat, and file identically to text!
+  root.append(renderAgentBox(card.agent))
 
   if (card.content) {
     const block = el("div", "any-content")
@@ -407,7 +446,7 @@ export function parseArbitrarySignCard(value: unknown): ArbitrarySignCard {
   const rec = asObj(
     value,
     "arbitraryCard",
-    ["site", "kind", "effect", "keys", "rows", "agent", "content", "textSize", "details", "cautionConfirm", "confirmLabel"],
+    ["site", "kind", "effect", "warnings", "keys", "rows", "agent", "content", "textSize", "details", "cautionConfirm", "confirmLabel"],
   )
   if (rec.site !== undefined && typeof rec.site !== "string") invalid("arbitraryCard.site must be a string")
   const kind = parseCardText(rec.kind, "arbitraryCard.kind")
@@ -427,6 +466,11 @@ export function parseArbitrarySignCard(value: unknown): ArbitrarySignCard {
       invalid("arbitraryCard.effect.tone is invalid")
     }
   }
+  let warnings: CardText[] | undefined
+  if (rec.warnings !== undefined) {
+    if (!Array.isArray(rec.warnings)) invalid("arbitraryCard.warnings must be an array")
+    warnings = rec.warnings.map((w, idx) => parseCardText(w, `arbitraryCard.warnings[${idx}]`))
+  }
   let keys: ArbitrarySignCard["keys"]
   if (rec.keys !== undefined) {
     const kObj = asObj(rec.keys, "arbitraryCard.keys", ["list", "against"])
@@ -437,7 +481,10 @@ export function parseArbitrarySignCard(value: unknown): ArbitrarySignCard {
       if (item.change !== undefined && item.change !== "new" && item.change !== "gone") invalid(`arbitraryCard.keys.list[${idx}].change invalid`)
       return { name: item.name, publicKey: item.publicKey, ...(item.change ? { change: item.change } : {}) }
     })
-    keys = { list, against: parseCardText(kObj.against, "arbitraryCard.keys.against") }
+    keys = {
+      list,
+      ...(kObj.against !== undefined ? { against: parseCardText(kObj.against, "arbitraryCard.keys.against") } : {}),
+    }
   }
   if (!Array.isArray(rec.rows)) invalid("arbitraryCard.rows must be an array")
   const rows = rec.rows.map((r, i) => parseRow(r, `arbitraryCard.rows[${i}]`))
@@ -474,6 +521,7 @@ export function parseArbitrarySignCard(value: unknown): ArbitrarySignCard {
     ...(rec.site !== undefined ? { site: rec.site } : {}),
     kind,
     ...(effect !== undefined ? { effect } : {}),
+    ...(warnings !== undefined ? { warnings } : {}),
     ...(keys !== undefined ? { keys } : {}),
     rows,
     agent,

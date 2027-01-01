@@ -392,9 +392,9 @@ function evmSummary(evm: EvmTransactionReview): { kind: SigningReview["kind"]; s
  */
 export function evmSigningReview(
   evm: EvmTransactionReview,
-  signing: { publicKey: string; scheme: SignatureScheme; digest: string },
+  signing: { publicKey: string; scheme: SignatureScheme; digest: string; signerAddress?: string },
 ): SigningReview {
-  const address = deriveSigningAddresses(signing.publicKey).eth
+  const address = signing.signerAddress ?? deriveSigningAddresses(signing.publicKey).eth
   if (!address) throw new Error("EVM review requires a secp256k1 signing key")
   const fee = (label: "review.field.gasPrice" | "review.field.maxFeePerGas" | "review.field.maxPriorityFeePerGas", value: string | undefined): ReviewField[] =>
     value === undefined ? [] : [{ label, value, notes: ["review.note.wei"] }]

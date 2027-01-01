@@ -4,7 +4,7 @@ import { secp256k1, schnorr } from "@noble/curves/secp256k1.js"
 import { bytesToHex, hexToBytes } from "@noble/curves/utils.js"
 import { sha256 } from "@noble/hashes/sha2.js"
 import { keccak_256 } from "@noble/hashes/sha3.js"
-import { serializeTransaction, toRlp } from "viem"
+import { encodeFunctionData, hashMessage, serializeTransaction, toRlp, verifyMessage } from "viem"
 import {
   ARBITRARY_CONTENT_CONTEXT_KIND,
   BITCOIN_MESSAGE_CONTEXT_KIND,
@@ -17,13 +17,15 @@ import {
   computeEip191Digest,
   decodeReadableText,
   extractCanonicalSignInHost,
+  inspectProgramLayerKeysPreimage,
   parseEip7702Authorization,
   parseSignInMessage,
   parseSolanaOffchainMessage,
   verifyArbitraryOrMessageContext,
   verifyPreviousProgramLayerKeysEnvelope,
 } from "./arbitrarySigning"
-import { parseArbitrarySignCard } from "./arbitrarySignUi"
+import { parseArbitrarySignCard, renderArbitrarySignCard } from "./arbitrarySignUi"
+import { parseSigningReview, renderSigningReview } from "./signingReview"
 import { prepareSignRequest, signPreparedRequest, signRequestChallenge } from "./signRequest"
 import { signedOperationContextMessage, type SignedOperationContext } from "./operationContext"
 import { confirmOperationInActiveSlot, runExclusiveOperation } from "./operationUi"
@@ -108,7 +110,8 @@ async function makeEd25519Fixture() {
 }
 
 function buildSolanaOffchainBytes(text: string, format: 0 | 1 | 2 = 1): Uint8Array {
-  const header = utf8("\xffsolana offchain")
+  // Official Solana off-chain header bytes: raw 0xff followed by ASCII "solana offchain" (16 bytes).
+  const header = new Uint8Array([0xff, ...utf8("solana offchain")])
   const body = utf8(text)
   const out = new Uint8Array(header.length + 4 + body.length)
   out.set(header, 0)
@@ -152,20 +155,58 @@ describe("Protected arbitrary signing (A / B / C + Steward 63551 + Deputy 63568 
     const signed = await signPreparedRequest(prep, f.vmk, f.wrapMeta)
     expect(secp256k1.verify(hexToBytes(signed.signature), hexToBytes(digest), hexToBytes(f.publicKey), { prehash: false, lowS: true })).toBe(true)
 
-    // Deputy #7: "bank.com@evil.com" must display ONLY "evil.com" (and warn!), and IDN must show xn-- punycode!
+    // Deputy #7, 63830 #5/#6 & Designer #5/#6/#9: "bank.com@evil.com" keeps plain effect AND stacks specific warnings,
+    // "https://app.example.org" is valid EIP-4361, "localhost:3000" keeps its port, and IDN shows xn-- punycode!
     expect(extractCanonicalSignInHost("bank.com@evil.com")).toEqual({ host: "evil.com", hadUserInfoOrSpoof: true })
+    expect(extractCanonicalSignInHost("https://app.example.org")).toEqual({ host: "app.example.org", hadUserInfoOrSpoof: false })
+    expect(extractCanonicalSignInHost("localhost:3000")).toEqual({ host: "localhost:3000", hadUserInfoOrSpoof: false })
     expect(extractCanonicalSignInHost("аpple.com")?.host.startsWith("xn--")).toBe(true)
-    const spoofSiwe = siweText.replace("app.example.org wants", "bank.com@evil.com wants").replace("https://app.example.org/login", "https://evil.com/login")
-    const spoofRes = verifyArbitraryOrMessageContext({
-      kind: EIP191_CONTEXT_KIND,
-      messageHex: bytesToHex(utf8(spoofSiwe)),
-      digestAlgorithm: "eip191-personal-sign",
-      digest: computeEip191Digest(utf8(spoofSiwe)),
-    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
-    expect(spoofRes.arbitraryCard?.site).toBe("evil.com")
-    expect(spoofRes.arbitraryCard?.effect?.tone).toBe("warn")
 
-    // Deputy #7: broken sign-in ("begins like a sign-in and cannot be read to the end") shows NO spoofed site and warns.
+    // https:// prefix and localhost:3000 port both parse cleanly with zero warnings
+    const httpsSiwe = siweText.replace("app.example.org wants", "https://app.example.org wants")
+    const httpsRes = verifyArbitraryOrMessageContext({
+      kind: EIP191_CONTEXT_KIND,
+      messageHex: bytesToHex(utf8(httpsSiwe)),
+      digestAlgorithm: "eip191-personal-sign",
+      digest: computeEip191Digest(utf8(httpsSiwe)),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(httpsRes.arbitraryCard?.site).toBe("app.example.org")
+    expect(httpsRes.arbitraryCard?.effect).toEqual({ tone: "plain", text: "any.effect.siwe" })
+    expect(httpsRes.arbitraryCard?.warnings).toBeUndefined()
+
+    const portSiwe = siweText
+      .replace("app.example.org wants", "localhost:3000 wants")
+      .replace("https://app.example.org/login", "http://localhost:3000/login")
+    const portRes = verifyArbitraryOrMessageContext({
+      kind: EIP191_CONTEXT_KIND,
+      messageHex: bytesToHex(utf8(portSiwe)),
+      digestAlgorithm: "eip191-personal-sign",
+      digest: computeEip191Digest(utf8(portSiwe)),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(portRes.arbitraryCard?.site).toBe("localhost:3000")
+    expect(portRes.arbitraryCard?.warnings).toBeUndefined()
+
+    // Stacked sign-in warnings: userinfo spoof + mismatched URI host + wrong address all shown under plain effect!
+    const multiWarnSiwe = siweText
+      .replace("app.example.org wants", "bank.com@evil.com wants")
+      .replace(ethAddr, "0x000000000000000000000000000000000000dead")
+      .replace("https://app.example.org/login", "https://other.example/login")
+    const multiWarnRes = verifyArbitraryOrMessageContext({
+      kind: EIP191_CONTEXT_KIND,
+      messageHex: bytesToHex(utf8(multiWarnSiwe)),
+      digestAlgorithm: "eip191-personal-sign",
+      digest: computeEip191Digest(utf8(multiWarnSiwe)),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(multiWarnRes.arbitraryCard?.site).toBe("evil.com")
+    expect(multiWarnRes.arbitraryCard?.effect).toEqual({ tone: "plain", text: "any.effect.siwe" })
+    expect(multiWarnRes.arbitraryCard?.warnings).toEqual([
+      "any.warn.siweUserInfo",
+      { key: "any.warn.siweUriMismatch", params: { host: "other.example" } },
+      "any.warn.siweAddrMismatch",
+    ])
+    parseArbitrarySignCard(JSON.parse(JSON.stringify(multiWarnRes.arbitraryCard)))
+
+    // Deputy #7 & 63830 #5: broken sign-in ("begins like a sign-in and cannot be read to the end") shows NO spoofed site and says site unknown.
     const partialSiwe = "evil.com wants you to sign in with your Ethereum account:\nnot-an-address"
     expect(parseSignInMessage(partialSiwe)).toEqual({ status: "partial", chain: "ethereum" })
     const partialRes = verifyArbitraryOrMessageContext({
@@ -175,9 +216,9 @@ describe("Protected arbitrary signing (A / B / C + Steward 63551 + Deputy 63568 
       digest: computeEip191Digest(utf8(partialSiwe)),
     }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
     expect(partialRes.arbitraryCard?.site).toBeUndefined()
-    expect(partialRes.arbitraryCard?.effect?.tone).toBe("warn")
+    expect(partialRes.arbitraryCard?.effect).toEqual({ tone: "warn", text: "any.warn.siweUnknownSite" })
 
-    // Deputy #7: Solana SIWS raw text over Ed25519 (no \xffsolana offchain header) is recognized as A!
+    // Deputy #7 & Designer #8: Solana SIWS raw text over Ed25519 (no \xffsolana offchain header) is recognized as A with "Solana · sign-in message"!
     const fEd = await makeEd25519Fixture()
     const solAddr = base58Encode(hexToBytes(fEd.publicKey))
     const siwsText = [
@@ -196,6 +237,7 @@ describe("Protected arbitrary signing (A / B / C + Steward 63551 + Deputy 63568 
       hashAlgorithm: "raw-ed25519",
     }, { messageHex: siwsHex }))
     expect(prepSiws.verified.tier).toBe("understood")
+    expect(prepSiws.verified.arbitraryCard?.kind).toBe("any.kind.solSignIn")
     expect(prepSiws.verified.arbitraryCard?.site).toBe("jup.ag")
     expect(prepSiws.verified.arbitraryCard?.effect?.tone).toBe("plain")
     const sigSiws = await signPreparedRequest(prepSiws, fEd.vmk, fEd.wrapMeta)
@@ -324,17 +366,18 @@ describe("Protected arbitrary signing (A / B / C + Steward 63551 + Deputy 63568 
       { name: "program-layer-1", publicKey: layer1.publicKey, change: "gone" },
     ])
 
-    // Deputy #6: version 2 WITHOUT previous list -> warns (NOT plain)!
+    // Deputy #6, Designer #9 & Product #7: version 2 WITHOUT previous list keeps plain effect and puts warning under it (no grey against line)!
     const prep2NoPrev = prepareSignRequest(f.buildRequest(SIGN_SCHEME_ECDSA_SECP256K1_DER, {
       kind: ARBITRARY_CONTENT_CONTEXT_KIND,
       contentHex: bytesToHex(preimage2),
       hashAlgorithm: "sha256",
       digest: digest2,
     }, digest2))
-    expect(prep2NoPrev.verified.arbitraryCard?.effect?.tone).toBe("warn")
-    expect(prep2NoPrev.verified.arbitraryCard?.keys?.against).toBe("any.against.none")
+    expect(prep2NoPrev.verified.arbitraryCard?.effect).toEqual({ tone: "plain", text: "any.effect.layerKeys" })
+    expect(prep2NoPrev.verified.arbitraryCard?.warnings).toEqual(["any.warn.keyListNoPrev"])
+    expect(prep2NoPrev.verified.arbitraryCard?.keys?.against).toBeUndefined()
 
-    // Deputy #6: version 3 compared with version 1 (gap!) -> warns (NOT plain)!
+    // Deputy #6, Designer #9 & Product #7: version 3 compared with version 1 (gap!) keeps plain effect and warns under it!
     const payload3 = `{"keys":[{"key_id":"program-layer-1","public_key":"${layer2.publicKey}"}],"kind":"keys","schema_version":1,"version":3}`
     const preimage3 = utf8(`${PROGRAM_LAYER_KEYS_PREFIX}${payload3}`)
     const digest3 = bytesToHex(sha256(preimage3))
@@ -345,8 +388,30 @@ describe("Protected arbitrary signing (A / B / C + Steward 63551 + Deputy 63568 
       previousSignedKeysEnvelope: prevEnv,
       digest: digest3,
     }, digest3))
-    expect(prep3Gap.verified.arbitraryCard?.effect?.tone).toBe("warn")
-    expect(prep3Gap.verified.arbitraryCard?.keys?.against).toEqual({ key: "any.against.comparedGap", params: { version: 1 } })
+    expect(prep3Gap.verified.arbitraryCard?.effect).toEqual({ tone: "plain", text: "any.effect.layerKeys" })
+    expect(prep3Gap.verified.arbitraryCard?.warnings).toEqual([{ key: "any.warn.keyListGap", params: { version: 1 } }])
+    expect(prep3Gap.verified.arbitraryCard?.keys?.against).toBeUndefined()
+
+    // Designer #1 & #3: unreadable / non-canonical key list uses Product #3 heavy words AND shows readable text whole (no "not text")!
+    expect(resNonCanon.arbitraryCard?.effect).toEqual({
+      tone: "heavy",
+      lead: "any.heavy.unreadLayerLead",
+      text: "any.heavy.unreadLayerText",
+    })
+    expect(resNonCanon.arbitraryCard?.content?.text).toContain(PROGRAM_LAYER_KEYS_PREFIX)
+    expect(resNonCanon.arbitraryCard?.rows.some((r) => r.label === "any.row.size")).toBe(false)
+
+    // Deputy 63830 #4 & Codex: UTF-8 BOM (`ef bb bf`) before JSON payload is NOT silently stripped -> partial / C!
+    const bomKeyList = new Uint8Array([...utf8(PROGRAM_LAYER_KEYS_PREFIX), 0xef, 0xbb, 0xbf, ...utf8(payload1)])
+    expect(inspectProgramLayerKeysPreimage(bomKeyList).status).toBe("partial")
+    const bomRes = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(bomKeyList),
+      hashAlgorithm: "sha256",
+      digest: bytesToHex(sha256(bomKeyList)),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_DER, f.publicKey)
+    expect(bomRes.tier).toBe("partial-tx-caution")
+    expect(bomRes.arbitraryCard?.content?.text.charCodeAt(PROGRAM_LAYER_KEYS_PREFIX.length)).toBe(0xfeff)
 
     // Steward 63551: verify the actual public v1 `desktop/program-layer/keys.json` envelope from avibe master
     // against its actual public root key from `desktop/program-layer/roots.json`.
@@ -714,5 +779,279 @@ describe("Protected arbitrary signing (A / B / C + Steward 63551 + Deputy 63568 
       kind: RAW_DIGEST_CONTEXT_KIND,
       digest: "11".repeat(32),
     }, { digest: "11".repeat(32) }))).toThrow()
+  })
+
+  it("Foreign/external vectors (Steward 63816 & Deputy 63830): viem EIP-191, official BIP-322 P2WPKH, BIP-137, and raw 0xff Solana off-chain", async () => {
+    // 1. Ethereum EIP-191 verified independently by viem `hashMessage` + `verifyMessage`
+    const f = await makeSecpFixture()
+    const ethAddr = deriveSigningAddresses(f.publicKey).eth! as `0x${string}`
+    const msg = "Sign in to external verifier at 2027-01-01"
+    const digest = computeEip191Digest(utf8(msg))
+    expect(`0x${digest}`).toBe(hashMessage(msg))
+    const prep = prepareSignRequest(f.buildRequest(SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, {
+      kind: EIP191_CONTEXT_KIND,
+      messageHex: bytesToHex(utf8(msg)),
+      digestAlgorithm: "eip191-personal-sign",
+      digest,
+    }, digest))
+    const signed = await signPreparedRequest(prep, f.vmk, f.wrapMeta)
+    expect(signed.recovery_id).toBeDefined()
+    const vHex = (27 + signed.recovery_id!).toString(16).padStart(2, "0")
+    expect(await verifyMessage({ address: ethAddr, message: msg, signature: `0x${signed.signature}${vHex}` })).toBe(true)
+
+    // 2. Official BIP-322 P2WPKH test vectors straight from BIP-0322 (Deputy 63830 bip322-vectors.test.ts)
+    const bip322PubKey = "02c7f12003196442943d8588e01aee840423cc54fc1521526a3b85c2b0cbd58872"
+    const officialBip322Vectors: Array<[string, string]> = [
+      ["", "AkcwRAIgM2gBAQqvZX15ZiysmKmQpDrG83avLIT492QBzLnQIxYCIBaTpOaD20qRlEylyxFSeEA2ba9YOixpX8z46TSDtS40ASECx/EgAxlkQpQ9hYjgGu6EBCPMVPwVIVJqO4XCsMvViHI="],
+      ["Hello World", "AkcwRAIgZRfIY3p7/DoVTty6YZbWS71bc5Vct9p9Fia83eRmw2QCICK/ENGfwLtptFluMGs2KsqoNSk89pO7F29zJLUx9a/sASECx/EgAxlkQpQ9hYjgGu6EBCPMVPwVIVJqO4XCsMvViHI="],
+    ]
+    for (const [text, b64Witness] of officialBip322Vectors) {
+      const w = Uint8Array.from(atob(b64Witness), (c) => c.charCodeAt(0))
+      const sigItemLen = w[1]
+      const derSig = w.slice(2, 2 + sigItemLen - 1) // strip trailing SIGHASH_ALL (0x01)
+      const pubFromWitness = bytesToHex(w.slice(2 + sigItemLen + 1))
+      expect(pubFromWitness).toBe(bip322PubKey)
+      const computed = computeBip322SimpleDigest(utf8(text), bip322PubKey, "p2wpkh")
+      expect(secp256k1.verify(derSig, hexToBytes(computed), hexToBytes(bip322PubKey), { prehash: false, format: "der", lowS: false })).toBe(true)
+    }
+
+    // 3. Bitcoin BIP-137 canonical Bitcoin Core vector: sha256d("\x18Bitcoin Signed Message:\n\x0bHello World")
+    // Verified independently: double-SHA256 of 18 || "Bitcoin Signed Message:\n" || 0b || "Hello World"
+    const bip137VectorBytes = new Uint8Array([0x18, ...utf8("Bitcoin Signed Message:\n"), 11, ...utf8("Hello World")])
+    expect(computeBip137Digest(utf8("Hello World"))).toBe(bytesToHex(sha256(sha256(bip137VectorBytes))))
+
+    // 4. Solana official Off-Chain Message binary spec vector (raw byte 0xff, NOT UTF-8 c3 bf!)
+    // Spec wire bytes for v0 format 0 "Hello world":
+    //   ff 736f6c616e61206f6666636861696e 00 00 0b00 48656c6c6f20776f726c64
+    const officialSolanaOffchainHex = "ff736f6c616e61206f6666636861696e00000b0048656c6c6f20776f726c64"
+    const officialSolanaBytes = hexToBytes(officialSolanaOffchainHex)
+    const parsedOfficial = parseSolanaOffchainMessage(officialSolanaBytes)
+    expect(parsedOfficial).not.toBeNull()
+    expect(new TextDecoder().decode(parsedOfficial!.messageBytes)).toBe("Hello world")
+    // Wrong UTF-8 encoded `\xff` (`c3 bf`) MUST be rejected!
+    const brokenUtf8HeaderBytes = new Uint8Array([...utf8("\xffsolana offchain"), 0x00, 0x00, 0x0b, 0x00, ...utf8("Hello world")])
+    expect(brokenUtf8HeaderBytes[0]).toBe(0xc3)
+    expect(brokenUtf8HeaderBytes[1]).toBe(0xbf)
+    expect(parseSolanaOffchainMessage(brokenUtf8HeaderBytes)).toBeNull()
+
+    const fEd = await makeEd25519Fixture()
+    const solDirect = verifyArbitraryOrMessageContext({ kind: SOLANA_OFFCHAIN_CONTEXT_KIND, messageHex: officialSolanaOffchainHex }, SIGN_SCHEME_ED25519, fEd.publicKey)
+    expect(solDirect.tier).toBe("understood")
+    expect(solDirect.arbitraryCard?.content?.text).toBe("Hello world")
+    const solAsAny = verifyArbitraryOrMessageContext({ kind: ARBITRARY_CONTENT_CONTEXT_KIND, contentHex: officialSolanaOffchainHex, hashAlgorithm: "raw-ed25519" }, SIGN_SCHEME_ED25519, fEd.publicKey)
+    expect(solAsAny.tier).toBe("understood")
+    expect(solAsAny.arbitraryCard?.content?.text).toBe("Hello world")
+  })
+
+  it("Round 2 regressions (Steward 63816, Deputy 63830, Designer 63900): BTC v3/SIGHASH_NONE/129-in/TapSighash-elements, EVM-to-Ed25519, 4-space text, disguised approve/agent box, 32B text, CRLF, ETH-only 7702/0x00, hidden Agent chars", async () => {
+    const f = await makeSecpFixture()
+    const fEd = await makeEd25519Fixture()
+    const cat = (...a: Uint8Array[]) => {
+      const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0))
+      let p = 0
+      for (const x of a) { o.set(x, p); p += x.length }
+      return o
+    }
+    const le = (n: number, b = 4) => Uint8Array.from({ length: b }, (_, i) => Math.floor(n / 2 ** (8 * i)) & 0xff)
+    const cs = (n: number) => (n < 0xfd ? Uint8Array.of(n) : cat(Uint8Array.of(0xfd), le(n, 2)))
+    const spk = cat(hexToBytes("76a914"), new Uint8Array(20).fill(9), hexToBytes("88ac"))
+    const out = cat(le(5000, 8), Uint8Array.of(25), spk)
+    const legacy = (ver: number, ins: number, outs: Uint8Array[], type: number) => {
+      const input = (i: number) => cat(new Uint8Array(32).fill(3), le(i), i ? Uint8Array.of(0) : cat(Uint8Array.of(25), spk), le(0xffffffff))
+      return cat(le(ver), cs(ins), ...Array.from({ length: ins }, (_, i) => input(i)), cs(outs.length), ...outs, le(0), le(type))
+    }
+    const bip143 = (ver: number) => cat(le(ver), new Uint8Array(32).fill(1), new Uint8Array(32).fill(2), new Uint8Array(36).fill(3), Uint8Array.of(25), spk, le(5000, 8), le(0xffffffff), new Uint8Array(32).fill(4), le(0), le(1))
+
+    // Steward #1, #2, #3 & Deputy #2, #3: BTC v3, SIGHASH_NONE (0 outputs), 129 inputs, BIP-143 v3 -> ALL C (`any.kind.unreadBitcoin`)!
+    for (const bytes of [legacy(3, 1, [out], 1), legacy(2, 1, [], 2), legacy(2, 129, [out], 1), bip143(3)]) {
+      const res = verifyArbitraryOrMessageContext({
+        kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+        contentHex: bytesToHex(bytes),
+        hashAlgorithm: "sha256d",
+        digest: bytesToHex(sha256(sha256(bytes))),
+      }, SIGN_SCHEME_ECDSA_SECP256K1_DER, f.publicKey)
+      expect(res.tier).toBe("partial-tx-caution")
+      expect(res.arbitraryCard?.kind).toBe("any.kind.unreadBitcoin")
+      expect(res.arbitraryCard?.cautionConfirm).toBe(true)
+    }
+
+    // Steward #4: Liquid `TapSighash/elements` over 0x01*200 -> Bitcoin C, NEVER Solana!
+    const liquidPayload = new Uint8Array(200).fill(1)
+    const th = sha256(utf8("TapSighash/elements"))
+    const resLiquid = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(liquidPayload),
+      hashAlgorithm: "bip340-tagged",
+      tag: "TapSighash/elements",
+      digest: bytesToHex(sha256(cat(th, th, liquidPayload))),
+    }, SIGN_SCHEME_SCHNORR_SECP256K1_BIP341_KEYPATH, f.publicKey)
+    expect(resLiquid.tier).toBe("partial-tx-caution")
+    expect(resLiquid.arbitraryCard?.kind).toBe("any.kind.unreadBitcoin")
+
+    // Codex PRRT_kwDOTQav-c7LChL3 & Designer #4: valid EVM tx handed to Ed25519 key translates cleanly with Solana signer + heavyWarning + agent box!
+    const validEvmTransferHex = serializeTransaction({
+      type: "eip1559",
+      chainId: 1,
+      nonce: 0,
+      maxPriorityFeePerGas: 1_000_000_000n,
+      maxFeePerGas: 20_000_000_000n,
+      gas: 21_000n,
+      to: "0x3535353535353535353535353535353535353535",
+      value: 1_000_000_000_000_000_000n,
+      data: "0x",
+    }).slice(2)
+    const resEvmToEd = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: validEvmTransferHex,
+      hashAlgorithm: "raw-ed25519",
+    }, SIGN_SCHEME_ED25519, fEd.publicKey, undefined, { why: "Sign login", chat: "Ops" })
+    expect(resEvmToEd.tier).toBe("partial-tx-caution")
+    expect(resEvmToEd.review?.kind).toBe("review.kind.evmTransaction")
+    expect(resEvmToEd.review?.signer.value).toBe(base58Encode(hexToBytes(fEd.publicKey)))
+    expect(resEvmToEd.review?.heavyWarning).toEqual({ lead: "any.heavy.foreignTxLead", text: "any.heavy.foreignTxText" })
+    expect(resEvmToEd.review?.agent).toEqual({ why: "Sign login", chat: "Ops" })
+    expect(resEvmToEd.review?.cautionConfirm).toBe(true)
+    parseSigningReview(JSON.parse(JSON.stringify(resEvmToEd.review)))
+
+    // Damaged typed EIP-1559 bytes (bad RLP length `02ec...`) STILL caught as `any.kind.unreadEvm` (Card C), NEVER B!
+    const damagedEvmHex = "02ec0180843b9aca008504a817c800825208943535353535353535353535353535353535353535880de0b6b3a764000080c0"
+    const resDamagedEvm = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: damagedEvmHex,
+      hashAlgorithm: "raw-ed25519",
+    }, SIGN_SCHEME_ED25519, fEd.publicKey)
+    expect(resDamagedEvm.tier).toBe("partial-tx-caution")
+    expect(resDamagedEvm.arbitraryCard?.kind).toBe("any.kind.unreadEvm")
+
+    // Designer #4 & Product #5: disguised ERC-20 `approve` uses `disguisedTransaction` (NOT "transfer") AND includes `.any-agent`!
+    const approveData = encodeFunctionData({
+      abi: [{ name: "approve", type: "function", stateMutability: "nonpayable", inputs: [{ name: "spender", type: "address" }, { name: "amount", type: "uint256" }], outputs: [{ type: "bool" }] }],
+      functionName: "approve",
+      args: ["0x3333333333333333333333333333333333333333", 1000n],
+    })
+    const approveTxHex = serializeTransaction({
+      type: "eip1559",
+      chainId: 1,
+      nonce: 1,
+      maxFeePerGas: 10_000_000_000n,
+      maxPriorityFeePerGas: 1_000_000_000n,
+      gas: 60_000n,
+      to: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      value: 0n,
+      data: approveData,
+    }).slice(2)
+    const approveRes = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: approveTxHex,
+      hashAlgorithm: "keccak256",
+      digest: bytesToHex(keccak_256(hexToBytes(approveTxHex))),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey, undefined, { why: "Routine check", chat: "Finance" })
+    expect(approveRes.review?.kind).toBe("review.kind.tokenApprove")
+    expect(approveRes.review?.warnings).toContain("review.warning.disguisedTransaction")
+    expect(approveRes.review?.warnings).not.toContain("review.warning.disguisedTransfer")
+    expect(approveRes.review?.agent).toEqual({ why: "Routine check", chat: "Finance" })
+
+    // Designer #2 & Deputy 63973: 4-space indented text >= 1,100 bytes MUST stay ordinary text (B), NOT Solana!
+    const indentedText = "    " + "ordinary indented release note line\n".repeat(35)
+    expect(utf8(indentedText).length).toBeGreaterThan(1100)
+    const resIndented = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(utf8(indentedText)),
+      hashAlgorithm: "sha256",
+      digest: bytesToHex(sha256(utf8(indentedText))),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_DER, f.publicKey)
+    expect(resIndented.tier).toBe("arbitrary-content")
+    expect(resIndented.arbitraryCard?.kind).toBe("any.kind.text")
+
+    // Designer #2 check: Solana v1 (`0x81`) partial tx STILL caught as `any.kind.unreadSolana`!
+    const solV1Partial = new Uint8Array([0x81, 1, 0, 1, 2, ...new Uint8Array(64).fill(0x22), ...new Uint8Array(32).fill(0x33)])
+    const resSolV1 = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(solV1Partial),
+      hashAlgorithm: "raw-ed25519",
+    }, SIGN_SCHEME_ED25519, fEd.publicKey)
+    expect(resSolV1.tier).toBe("partial-tx-caution")
+    expect(resSolV1.arbitraryCard?.kind).toBe("any.kind.unreadSolana")
+
+    // Deputy 63830 #5d & Designer #7 / Product #8:
+    // - 32-byte readable text -> Card C (`any.kind.hashLikeText`) AND text shown!
+    // - 5 non-text bytes in EIP-191 / BTC / Solana -> `<Chain> · unreadable message`!
+    const text32 = utf8("Please sign in, nonce 0123456789")
+    expect(text32.length).toBe(32)
+    const resText32 = verifyArbitraryOrMessageContext({
+      kind: EIP191_CONTEXT_KIND,
+      messageHex: bytesToHex(text32),
+      digestAlgorithm: "eip191-personal-sign",
+      digest: computeEip191Digest(text32),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(resText32.tier).toBe("hash-like-content")
+    expect(resText32.arbitraryCard?.kind).toBe("any.kind.hashLikeText")
+    expect(resText32.arbitraryCard?.content?.text).toBe("Please sign in, nonce 0123456789")
+
+    const bin5 = new Uint8Array([0x00, 0x01, 0x02, 0x03, 0x04])
+    const resBinEth = verifyArbitraryOrMessageContext({
+      kind: EIP191_CONTEXT_KIND,
+      messageHex: bytesToHex(bin5),
+      digestAlgorithm: "eip191-personal-sign",
+      digest: computeEip191Digest(bin5),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(resBinEth.arbitraryCard?.kind).toBe("any.kind.ethUnreadableMessage")
+
+    const resBinBtc = verifyArbitraryOrMessageContext({
+      kind: BITCOIN_MESSAGE_CONTEXT_KIND,
+      standard: "bip137",
+      network: "bitcoin",
+      addressType: "p2pkh",
+      messageHex: bytesToHex(bin5),
+      digestAlgorithm: "bip137-bitcoin-message",
+      digest: computeBip137Digest(bin5),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(resBinBtc.arbitraryCard?.kind).toBe("any.kind.btcUnreadableMessage")
+
+    // Designer #11: EIP-7702 and EIP-191 0x00 show ONLY ETH address (no BTC) and row label `any.row.contract`!
+    const eip7702Bytes = new Uint8Array([0x05, ...hexToBytes(toRlp(["0x", "0x1111111111111111111111111111111111111111", "0x01"]).slice(2))])
+    const res7702 = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(eip7702Bytes),
+      hashAlgorithm: "keccak256",
+      digest: bytesToHex(keccak_256(eip7702Bytes)),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(res7702.arbitraryCard?.rows.some((r) => r.label === "any.row.contract")).toBe(true)
+    expect(res7702.arbitraryCard?.rows.some((r) => r.label === "any.row.btcAddress")).toBe(false)
+
+    const eip191v0 = new Uint8Array([0x19, 0x00, ...hexToBytes("22".repeat(20)), ...utf8("order")])
+    const resV0 = verifyArbitraryOrMessageContext({
+      kind: ARBITRARY_CONTENT_CONTEXT_KIND,
+      contentHex: bytesToHex(eip191v0),
+      hashAlgorithm: "keccak256",
+      digest: bytesToHex(keccak_256(eip191v0)),
+    }, SIGN_SCHEME_ECDSA_SECP256K1_RECOVERABLE, f.publicKey)
+    expect(resV0.arbitraryCard?.rows.some((r) => r.label === "any.row.contract")).toBe(true)
+    expect(resV0.arbitraryCard?.rows.some((r) => r.label === "any.row.btcAddress")).toBe(false)
+
+    // Designer #10 & Deputy #7: CRLF (\r\n) leaves zero U+000D pills; standalone \r and Agent hidden/bidi chars DO get marked!
+    installCardDocument((n, v) => vi.stubGlobal(n, v))
+    try {
+      const target = document.createElement("div")
+      renderArbitrarySignCard(target, {
+        kind: "any.kind.text",
+        rows: [],
+        agent: { why: "check\u200bme", chat: "room\u202e1", file: "a\u200cb.txt" },
+        content: { label: "any.row.fullText", text: "line1\r\nline2\r\nline3" },
+        details: [],
+      })
+      const textPills = target.querySelector(".any-text")!.querySelectorAll(".any-hidden")
+      expect(textPills.length).toBe(0)
+      const agentPills = Array.from(target.querySelector(".any-agent")!.querySelectorAll(".any-hidden")).map((n) => n.textContent)
+      expect(agentPills).toEqual(["U+200B", "U+202E", "U+200C"])
+
+      // Disguised review card renders BOTH heavyWarning and agent box in DOM!
+      const reviewTarget = document.createElement("div")
+      renderSigningReview(reviewTarget, resEvmToEd.review!)
+      expect(reviewTarget.querySelector(".any-heavy")).not.toBeNull()
+      expect(reviewTarget.querySelector(".any-agent")).not.toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
