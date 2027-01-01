@@ -475,12 +475,12 @@ are shown unchanged. A native amount (SOL, or ETH when the verified chain id is
 1) is shown as the exact decimal figure beside the unchanged base-unit integer;
 every other amount stays a raw integer.
 
-`design/sign-any.html` draws the confirmation card for content that is no transaction
-or typed order the sandbox can translate: a message, a text, an unreadable file, or
-only a digest (`?card=keys|keys-first|sign-in|disguised|hidden|text|long|file|unread|digest|typed-hash`,
-with `&locale=zh`, `&theme=light`, `&open`). It is an approved design, not built in
-yet: `design/signAny.ts` is a mock on synthetic values that parses, hashes and signs
-nothing.
+`design/sign-any.html` draws the confirmation card for content that is no plain
+transaction: a chain message or sign-in, a text, an unreadable file, a list of program
+signing keys, only a digest, and transactions an Agent called something else. It runs
+the real readers, prompt decoder and confirmation card over the synthetic contexts of
+`design/signAny.ts`, whose names are its cases (`?card=<name>`, with `&locale=zh`,
+`&theme=light`, `&open`). It unlocks, approves and signs nothing.
 
 `design/sign-flow.html` is a test parent for the real runtime: it embeds
 `index.html`, performs the handshake and sends one `sign` request built from the

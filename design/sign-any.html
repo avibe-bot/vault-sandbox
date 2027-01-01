@@ -3,16 +3,16 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PUBLIC design — signing any content, no signing</title></head>
 <body>
 <script type="module">
-// Inert design frame: the approved card for content Avibe cannot translate (signAny.ts). Real shell, real
-// confirmation component, synthetic public values. No runtime, key, passkey, parser or signer.
-// ?card=keys|keys-first|sign-in|disguised|hidden|text|long|file|unread|digest|typed-hash &locale=zh &theme=light &open &scroll=<px>
+// Design frame for content that is no plain transaction: the real readers, prompt decoder and confirmation card
+// over the synthetic contexts of signAny.ts. No runtime, vault, passkey or signer, and nothing is approved here.
+// ?card=<name in signAny.ts> &locale=zh &theme=light &open &scroll=<px>
 import shell from '../index.html?raw';
 import '../src/style.css';
-import './signAny.css';
+import { verifyArbitraryOrMessageContext } from '../src/arbitrarySigning.ts';
+import { authorizationCard, decodeAuthorizationPrompt } from '../src/authorizationPrompt.ts';
 import { setLocale } from '../src/i18n.ts';
 import { confirmOperationInActiveSlot, rawText } from '../src/operationUi.ts';
-import { renderCard, say, tellWhatIsBelow } from './signAny.ts';
-import { CARDS } from './signAnyCards.ts';
+import { CASES, ED_PUBLIC, SECP_PUBLIC } from './signAny.ts';
 const params = new URLSearchParams(location.search);
 const zh = params.get('locale') === 'zh';
 setLocale(zh ? 'zh' : 'en');
@@ -20,20 +20,18 @@ document.documentElement.lang = zh ? 'zh' : 'en';
 document.documentElement.dataset.theme = params.get('theme') === 'light' ? 'light' : 'dark';
 document.body.classList.add('setup-mode');
 document.body.append(new DOMParser().parseFromString(shell, 'text/html').getElementById('page'));
-const card = CARDS[params.get('card')] ?? CARDS['sign-in'];
-const heavy = card.effect?.tone === 'heavy';
-document.body.classList.toggle('any-cancel-first', heavy);
-void confirmOperationInActiveSlot({ title: 'sign.title', subtitle: rawText(card.key), confirmLabel: card.confirm ? rawText(say(card.confirm)) : 'sign.confirm' }, new AbortController().signal).then(() => 'sign', () => 'cancel').then((press) => {
-  // For a walk through the design: say which button it was, then stand again.
-  if (parent !== window) parent.postMessage({ signAny: press }, '*');
-  setTimeout(() => location.reload(), 900);
-});
-const scroll = document.querySelector('.card-scroll');
-renderCard(scroll.querySelector('.body'), card);
-tellWhatIsBelow(scroll, document.querySelector('.card-footer'), card);
-if (heavy) document.querySelector('.card-footer .secondary').focus({ focusVisible: false });
+const { key, scheme, context, why, chat } = CASES[params.get('card')] ?? CASES['sign-in'];
+const say = (pair) => pair?.[zh ? 0 : 1];
+const agent = { ...(why ? { why: say(why) } : {}), chat: say(chat) };
+const { arbitraryCard, review } = verifyArbitraryOrMessageContext(context, scheme, scheme === 'ed25519' ? ED_PUBLIC : SECP_PUBLIC, undefined, agent);
+// As it crosses to the authorization window: plain values, decoded strictly.
+const prompt = decodeAuthorizationPrompt(JSON.parse(JSON.stringify({
+  title: 'sign.title', subtitle: rawText(key), ...(arbitraryCard ? { arbitraryCard } : { review, reviewSession: agent.chat }),
+  label: arbitraryCard?.confirmLabel ?? (review?.cautionConfirm ? 'sign.confirmAnyway' : 'sign.confirm'),
+})));
+void confirmOperationInActiveSlot(authorizationCard(prompt, prompt.label), new AbortController().signal).catch(() => {});
 if (params.has('open')) document.querySelector('.review-details').open = true;
-if (params.has('scroll')) scroll.scrollTop = Number(params.get('scroll'));
+if (params.has('scroll')) document.querySelector('.card-scroll').scrollTop = Number(params.get('scroll'));
 </script>
 </body>
 </html>
