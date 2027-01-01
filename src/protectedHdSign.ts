@@ -1,6 +1,13 @@
 import { ed25519 } from "@noble/curves/ed25519.js"
 import { secp256k1 } from "@noble/curves/secp256k1.js"
 import { bytesToHex } from "@noble/curves/utils.js"
+import {
+  ARBITRARY_CONTENT_CONTEXT_KIND,
+  BITCOIN_MESSAGE_CONTEXT_KIND,
+  EIP191_CONTEXT_KIND,
+  RAW_DIGEST_CONTEXT_KIND,
+  SOLANA_OFFCHAIN_CONTEXT_KIND,
+} from "./arbitrarySigning"
 import { decodeHdSigningSeed, hdEnvelopeFingerprint, hdPath, parseHdDerivation, withHdSigningKey, type HdDerivation, type HdRecordMetadata } from "./protectedHd"
 import { openProtected, signDigest, signEd25519Message, type ProtectedRecordContext, type ProtectedSealed, type SignatureResult } from "./vaultCrypto"
 import { RpcError } from "./rpc"
@@ -15,12 +22,32 @@ export function hdSigningIdentity(request: SignRequest, record: HdRecordMetadata
     const bitcoinType = selection.chain === "bitcoin" ? selection.address_type : undefined
     const publicKey = bitcoinType === "p2pkh" ? row.bitcoin_p2pkh : bitcoinType === "p2wpkh" ? row.bitcoin_p2wpkh : row[selection.chain]
     const kind = request.signingContext.kind
+    const isBtcMessageMatch = kind === BITCOIN_MESSAGE_CONTEXT_KIND
+      && request.signingContext.addressType === bitcoinType
+      && (request.signingContext.standard === "bip137"
+        ? bitcoinType !== "p2tr" && request.scheme === "ecdsa-secp256k1-recoverable"
+        : bitcoinType === "p2tr"
+          ? request.scheme === "schnorr-secp256k1-bip341-keypath"
+          : bitcoinType === "p2wpkh" && request.scheme === "ecdsa-secp256k1-der")
+    const isSecpArbitraryOrDigest = (kind === ARBITRARY_CONTENT_CONTEXT_KIND && request.signingContext.hashAlgorithm !== "raw-ed25519")
+      || kind === RAW_DIGEST_CONTEXT_KIND
     const bitcoinMatches = bitcoinType === "p2tr"
-      ? request.scheme === "schnorr-secp256k1-bip341-keypath" && kind === "bitcoin-taproot-keypath-v1"
-      : request.scheme === "ecdsa-secp256k1-der" && kind === (bitcoinType === "p2pkh" ? "bitcoin-p2pkh-v1" : "bitcoin-p2wpkh-v1")
+      ? (request.scheme === "schnorr-secp256k1-bip341-keypath" && kind === "bitcoin-taproot-keypath-v1")
+        || isBtcMessageMatch
+        || (isSecpArbitraryOrDigest && (request.scheme === "schnorr-secp256k1-bip341-keypath" || request.scheme === "schnorr-secp256k1-bip340"))
+      : (request.scheme === "ecdsa-secp256k1-der" && kind === (bitcoinType === "p2pkh" ? "bitcoin-p2pkh-v1" : "bitcoin-p2wpkh-v1"))
+        || isBtcMessageMatch
+        || (isSecpArbitraryOrDigest && (request.scheme === "ecdsa-secp256k1-der" || request.scheme === "ecdsa-secp256k1-recoverable"))
+    const solanaMatches = request.scheme === "ed25519"
+      && (kind === "solana-transaction-v1"
+        || kind === SOLANA_OFFCHAIN_CONTEXT_KIND
+        || (kind === ARBITRARY_CONTENT_CONTEXT_KIND && request.signingContext.hashAlgorithm === "raw-ed25519"))
+    const evmMatches = (request.scheme === "ecdsa-secp256k1-recoverable"
+        && (kind === "evm-transaction" || kind === "eip-712-typed-data" || kind === EIP191_CONTEXT_KIND || isSecpArbitraryOrDigest))
+      || (request.scheme === "ecdsa-secp256k1-der" && (kind === EIP191_CONTEXT_KIND || isSecpArbitraryOrDigest))
     if (selection.chain === "bitcoin" ? !bitcoinMatches
-      : selection.chain === "solana" ? request.scheme !== "ed25519" || kind !== "solana-transaction-v1"
-      : request.scheme !== "ecdsa-secp256k1-recoverable" || (kind !== "evm-transaction" && kind !== "eip-712-typed-data")) throw new Error("protected HD chain/scheme/context mismatch")
+      : selection.chain === "solana" ? !solanaMatches
+      : !evmMatches) throw new Error("protected HD chain/scheme/context mismatch")
     const key = request.context.release?.signingKey
     if (!key || typeof key !== "object" || Array.isArray(key)) throw new Error("missing protected HD signing key binding")
     const binding = key as Record<string, unknown>

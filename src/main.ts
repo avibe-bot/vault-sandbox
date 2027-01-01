@@ -86,6 +86,7 @@ import {
 import { getLocale, refreshI18nBindings, setLocale, t } from "./i18n"
 import { unlockVmkFromPasskeyPrf, unlockVmkFromPasskeyPrfAssertion } from "./approvalUnlock"
 import { parseSealRequest } from "./sealRequest"
+import { isArbitraryOrMessageContext, isHighCautionTier } from "./arbitrarySigning"
 import { prepareSignRequest, signPreparedRequest, verifyPreparedSignRequest, type VerifiedSignContent } from "./signRequest"
 import { assertBitcoinPromptLimits } from "./bitcoinResourceLimits"
 import { isBitcoinEcdsaContext } from "./bitcoinEcdsa"
@@ -959,6 +960,7 @@ function authorizationPromptOf(input: AuthorizationPrompt): AuthorizationPrompt 
     ...(input.body ? { body: input.body } : {}),
     ...(input.details ? { details: input.details } : {}),
     ...(input.review ? { review: input.review } : {}),
+    ...(input.arbitraryCard ? { arbitraryCard: input.arbitraryCard } : {}),
     ...(input.reviewSession !== undefined ? { reviewSession: input.reviewSession } : {}),
     ...(input.challenge ? { challenge: input.challenge } : {}),
     label: input.label,
@@ -1951,6 +1953,7 @@ function signedDisplayConfirmationDetails(
 ): ConfirmationDetails {
   const rows: ConfirmationDetails["rows"] = []
   if (display.sessionLabel) rows.push({ label: "context.session", value: rawText(display.sessionLabel) })
+  if (display.reason) rows.push({ label: "context.reason", value: rawText(display.reason) })
   if (display.command) rows.push({ label: "context.command", value: rawText(display.command), variant: "command" })
   if (display.egress) rows.push({ label: purpose === "sign" ? "context.signReturns" : "context.egress", value: rawText(display.egress) })
   const sourceValues = [
@@ -3021,25 +3024,27 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
     // request fact shown beside it, and the complete request rows stay in Details.
     const prompt = (content: VerifiedSignContent): AuthorizationPrompt => {
       const sessionLabel = request.context.display.sessionLabel
-      // Never an empty card: content without a review must carry its prose display.
-      if (!content.review && content.display === undefined) throw new RpcError("invalid_payload", "signing request has no reviewable content")
+      // Never an empty card: content without a review/arbitraryCard must carry its prose display.
+      if (!content.review && !content.arbitraryCard && content.display === undefined) throw new RpcError("invalid_payload", "signing request has no reviewable content")
       return {
         title: "sign.title",
         subtitle: rawText(request.material.name),
-        ...(content.review
-          ? { review: content.review, ...(sessionLabel ? { reviewSession: sessionLabel } : {}) }
-          : { body: rawText(content.display ?? "") }),
+        ...(content.arbitraryCard
+          ? { arbitraryCard: content.arbitraryCard }
+          : content.review
+            ? { review: content.review, ...(sessionLabel ? { reviewSession: sessionLabel } : {}) }
+            : { body: rawText(content.display ?? "") }),
         details: signedDisplayConfirmationDetails(request.context.display, undefined, "sign"),
-        label: "sign.confirm",
+        label: content.arbitraryCard?.confirmLabel ?? (content.review?.cautionConfirm ? "sign.confirmAnyway" : "sign.confirm"),
       }
     }
-    if (prepared.hd || isBitcoinEcdsaContext(request.signingContext)) {
-      // HD and NEW ordinary Bitcoin never inherit generic locked-R3's
-      // unlock-only alreadyConfirmed path. Review follows authenticated open.
-      // When THIS request unlocks the vault, that passkey is its passkey: the
-      // same window stays open and the authenticated review is confirmed there
-      // with Confirm sign. An already unlocked vault, or Strict, asks fresh UV.
-      const oneTouch = !currentVaultSessionPolicy().strictApprovals
+    if (prepared.hd || isBitcoinEcdsaContext(request.signingContext) || isArbitraryOrMessageContext(request.signingContext)) {
+      // HD, NEW ordinary Bitcoin, and A/B/C arbitrary/message contexts never
+      // inherit generic locked-R3's unlock-only alreadyConfirmed path. Review
+      // follows authenticated open; high-caution tiers (Card C, hash-shaped,
+      // partial tx, EIP-712 raw hash) always require fresh UV on the card itself.
+      const requireFreshUvOnCard = isHighCautionTier(prepared.verified.tier)
+      const oneTouch = !currentVaultSessionPolicy().strictApprovals && !requireFreshUvOnCard
       let unlockSnapshot: VaultOperationSnapshot | undefined
       let keptWindow: AuthorizationWindowHandle | undefined
       let unlockMeta: AuthorizationUnlockMeta | undefined
@@ -3064,7 +3069,7 @@ async function handleSign(payload: unknown, rpcContext: RpcRequestContext) {
         const signed = await withUnlockedVmk(async (vmk, wrapMeta, session) => {
           const authenticatedContent = await verifyPreparedSignRequest(prepared, vmk, wrapMeta)
           session.assertCurrent()
-          const sameOperationUnlock = oneTouch && unlockSnapshot !== undefined && keptWindow !== undefined
+          const sameOperationUnlock = oneTouch && !isHighCautionTier(authenticatedContent.tier) && unlockSnapshot !== undefined && keptWindow !== undefined
           const kept = keptWindow
           keptWindow = undefined
           await confirmAuthorizationCard({

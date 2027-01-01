@@ -1,6 +1,19 @@
 import { sha256 } from "@noble/hashes/sha2.js"
+import { ed25519 } from "@noble/curves/ed25519.js"
 import { secp256k1 } from "@noble/curves/secp256k1.js"
 import { bytesToHex } from "@noble/curves/utils.js"
+import type { ArbitrarySignCard } from "./arbitrarySignUi"
+import {
+  ARBITRARY_CONTENT_CONTEXT_KIND,
+  isArbitraryOrMessageContext,
+  parseArbitraryContentContext,
+  parseBitcoinMessageContext,
+  parseEip191Context,
+  parseRawDigestContext,
+  parseSolanaOffchainContext,
+  verifyArbitraryOrMessageContext,
+  type SignReviewTier,
+} from "./arbitrarySigning"
 import { BUILD, RpcError } from "./rpc"
 import { t } from "./i18n"
 import { assertCanonicalJson } from "./canonicalJson"
@@ -11,7 +24,7 @@ import {
 } from "./operationContext"
 import { verifySigningContext } from "./signingContext"
 import {
-  assertSigningIdentity, assertSigningMessageSize, parseSolanaSigningContext,
+  assertSigningIdentity, assertSigningMessageSize, isExactMessageSigningContext, parseSolanaSigningContext,
   type SigningContext, type SigningPayload,
 } from "./signingPayload"
 import { verifyBitcoinSigningContext, type BitcoinReviewFacts } from "./bitcoin"
@@ -94,6 +107,11 @@ export function parseSignRequest(payload: unknown): SignRequest {
   try { scheme = parseSignatureScheme(input.scheme) } catch { throw new RpcError("invalid_payload", "unsupported signing scheme") }
   const signingContext = record(input.signingContext, "signingContext") as SigningContext
   if (signingContext.kind === "solana-transaction-v1") parseSolanaSigningContext(signingContext)
+  else if (signingContext.kind === "eip-191-personal-sign-v1") parseEip191Context(signingContext)
+  else if (signingContext.kind === "bitcoin-message-v1") parseBitcoinMessageContext(signingContext)
+  else if (signingContext.kind === "solana-offchain-message-v1") parseSolanaOffchainContext(signingContext)
+  else if (signingContext.kind === "arbitrary-content-v1") parseArbitraryContentContext(signingContext)
+  else if (signingContext.kind === "raw-digest-v1") parseRawDigestContext(signingContext)
   return freeze({
     material: {
       name: string(material.name, "material.name"),
@@ -142,10 +160,15 @@ export function assertSignBinding(request: SignRequest, payload: SigningPayload,
     if (hd && (hd.selection.chain !== "bitcoin" || hd.selection.address_type !== request.signingContext.addressType)) invalidBinding()
   }
   if (message) {
-    const context = parseSolanaSigningContext(request.signingContext)
-    if (payload.messageHex !== context.messageHex || release.messageHex !== payload.messageHex
+    if (!isExactMessageSigningContext(request.signingContext)) invalidBinding()
+    const expectedMessageHex = request.signingContext.kind === ARBITRARY_CONTENT_CONTEXT_KIND
+      ? parseArbitraryContentContext(request.signingContext).contentHex
+      : request.signingContext.kind === "solana-offchain-message-v1"
+        ? parseSolanaOffchainContext(request.signingContext).messageHex
+        : parseSolanaSigningContext(request.signingContext).messageHex
+    if (payload.messageHex !== expectedMessageHex || release.messageHex !== payload.messageHex
       || request.scheme !== "ed25519" || !/^[0-9a-f]{64}$/.test(publicKey) || release.publicKey !== publicKey) invalidBinding()
-  } else if (request.scheme === "ed25519" || request.signingContext.kind === "solana-transaction-v1"
+  } else if (request.scheme === "ed25519" || isExactMessageSigningContext(request.signingContext)
     || release.digest !== payload.digest) invalidBinding()
   if (release.name !== request.material.name || release.scheme !== request.scheme
     || typeof release.publicKey !== "string"
@@ -155,10 +178,16 @@ export function assertSignBinding(request: SignRequest, payload: SigningPayload,
   }
 }
 
-/** The UV challenge always binds the whole daemon operation, including the exact message. */
-export function signRequestChallenge(request: SignRequest): Uint8Array {
+/**
+ * The UV challenge always binds the whole daemon operation, including the exact
+ * message/digest; for A/B/C message & arbitrary contexts it also commits to the
+ * sandbox-resolved review tier so a compromised host cannot downgrade review.
+ */
+export function signRequestChallenge(request: SignRequest, tier?: SignReviewTier): Uint8Array {
   assertSignRequestMessageSizes(request.signingContext, request.context)
-  return sha256(new TextEncoder().encode(signedOperationContextMessage(request.context)))
+  const base = signedOperationContextMessage(request.context)
+  const bound = tier && isArbitraryOrMessageContext(request.signingContext) ? `${base}\nreview_tier=${tier}` : base
+  return sha256(new TextEncoder().encode(bound))
 }
 
 /** Labels are computed locally from the actual scheme and record key, not parent display text. */
@@ -182,8 +211,8 @@ export function signingSchemeDescription(scheme: SignatureScheme, publicKey: str
  * with a structured review beside it when the verifier provides one.
  */
 export type VerifiedSignContent =
-  | { payload: Extract<SigningPayload, { kind: "message" }>; review: SigningReview; display?: undefined }
-  | { payload: Extract<SigningPayload, { kind: "digest" }>; display: string; review?: SigningReview }
+  | { payload: Extract<SigningPayload, { kind: "message" }>; review?: SigningReview; arbitraryCard?: ArbitrarySignCard; tier: SignReviewTier; display?: undefined }
+  | { payload: Extract<SigningPayload, { kind: "digest" }>; display?: string; review?: SigningReview; arbitraryCard?: ArbitrarySignCard; tier: SignReviewTier }
 
 /**
  * Structural verification of a Solana request: the bytes are one canonical
@@ -206,18 +235,19 @@ function verifySolanaContent(request: SignRequest, publicKey: string): VerifiedS
   }
   // The parser describes its input and never re-serializes: what was parsed is what is signed.
   if (facts.messageHex !== context.messageHex) invalidBinding()
-  return { payload: { kind: "message", messageHex: facts.messageHex }, review: solanaSigningReview(facts) }
+  return { payload: { kind: "message", messageHex: facts.messageHex }, review: solanaSigningReview(facts), tier: "understood" }
 }
 
 function verifyDigestContent(request: SignRequest, publicKey: string, hd?: HdSigningIdentity): VerifiedSignContent {
   const signingContext = request.signingContext
-  if (signingContext.kind === "solana-transaction-v1") invalidBinding()
+  if (signingContext.kind === "solana-transaction-v1" || isArbitraryOrMessageContext(signingContext)) invalidBinding()
   if (isBitcoinEcdsaContext(signingContext)) {
     if (request.scheme !== SIGN_SCHEME_ECDSA_SECP256K1_DER) throw new RpcError("invalid_payload", "Legacy/Native Bitcoin contexts require the DER ECDSA scheme")
     const verified = verifyBitcoinEcdsaContext(signingContext, signingContext.digest, publicKey, hd?.bitcoinReturnKeys)
     assertSignBinding(request, { kind: "digest", digest: verified.digest }, publicKey)
     return {
       payload: { kind: "digest", digest: verified.digest }, display: signingSchemeDescription(request.scheme, publicKey),
+      tier: "understood",
       review: bitcoinEcdsaSigningReview(verified.facts, {
         scheme: request.scheme, digest: verified.digest, publicKey,
         boundary: hd ? { kind: "account", index: hd.selection.account, path: hd.path } : { kind: "key" },
@@ -245,6 +275,7 @@ function verifyDigestContent(request: SignRequest, publicKey: string, hd?: HdSig
   assertSignBinding(request, { kind: "digest", digest: verified.digest }, publicKey)
   return {
     payload: { kind: "digest", digest: verified.digest },
+    tier: "understood",
     display: `${signingSchemeDescription(request.scheme, publicKey)}\nscheme: ${request.scheme}\n${verified.display}`,
     ...(verified.evm ? { review: evmSigningReview(verified.evm, { publicKey, scheme: request.scheme, digest: verified.digest }) } : {}),
     ...(bitcoinFacts ? { review: bitcoinSigningReview(bitcoinFacts, { scheme: request.scheme, digest: verified.digest }) } : {}),
@@ -282,15 +313,47 @@ function verifySignRequest(request: SignRequest) {
     ...(hd.selection.chain === "solana" ? { curve: "ed25519" as const } : {}) } : recordContext
   assertSigningIdentity(request.scheme, request.signingContext, identity)
   const publicKey = identity.publicKey!
-  const content = request.signingContext.kind === "solana-transaction-v1"
-    ? verifySolanaContent(request, publicKey)
-    : verifyDigestContent(request, publicKey, hd)
+  let content: VerifiedSignContent
+  if (isArbitraryOrMessageContext(request.signingContext)) {
+    const agentMeta = {
+      ...(request.context.display.reason ? { why: request.context.display.reason } : {}),
+      ...(request.context.display.sessionLabel ? { chat: request.context.display.sessionLabel } : {}),
+    }
+    const verified = verifyArbitraryOrMessageContext(request.signingContext, request.scheme, publicKey, hd, agentMeta)
+    assertSignBinding(request, verified.payload, publicKey)
+    content = verified.payload.kind === "message"
+      ? {
+          payload: verified.payload,
+          ...(verified.review ? { review: verified.review } : {}),
+          ...(verified.arbitraryCard ? { arbitraryCard: verified.arbitraryCard } : {}),
+          tier: verified.tier,
+        }
+      : {
+          payload: verified.payload,
+          ...(verified.review ? { review: verified.review } : {}),
+          ...(verified.arbitraryCard ? { arbitraryCard: verified.arbitraryCard } : {}),
+          tier: verified.tier,
+        }
+  } else if (request.signingContext.kind === "solana-transaction-v1") {
+    content = verifySolanaContent(request, publicKey)
+  } else {
+    content = verifyDigestContent(request, publicKey, hd)
+  }
   if (hd && !isBitcoinEcdsaContext(request.signingContext)) {
     // Required HD identity is independent of structured-content coverage. A
     // valid EIP-712 shape may use the existing prose fallback, but it must still
     // show the authenticated account, fixed path and actual signing address.
-    const value = `#${hd.selection.account} · ${hd.path}${hd.selection.chain === "bitcoin" ? " · Taproot" : ""}`
-    if (content.review) {
+    const btcLabel = hd.selection.chain === "bitcoin"
+      ? (hd.selection.address_type === "p2pkh" ? " · Legacy" : hd.selection.address_type === "p2wpkh" ? " · SegWit" : " · Taproot")
+      : ""
+    const value = `#${hd.selection.account} · ${hd.path}${btcLabel}`
+    if (content.arbitraryCard) {
+      content.arbitraryCard = {
+        ...content.arbitraryCard,
+        rows: [...content.arbitraryCard.rows, { label: "review.field.walletAccount", value }],
+        details: [{ label: "review.field.walletAccount", value }, ...content.arbitraryCard.details],
+      }
+    } else if (content.review) {
       const fields = [{ label: "review.field.walletAccount" as const, value }]
       content.review = { ...content.review, summary: [...content.review.summary, ...fields], details: [{ title: "review.group.hdAccount", fields }, ...content.review.details] }
     } else if (typeof content.display === "string") {
@@ -308,7 +371,7 @@ export function prepareSignRequest(payload: unknown) {
   const { unpacked, recordContext, content } = verifySignRequest(request)
   // A fresh passkey binds the complete daemon-approved request, not only a
   // digest or message which could be shared by two schemes or keys.
-  const challenge = signRequestChallenge(request)
+  const challenge = signRequestChallenge(request, content.tier)
   return freeze({ request, verified: content, unpacked, recordContext, challenge: [...challenge], ...(unpacked.recordMetadata?.kind === "hd-seed" ? { hd: hdSigningIdentity(request, unpacked.recordMetadata) } : {}) })
 }
 
@@ -322,14 +385,16 @@ export type PreparedSignRequest = ReturnType<typeof prepareSignRequest>
 async function revalidateSignRequest(prepared: PreparedSignRequest, vmk: Uint8Array, wrapMeta: string, verifyOpenedKey = true) {
   const request = parseSignRequest(prepared.request)
   const current = verifySignRequest(request)
-  // What was reviewed is what is about to be signed.
-  if (!prepared.verified || stableJson(prepared.verified.payload) !== stableJson(current.content.payload)) invalidBinding()
+  // What was reviewed is what is about to be signed — both payload and review tier.
+  if (!prepared.verified || stableJson(prepared.verified.payload) !== stableJson(current.content.payload)
+    || prepared.verified.tier !== current.content.tier) invalidBinding()
   const rootMetadata = await openRootMetadata(wrapMeta, vmk)
   verifySignedOperationContext({ context: request.context, rootMetadata, expectedPurpose: "sign" })
   assertSignedOperationContextsConsumable([request.context])
   if (verifyOpenedKey) {
     if (current.hd) await withVerifiedHdKey({ sealed: current.unpacked.sealed, vmk, context: current.recordContext, identity: current.hd }, () => undefined)
     else if (isBitcoinEcdsaContext(request.signingContext)) await withVerifiedOrdinaryBitcoinKey(current, vmk, () => undefined)
+    else if (isArbitraryOrMessageContext(request.signingContext)) await withVerifiedOrdinarySigningKey(current, vmk, () => undefined)
   }
   return { request, ...current }
 }
@@ -337,6 +402,20 @@ async function revalidateSignRequest(prepared: PreparedSignRequest, vmk: Uint8Ar
 /** Returns the freshly verified content the prompt must show; never the cached one. */
 export async function verifyPreparedSignRequest(prepared: PreparedSignRequest, vmk: Uint8Array, wrapMeta: string): Promise<VerifiedSignContent> {
   return (await revalidateSignRequest(prepared, vmk, wrapMeta)).content
+}
+
+/** Authenticate ordinary secp256k1 or Ed25519 opened key scalar against record metadata before review/UV. */
+async function withVerifiedOrdinarySigningKey<T>(current: ReturnType<typeof verifySignRequest>, vmk: Uint8Array, operation: (key: Uint8Array) => T): Promise<T> {
+  const { recordContext } = current
+  if (recordContext.kind !== "keypair" || !recordContext.publicKey) invalidBinding()
+  const key = await openProtected(current.unpacked.sealed, vmk, recordContext)
+  try {
+    const derived = recordContext.curve === "ed25519"
+      ? bytesToHex(ed25519.getPublicKey(key))
+      : bytesToHex(secp256k1.getPublicKey(key, true))
+    if (derived.toLowerCase() !== recordContext.publicKey.toLowerCase()) invalidBinding()
+    return operation(key)
+  } finally { key.fill(0) }
 }
 
 /** New ordinary Bitcoin facts must be authenticated from the opened scalar before review/UV, not only before signing. */
