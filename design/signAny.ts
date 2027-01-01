@@ -1,202 +1,98 @@
-// APPROVED by the owner (2027-01-01), not built in yet: the confirmation card when a Protected key signs something that is no
-// transaction or typed order Avibe can translate. Drawn with the real shell, the real confirmation
-// component and the review's own styles; what is new lives here and in signAny.css.
-//
-//   A  message   the chain's own form for messages (EIP-191, sign-in with Ethereum, BIP-322/137, Solana off-chain)
-//   B  content   Avibe does not know what it is for: text is shown whole, anything else says that it cannot be read
-//   C  digest    no content at all (or 32 bytes, or 64 hex digits, whatever they were called), a typed-data hash without
-//                its fields, or something that begins like a transaction and cannot be read to its end: the heaviest,
-//                and "cancel" is the filled button
-//   D  disguised content that parses as a transaction is shown as that, and says what the Agent had called it
-//
-// Two origins never mix: what the sandbox read itself, and the Agent's own words, which stand in one box that says so.
-import { getLocale } from "../src/i18n.ts"
+// SYNTHETIC contexts for design/sign-any.html: what an Agent may hand over for a Protected key to sign that is
+// no plain transaction. Keys are the published test keys (secp256k1 private key 1, RFC 8032 test 1), names and
+// texts are invented. The frame runs the real readers over them, so a card cannot drift from the product.
+import { ed25519 } from "@noble/curves/ed25519.js"
+import { secp256k1 } from "@noble/curves/secp256k1.js"
+import { sha256 } from "@noble/hashes/sha2.js"
+import { keccak_256 } from "@noble/hashes/sha3.js"
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "@noble/hashes/utils.js"
+import { serializeTransaction, toRlp } from "viem"
+import { computeBip322SimpleDigest, computeEip191Digest, type ArbitraryOrMessageSigningContext } from "../src/arbitrarySigning.ts"
+import type { SignatureScheme } from "../src/vaultCrypto.ts"
 
-type Two = { zh: string; en: string }
-export const say = (text: Two | string): string => (typeof text === "string" ? text : text[getLocale() === "zh" ? "zh" : "en"])
+type Two = readonly [zh: string, en: string]
+export type Case = { key: string; scheme: SignatureScheme; context: ArbitraryOrMessageSigningContext; why?: Two; chat: Two }
 
-/** `value` is exact and the sandbox's own; `after` is a word of the sandbox beside it, or alone. */
-export type Row = { label: Two; value: string; elide?: boolean; after?: Two }
-/** A key in a list of program signing keys. Old and new are told apart by the public key, never by the name. */
-export type ListedKey = { name: string; publicKey: string; change?: "new" | "gone" }
-export type Card = {
-  key: string
-  /** Sign-in only: the site, first and large, exactly as the text names it. */
-  site?: string
-  /** The list Avibe's own program signing keys stand in. `against` says what it was compared with. */
-  keys?: { list: ListedKey[]; against: Two }
-  /** What it is, read by the sandbox from the content itself. */
-  kind: Two
-  /** What signing does: a plain line for A, a warning line for B, a box for C. */
-  effect?: { tone: "plain" | "warn"; text: Two } | { tone: "heavy"; lead: Two; text: Two }
-  rows: Row[]
-  /** Untrusted, and labelled so: why, which chat, and the name it gave a file. */
-  agent: { why?: Two; chat: Two; file?: string }
-  content?: { label: Two; text: string; prose?: boolean }
-  /** B with a text: its size in bytes, said right above the buttons beside the number of lines. */
-  textSize?: string
-  details: Row[]
-  confirm?: Two
+const TEST_KEY = hexToBytes("01".padStart(64, "0"))
+export const SECP_PUBLIC = bytesToHex(secp256k1.getPublicKey(TEST_KEY, true))
+export const ED_PUBLIC = bytesToHex(ed25519.getPublicKey(hexToBytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")))
+const ETH = "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+const OTHER = "0x2222222222222222222222222222222222222222"
+
+const DER = "ecdsa-secp256k1-der"
+const EVM = "ecdsa-secp256k1-recoverable"
+const ED = "ed25519"
+const bytes = (value: string | Uint8Array): Uint8Array => (typeof value === "string" ? utf8ToBytes(value) : value)
+const fromHex = (value: string): Uint8Array => hexToBytes(value.replace(/^0x/, ""))
+
+type Extra = { contentName?: string; previousSignedKeysEnvelope?: string }
+const content = (value: string | Uint8Array, hashAlgorithm: "sha256" | "keccak256" | "raw-ed25519" = "sha256", extra: Extra = {}): ArbitraryOrMessageSigningContext => {
+  const raw = bytes(value)
+  const digest = hashAlgorithm === "raw-ed25519" ? {} : { digest: bytesToHex(hashAlgorithm === "sha256" ? sha256(raw) : keccak_256(raw)) }
+  return { kind: "arbitrary-content-v1", contentHex: bytesToHex(raw), hashAlgorithm, ...extra, ...digest }
 }
+const message = (value: string | Uint8Array): ArbitraryOrMessageSigningContext =>
+  ({ kind: "eip-191-personal-sign-v1", messageHex: bytesToHex(bytes(value)), digestAlgorithm: "eip191-personal-sign", digest: computeEip191Digest(bytes(value)) })
 
-const el = <K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text?: string): HTMLElementTagNameMap[K] => {
-  const node = document.createElement(tag)
-  if (className) node.className = className
-  if (text !== undefined) node.textContent = text
-  return node
-}
+const signIn = (site: string, { uri = "https://app.example.org/login", address = ETH, chain = "Ethereum" } = {}): string =>
+  `${site} wants you to sign in with your ${chain} account:\n${address}\n\nSign in to view your portfolio. This request will not trigger a blockchain transaction or cost any gas fees.\n\nURI: ${uri}\nVersion: 1\nChain ID: 1\nNonce: k3J9vQ2mLx7TzR8p\nIssued At: 2027-01-01T03:10:00.000Z`
 
-const TRIANGLE = ["M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z", "M12 9v4.5", "M12 17h.01"]
-function triangle(): SVGElement {
-  const ns = "http://www.w3.org/2000/svg"
-  const icon = document.createElementNS(ns, "svg")
-  for (const [k, v] of Object.entries({ class: "review-notice-icon", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": "true" })) icon.setAttribute(k, v)
-  for (const d of TRIANGLE) {
-    const path = document.createElementNS(ns, "path")
-    path.setAttribute("d", d)
-    icon.append(path)
-  }
-  return icon
-}
+const DOMAIN = "avibe:program-layer:keys:v1\n"
+const OLD: [string, string] = ["layer-2026-12", "02f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"]
+const NEW: [string, string] = ["layer-2027-01", "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"]
+const list = (version: number, [key_id, public_key]: [string, string]): string => JSON.stringify({ keys: [{ key_id, public_key }], kind: "keys", schema_version: 1, version })
+const firstSigned = JSON.stringify({
+  schema_version: 1, key_id: "root", payload: btoa(list(1, OLD)),
+  signature: bytesToHex(secp256k1.sign(sha256(utf8ToBytes(DOMAIN + list(1, OLD))), TEST_KEY, { prehash: false, lowS: true, format: "der" })),
+})
 
-/** Characters that take no place or turn the reading direction round. They are written out, never dropped. */
-const HIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]|[\u{e0000}-\u{e007f}]/gu
+const noise = (length: number): Uint8Array => Uint8Array.from({ length }, (_, i) => (i * 73 + 161) & 255)
+const sums = Array.from({ length: 64 }, (_, i) => `${bytesToHex(sha256(utf8ToBytes(`file ${i}`)))}  ui/dist/assets/part-${String(i).padStart(2, "0")}.js`).join("\n") + "\n"
+const evm = (change: { value?: bigint; data?: `0x${string}` } = {}): Uint8Array => fromHex(serializeTransaction({
+  chainId: 1, type: "eip1559", nonce: 9, maxFeePerGas: 30_000_000_000n, maxPriorityFeePerGas: 1_500_000_000n, gas: 21_000n, to: OTHER, value: 500_000_000_000_000_000n, ...change,
+}))
+const approve = evm({ value: 0n, data: `0x095ea7b3${"33".repeat(20).padStart(64, "0")}${"ff".repeat(32)}` })
+const solTransfer = fromHex("01000103d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c0000000000000000000000000000000000000000000000000000000000000000c3a31d0d0fb5cc1047ecf3c8316bb8fdaadee46efcc68d5848a3f6644f597f4401020200010c020000008096980000000000")
+const handOver = (contract: `0x${string}`): Uint8Array => concatBytes(fromHex("05"), fromHex(toRlp(["0x01", contract, "0x07"])))
+const owned = "I own this address."
 
-function exactText(text: string): { node: HTMLElement; hidden: number } {
-  const node = el("div", "any-text")
-  let at = 0
-  let hidden = 0
-  for (const match of text.matchAll(HIDDEN)) {
-    node.append(text.slice(at, match.index))
-    node.append(el("span", "any-hidden", `U+${match[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`))
-    at = match.index! + match[0].length
-    hidden++
-  }
-  node.append(text.slice(at))
-  return { node, hidden }
-}
+const layer = { key: "PROGRAM_KEYS_ROOT", scheme: DER, chat: ["机器直接签", "Signing by machine"] } as const
+const release = { key: "RELEASE_KEY", scheme: DER, chat: ["发 3.3.1", "Ship 3.3.1"] } as const
+const wallet = { key: "MAIN_WALLET", scheme: EVM } as const
+const solana = { key: "SOLANA_WALLET", scheme: ED } as const
+const login = { ...wallet, why: ["登录 app.example.org，查一下持仓。", "Sign in to app.example.org to look at the portfolio."], chat: ["月底对账", "Month-end check"] } as const
+const innocent = { why: ["登录签一下，不花钱。", "Just a sign-in, it costs nothing."], chat: ["领空投", "Airdrop"] } as const
 
-function row(item: Row): HTMLElement {
-  const line = el("div", "review-field review-field-inline")
-  const value = el("div", "review-value")
-  const shown = item.elide ? `${item.value.slice(0, 8)}…${item.value.slice(-6)}` : item.value
-  if (item.elide) {
-    const button = el("button", "review-mono review-elided", shown)
-    button.type = "button"
-    button.addEventListener("click", () => { button.textContent = item.value; button.setAttribute("aria-expanded", "true") })
-    value.append(button)
-  } else if (item.value) value.append(el("span", "review-mono", shown))
-  if (item.after) value.append(el("span", item.value ? "review-notes" : "any-plain", say(item.after)))
-  line.append(el("span", "review-label", say(item.label)), value)
-  return line
-}
-
-export function renderCard(target: HTMLElement, card: Card): void {
-  target.textContent = ""
-  const root = el("div", "review any")
-  const head = el("div", "review-heading")
-  if (card.site) head.append(el("p", "any-over", say(card.kind)), el("p", "any-site", card.site))
-  else head.append(el("p", "review-kind", say(card.kind)))
-  root.append(head)
-
-  const effect = card.effect
-  if (effect?.tone === "plain") root.append(el("p", "review-info", say(effect.text)))
-  if (effect?.tone === "warn") {
-    const line = el("p", "review-notice any-warn")
-    line.append(triangle(), el("span", "review-notice-text", say(effect.text)))
-    root.append(line)
-  }
-  if (effect?.tone === "heavy") {
-    const box = el("div", "any-heavy")
-    const lead = el("p", "any-heavy-lead")
-    lead.append(triangle(), el("span", "", say(effect.lead)))
-    box.append(lead, el("p", "any-heavy-text", say(effect.text)))
-    root.append(box)
-  }
-
-  if (card.keys) {
-    const list = el("ul", "any-keys")
-    for (const key of card.keys.list) {
-      const item = el("li", key.change === "gone" ? "any-key any-key-gone" : "any-key")
-      const name = el("p", "any-key-name")
-      name.append(el("span", "", key.name))
-      if (key.change) name.append(el("span", "any-key-change", say(key.change === "new" ? { zh: "新加", en: "New" } : { zh: "去掉", en: "Removed" })))
-      item.append(name, el("p", "any-key-public", `${key.publicKey.slice(0, 10)}…${key.publicKey.slice(-8)}`))
-      list.append(item)
-    }
-    const block = el("div")
-    block.append(list, el("p", "any-keys-against", say(card.keys.against)))
-    root.append(block)
-  }
-
-  const facts = el("div", "review-summary")
-  facts.append(...card.rows.map(row))
-  root.append(facts)
-
-  const agent = el("div", "any-agent")
-  agent.append(el("p", "any-agent-label", say({ zh: "Agent 的说法，Avibe 没有核对", en: "In the Agent's words, not checked by Avibe" })))
-  agent.append(el("p", "any-agent-why", card.agent.why ? say(card.agent.why) : say({ zh: "没有说明用途。", en: "No reason given." })))
-  const from = el("p", "any-agent-from")
-  from.append(say({ zh: "对话：", en: "Chat: " }), say(card.agent.chat))
-  if (card.agent.file) from.append(say({ zh: " · 文件名：", en: " · File name: " }), card.agent.file)
-  agent.append(from)
-  root.append(agent)
-
-  if (card.content) {
-    const block = el("div", "any-content")
-    const { node, hidden } = exactText(card.content.text)
-    const title = el("div", "review-raw-head")
-    title.append(el("span", "review-label", say(card.content.label)))
-    const copy = el("button", "review-copy", say({ zh: "复制", en: "Copy" }))
-    copy.type = "button"
-    title.append(copy)
-    block.append(title)
-    if (hidden) block.append(el("p", "any-hidden-note", say({ zh: `有 ${hidden} 个看不见的字符，已在原文里标出来。`, en: `${hidden} invisible character${hidden > 1 ? "s" : ""}, marked in the text.` })))
-    if (card.content.prose) node.classList.add("any-prose")
-    block.append(node)
-    root.append(block)
-  }
-
-  const details = el("details", "review-details")
-  details.append(el("summary", "review-details-toggle", say({ zh: "详情", en: "Details" })))
-  const body = el("div", "review-details-body")
-  for (const item of card.details) {
-    const field = el("div", "review-field")
-    const value = el("div", "review-value")
-    value.append(el("span", "review-mono", item.value))
-    field.append(el("span", "review-label", say(item.label)), value)
-    body.append(field)
-  }
-  details.append(body)
-  root.append(details)
-  target.append(root)
-}
-
-/**
- * What lies below the edge is said right above the buttons. Lines are counted as they stand on this screen, wrapped, and
- * not by the line breaks in the text: 100 KB without a single break would otherwise read "1 line".
- */
-export function tellWhatIsBelow(scroll: HTMLElement, footer: HTMLElement, card: Card): void {
-  const text = scroll.querySelector<HTMLElement>(".any-text")
-  if (!text) return
-  const note = el("p", "any-more")
-  footer.prepend(note)
-  const update = (): void => {
-    const style = getComputedStyle(text)
-    const line = Number.parseFloat(style.lineHeight)
-    const end = text.getBoundingClientRect().bottom - Number.parseFloat(style.paddingBottom) - Number.parseFloat(style.borderBottomWidth)
-    const start = text.getBoundingClientRect().top + Number.parseFloat(style.paddingTop) + Number.parseFloat(style.borderTopWidth)
-    const all = Math.max(1, Math.round((end - start) / line))
-    // A line that is cut by the edge counts as not seen; half a pixel of rounding does not.
-    const left = Math.min(all, Math.max(0, Math.ceil((end - scroll.getBoundingClientRect().bottom - 0.5) / line)))
-    const whole = card.textSize && say({ zh: `全文 ${all} 行，${card.textSize}`, en: `${all} ${all === 1 ? "line" : "lines"}, ${card.textSize}` })
-    const below = left && say({ zh: `下面还有 ${left} 行`, en: left === 1 ? "1 more line below" : `${left} more lines below` })
-    note.textContent = [whole, below].filter(Boolean).join(" · ")
-    note.hidden = !note.textContent
-  }
-  scroll.addEventListener("scroll", update, { passive: true })
-  const resized = new ResizeObserver(update)
-  resized.observe(scroll)
-  resized.observe(text)
-  update()
+export const CASES: Record<string, Case> = {
+  // Understood.
+  keys: { ...layer, why: ["让新的程序签名钥匙生效，旧的作废。", "Put the new program signing key in force and retire the old one."], context: content(DOMAIN + list(2, NEW), "sha256", { contentName: "keys.json", previousSignedKeysEnvelope: firstSigned }) },
+  "keys-first": { ...layer, why: ["第一次给程序签名钥匙作保。", "Vouch for the program signing key for the first time."], context: content(DOMAIN + list(1, OLD), "sha256", { contentName: "keys.json" }) },
+  "keys-no-previous": { ...layer, context: content(DOMAIN + list(2, NEW), "sha256", { contentName: "keys.json" }) },
+  "keys-gap": { ...layer, context: content(DOMAIN + list(3, NEW), "sha256", { contentName: "keys.json", previousSignedKeysEnvelope: firstSigned }) },
+  "sign-in": { ...login, context: message(signIn("app.example.org")) },
+  "sign-in-odd": { ...login, context: message(signIn("bank.example@evil.example", { uri: "https://login.example.org/a", address: OTHER })) },
+  "sign-in-no-site": { ...login, context: message(signIn("")) },
+  "sign-in-solana": { ...solana, chat: ["月底对账", "Month-end check"], context: content(signIn("app.example.org", { chain: "Solana", address: "FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z" }), "raw-ed25519") },
+  hidden: { ...wallet, why: ["确认活动报名。", "Confirm the sign-up."], chat: ["活动报名", "Event sign-up"], context: message("I confirm my registration for the January meetup.\nPay to: \u202etcartnoc ym\u202c\nTicket\u200b: 1") },
+  bitcoin: { key: "MAIN_WALLET", scheme: DER, chat: ["证明地址", "Prove the address"], context: { kind: "bitcoin-message-v1", standard: "bip322-simple", network: "bitcoin", addressType: "p2wpkh", messageHex: bytesToHex(utf8ToBytes(owned)), digestAlgorithm: "bip322-simple-p2wpkh", digest: computeBip322SimpleDigest(utf8ToBytes(owned), SECP_PUBLIC, "p2wpkh") } },
+  // Called a message, and is a transaction.
+  disguised: { ...wallet, ...innocent, context: content(evm(), "keccak256") },
+  "disguised-approve": { ...wallet, ...innocent, context: content(approve, "keccak256") },
+  "disguised-solana": { ...solana, ...innocent, context: content(solTransfer, "raw-ed25519") },
+  // Not understood.
+  text: { ...release, why: ["给 3.3.1 的版本说明签名，下载的人用它核对。", "Sign the version note of 3.3.1, so whoever downloads it can check."], context: content(`{\n  "version": "3.3.1",\n  "file": "avibe-3.3.1.tar.gz",\n  "sha256": "${bytesToHex(sha256(utf8ToBytes("archive")))}"\n}`, "sha256", { contentName: "latest.json" }) },
+  long: { ...release, why: ["给 3.3.1 的文件清单签名，发布时别人用它核对。", "Sign the file list of 3.3.1, so others can check the release."], context: content(sums, "sha256", { contentName: "SHA256SUMS" }) },
+  file: { ...release, chat: ["铭文试验", "Inscription trial"], context: content(noise(49_357), "sha256", { contentName: "reveal-leaf.bin" }) },
+  // The heaviest: "cancel" is the filled button.
+  digest: { ...wallet, why: ["给网关的请求签名。", "Sign the request for the gateway."], chat: ["接新网关", "New gateway"], context: { kind: "raw-digest-v1", digest: bytesToHex(sha256(utf8ToBytes("gateway"))) } },
+  "message-digest": { ...wallet, chat: ["多签确认", "Confirm the multisig"], context: message(noise(32)) },
+  "message-32": { ...wallet, chat: ["活动报名", "Event sign-up"], context: message("I agree to the meetup terms, ok!") },
+  "message-unreadable": { ...wallet, chat: ["活动报名", "Event sign-up"], context: message(noise(200)) },
+  "typed-hash": { ...wallet, why: ["登录签一下。", "Just a sign-in."], chat: ["换币", "Swap"], context: content(concatBytes(fromHex("1901"), sha256(utf8ToBytes("domain")), sha256(utf8ToBytes("order"))), "keccak256") },
+  unread: { ...solana, why: ["把 USDC 存进新的理财池。", "Put the USDC into the new pool."], chat: ["Solana 理财", "Solana yield"], context: content(concatBytes(fromHex("81"), solTransfer), "raw-ed25519") },
+  "other-hash": { ...wallet, scheme: DER, ...innocent, context: content(approve, "sha256") },
+  "keys-unread": { ...layer, context: content(DOMAIN + JSON.stringify(JSON.parse(list(2, NEW)), null, 2), "sha256", { contentName: "keys.json" }) },
+  "hand-over": { ...wallet, chat: ["升级钱包", "Upgrade the wallet"], context: content(handOver("0x3333333333333333333333333333333333333333"), "keccak256") },
+  "take-back": { ...wallet, chat: ["升级钱包", "Upgrade the wallet"], context: content(handOver("0x0000000000000000000000000000000000000000"), "keccak256") },
+  "one-contract": { ...wallet, chat: ["多签确认", "Confirm the multisig"], context: content(concatBytes(fromHex("1900"), fromHex("44".repeat(20)), utf8ToBytes("order 1")), "keccak256") },
 }
