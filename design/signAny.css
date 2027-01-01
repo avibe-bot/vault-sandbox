@@ -55,8 +55,6 @@
 .confirm-card .card-footer { flex-wrap: wrap; }
 .any-more { flex: 0 0 100%; margin: -4px 0 0; color: var(--muted); font: 500 12px/1.5 var(--font-sans); text-align: center; }
 .any-more[hidden] { display: none; }
-/* B, before the end of the text has been seen: nothing in the footer is green. */
-body.any-not-yet .card-footer .action:not(.secondary) { background: transparent; color: var(--foreground); border: 1px solid var(--border-strong); box-shadow: none; }
 
 /* A: the site first and large, never shortened. */
 .any-over { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }

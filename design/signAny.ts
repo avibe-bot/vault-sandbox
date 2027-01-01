@@ -33,8 +33,8 @@ export type Card = {
   /** Untrusted, and labelled so: why, which chat, and the name it gave a file. */
   agent: { why?: Two; chat: Two; file?: string }
   content?: { label: Two; text: string; prose?: boolean }
-  /** B with a text: its size stands beside the button, and the button to sign stands after the text. */
-  afterText?: Two
+  /** B with a text: its size in bytes, said right above the buttons beside the number of lines. */
+  textSize?: string
   details: Row[]
   confirm?: Two
 }
@@ -173,43 +173,30 @@ export function renderCard(target: HTMLElement, card: Card): void {
 }
 
 /**
- * What lies below the edge is said in the footer. With `afterText` (B) the button to sign stands after the text: until
- * its end has been on the screen once, that place holds "go to the end", which is no green button and signs nothing.
+ * What lies below the edge is said right above the buttons. Lines are counted as they stand on this screen, wrapped, and
+ * not by the line breaks in the text: 100 KB without a single break would otherwise read "1 line".
  */
 export function tellWhatIsBelow(scroll: HTMLElement, footer: HTMLElement, card: Card): void {
   const text = scroll.querySelector<HTMLElement>(".any-text")
   if (!text) return
   const note = el("p", "any-more")
   footer.prepend(note)
-  // The lines of the text itself, not the lines they wrap into here.
-  const lines = text.textContent!.trimEnd().split("\n").length
-  const sign = footer.querySelector<HTMLButtonElement>(".action:not(.secondary)")!
-  const label = sign.textContent
-  let waiting = card.afterText !== undefined
-  let since = 0
   const update = (): void => {
-    const box = text.getBoundingClientRect()
-    const unseen = (box.bottom - 12 - scroll.getBoundingClientRect().bottom) / box.height
-    const left = Math.max(1, Math.ceil(unseen * lines))
-    const below = unseen <= 0 ? "" : say({ zh: `下面还有 ${left} 行`, en: left === 1 ? "1 more line below" : `${left} more lines below` })
-    note.textContent = [card.afterText && say(card.afterText), below].filter(Boolean).join(" · ")
+    const style = getComputedStyle(text)
+    const line = Number.parseFloat(style.lineHeight)
+    const end = text.getBoundingClientRect().bottom - Number.parseFloat(style.paddingBottom) - Number.parseFloat(style.borderBottomWidth)
+    const start = text.getBoundingClientRect().top + Number.parseFloat(style.paddingTop) + Number.parseFloat(style.borderTopWidth)
+    const all = Math.max(1, Math.round((end - start) / line))
+    // A line that is cut by the edge counts as not seen; half a pixel of rounding does not.
+    const left = Math.min(all, Math.max(0, Math.ceil((end - scroll.getBoundingClientRect().bottom - 0.5) / line)))
+    const whole = card.textSize && say({ zh: `全文 ${all} 行，${card.textSize}`, en: `${all} ${all === 1 ? "line" : "lines"}, ${card.textSize}` })
+    const below = left && say({ zh: `下面还有 ${left} 行`, en: left === 1 ? "1 more line below" : `${left} more lines below` })
+    note.textContent = [whole, below].filter(Boolean).join(" · ")
     note.hidden = !note.textContent
-    if (waiting && unseen <= 0) {
-      waiting = false
-      since = performance.now()
-    }
-    document.body.classList.toggle("any-not-yet", waiting)
-    sign.textContent = waiting ? say({ zh: "看到最后", en: "Go to the end" }) : label
   }
-  sign.addEventListener("click", (event) => {
-    // The second half of a double press must not fall on the button that has just become "sign".
-    if (!waiting && (since === 0 || performance.now() - since > 600)) return
-    event.stopImmediatePropagation()
-    event.preventDefault()
-    if (waiting) scroll.scrollTop += text.getBoundingClientRect().bottom - scroll.getBoundingClientRect().bottom + 16
-  }, { capture: true })
   scroll.addEventListener("scroll", update, { passive: true })
-  new ResizeObserver(update).observe(scroll)
+  const resized = new ResizeObserver(update)
+  resized.observe(scroll)
+  resized.observe(text)
   update()
-  since = 0
 }

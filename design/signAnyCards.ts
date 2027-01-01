@@ -107,7 +107,7 @@ export const CARDS: Record<string, Card> = {
     rows: addresses,
     agent: { why: { zh: "给 3.3.1 的版本说明签名，下载的人用它核对。", en: "Sign the version note of 3.3.1, so whoever downloads it can check." }, chat: { zh: "发 3.3.1", en: "Ship 3.3.1" }, file: "latest.json" },
     content: { label: { zh: "原文", en: "Full text" }, text: NOTE },
-    afterText: { zh: `全文 ${NOTE.split("\n").length} 行，${NOTE.length} 字节`, en: `${NOTE.split("\n").length} lines, ${NOTE.length} bytes` },
+    textSize: `${NOTE.length} B`,
     details: [...allAddresses, publicKey, how("SHA-256 · ecdsa-secp256k1-der"), sha(hex(12))],
   },
   long: {
@@ -117,7 +117,7 @@ export const CARDS: Record<string, Card> = {
     rows: addresses,
     agent: { why: { zh: "给 3.3.1 的文件清单签名，发布时别人用它核对。", en: "Sign the file list of 3.3.1, so others can check the release." }, chat: { zh: "发 3.3.1", en: "Ship 3.3.1" }, file: "SHA256SUMS" },
     content: { label: { zh: "原文", en: "Full text" }, text: SUMS },
-    afterText: { zh: "全文 64 行，5.6 KB", en: "64 lines, 5.6 KB" },
+    textSize: "5.6 KB",
     details: [...allAddresses, publicKey, how("SHA-256 · ecdsa-secp256k1-der"), sha(hex(11))],
   },
   hidden: {
